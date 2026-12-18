@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacBookPro14M4Pkg
+  PACKAGE_GUID                   = 76078c8f-39fa-514f-a917-1ec3536491ea
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacBookPro14M4PkgTokenSpaceGuid = { 0x0318dcc9, 0x229f, 0x5c66, { 0x9d, 0x9a, 0x0c, 0x2c, 0x4b, 0x3f, 0x50, 0x1e } }
+

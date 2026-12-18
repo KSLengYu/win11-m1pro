@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = iMac24M3Pkg
+  PACKAGE_GUID                   = fc141cd7-1f6e-56a0-bcb8-71bf6b77bbc6
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  giMac24M3PkgTokenSpaceGuid = { 0x7c69c15d, 0x7545, 0x5411, { 0x84, 0xa8, 0xc1, 0x8a, 0x40, 0x5b, 0xa7, 0x18 } }
+

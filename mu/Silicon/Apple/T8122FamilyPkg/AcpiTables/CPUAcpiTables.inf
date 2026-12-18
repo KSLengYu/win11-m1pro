@@ -1,0 +1,49 @@
+## @file
+#  ACPI tables describing the Apple T8122 processor complex.
+#
+#  FILE_GUID must be PcdSocAcpiTableStorageFile: AcpiPlatformDxe finds the SoC
+#  tables by it and stops publishing ACPI when it does not match.
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = CPUAcpiTables
+  FILE_GUID                      = d1430d86-24a4-4c2f-8f22-d24376e2e888
+  MODULE_TYPE                    = USER_DEFINED
+  VERSION_STRING                 = 1.0
+
+[Sources]
+  #
+  # No CSRT here: it carries a board ID and that board's interrupt aliases, so
+  # it belongs to the board package (Platform/J613BoardPkg), as J514s's does.
+  #
+  Cpus.asl
+  GTDT.aslc
+  MADT_Static.aslc
+  PPTT.aslc
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  ArmPkg/ArmPkg.dec
+  ArmPlatformPkg/ArmPlatformPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+  T8122FamilyPkg/T8122FamilyPkg.dec
+
+[FixedPcd]
+  gArmTokenSpaceGuid.PcdArmArchTimerSecIntrNum
+  gArmTokenSpaceGuid.PcdArmArchTimerIntrNum
+  gArmTokenSpaceGuid.PcdArmArchTimerHypIntrNum
+  gArmTokenSpaceGuid.PcdArmArchTimerVirtIntrNum
+  gArmTokenSpaceGuid.PcdGicDistributorBase
+  gArmTokenSpaceGuid.PcdGicRedistributorsBase
+  gAppleSiliconPkgTokenSpaceGuid.PcdCoreCount
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemId
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemTableId
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemRevision
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorId
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorRevision

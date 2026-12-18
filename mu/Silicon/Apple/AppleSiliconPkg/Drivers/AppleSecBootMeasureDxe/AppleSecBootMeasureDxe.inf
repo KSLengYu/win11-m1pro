@@ -1,0 +1,60 @@
+## @file
+#  AppleSecBootMeasureDxe - UEFI Secure Boot Audit/Enforce measurement,
+#  Aura EL2 SEP CSR extension (OP_EXTEND), and pre-OS ratchet lock (OP_LOCK).
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AppleSecBootMeasureDxe
+  FILE_GUID                      = 9f2a7c41-8e15-4d30-a6b4-1c5e82d930f6
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = AppleSecBootMeasureDxeEntryPoint
+
+[Sources]
+  AppleSecBootMeasureDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  CryptoPkg/CryptoPkg.dec
+  SecurityPkg/SecurityPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+
+[LibraryClasses]
+  AppleDTLib
+  ArmHvcLib
+  BaseCryptLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Guids]
+  gAuroraSecBootStateGuid
+  gEfiCertPkcs7Guid
+  gEfiCertSha256Guid
+  gEfiCertX509Guid
+  gEfiEventBeforeExitBootServicesGuid
+  gEfiEventExitBootServicesGuid
+  gEfiEventReadyToBootGuid
+  gEfiGlobalVariableGuid
+  gEfiImageSecurityDatabaseGuid
+
+[Protocols]
+  gEfiFirmwareVolume2ProtocolGuid                ## SOMETIMES_CONSUMES
+  gEfiSecurity2ArchProtocolGuid                  ## CONSUMES
+
+[Depex]
+  gEfiSecurity2ArchProtocolGuid AND gEfiVariableArchProtocolGuid AND gEfiVariableWriteArchProtocolGuid AND gEdkiiCryptoProtocolGuid

@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = iMac24M4TwoPortPkg
+  PACKAGE_GUID                   = a0d60220-214b-5229-9291-1c9f30d09f12
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  giMac24M4TwoPortPkgTokenSpaceGuid = { 0x4987b291, 0xabdb, 0x5813, { 0x9e, 0xd2, 0x6d, 0x6d, 0xea, 0xee, 0xc0, 0xa4 } }
+

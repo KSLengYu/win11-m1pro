@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# J804 \_SB.ISP0 (ACPI\AURA8190 / NTAS0090) Camera ISP SSDT; installed by
+# J804MediaAcpiDxe only when Aura EL2 J8MEDCAP reports ISP pass-through ready.
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = J804Isp0Ssdt
+  FILE_GUID = 9C4D72A1-8E13-4B5A-9F22-6D81E4A20C71
+  MODULE_TYPE = USER_DEFINED
+  VERSION_STRING = 1.0
+[Sources]
+  SsdtIsp0.asl
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+  MacBookPro2026Pkg/MacBookPro2026Pkg.dec

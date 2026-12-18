@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# J804 \_SB.AOPA (ACPI\NTAS0081) Audio SSDT; installed by J804MediaAcpiDxe
+# only when Aura EL2 J8MEDCAP reports audio pass-through ready.
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = J804AudioSsdt
+  FILE_GUID = 7B3E4C10-5A2F-4F92-8D11-3C4A8E9102B4
+  MODULE_TYPE = USER_DEFINED
+  VERSION_STRING = 1.0
+[Sources]
+  SsdtAudio.asl
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+  MacBookPro2026Pkg/MacBookPro2026Pkg.dec

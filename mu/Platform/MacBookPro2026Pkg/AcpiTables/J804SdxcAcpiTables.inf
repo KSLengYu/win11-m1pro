@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# J804 \_SB.PCI0 + MCFG for GL9755 SDXC (apcie port 2); installed by
+# J804MediaAcpiDxe only when Aura EL2 J8MEDCAP reports SDXC ready (bit 3).
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = J804SdxcAcpiTables
+  FILE_GUID = 4E7A2B18-9C31-4D62-A50E-7F128C4B9E30
+  MODULE_TYPE = USER_DEFINED
+  VERSION_STRING = 1.0
+[Sources]
+  McfgSdxc.aslc
+  SsdtPci0.asl
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+  MacBookPro2026Pkg/MacBookPro2026Pkg.dec
+
+[FixedPcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemRevision
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorRevision

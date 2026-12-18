@@ -1,0 +1,113 @@
+name: firmware-smoke
+
+# AArch64 UEFI firmware compile + override-proof smoke check for firmware-touching PRs.
+on:
+  pull_request:
+    paths:
+      - 'Silicon/**'
+      - 'Platform/**'
+      - 'Tools/mu-build'
+      - 'Tools/seed-extdeps.py'
+      - 'pip-requirements.txt'
+      - '.gitmodules'
+      - 'NTASI-AIC2-OVERLAY.json'
+  push:
+    branches: [ main, unified-windows ]
+    paths:
+      - 'Silicon/**'
+      - 'Platform/**'
+      - 'Tools/mu-build'
+      - 'Tools/seed-extdeps.py'
+      - 'pip-requirements.txt'
+      - '.gitmodules'
+      - 'NTASI-AIC2-OVERLAY.json'
+  workflow_dispatch:
+    inputs:
+      device:
+        description: Device from DEVICES in Platform/Features.py
+        default: j813
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke-build:
+    name: Firmware smoke (${{ github.event.inputs.device || 'j813' }})
+    runs-on: macos-15
+    timeout-minutes: 35
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - name: Initialize required MU_BASECORE nested submodules
+        run: |
+          set -eu
+          git -C MU_BASECORE submodule update --init --depth 1 \
+            BaseTools/Source/C/BrotliCompress/brotli \
+            MdeModulePkg/Library/BrotliCustomDecompressLib/brotli \
+            MdePkg/Library/BaseFdtLib/libfdt
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Compute submodule pin key
+        id: pins
+        run: |
+          echo "mu_basecore=$(git ls-tree HEAD MU_BASECORE | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache CryptoPkg NuGet binaries
+        uses: actions/cache@v4
+        with:
+          path: MU_BASECORE/CryptoPkg/Binaries
+          key: mu-cryptopkg-binaries-${{ steps.pins.outputs.mu_basecore }}
+
+      - name: Install build dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+        run: brew install llvm lld acpica nasm
+
+      - name: Submodule-dependent policy checks
+        run: |
+          set -eu
+          python3 Tools/check-j813-phase-policy.py
+          python3 Tools/check-j804-windows-inputs.py
+          python3 Tests/e2e/phase-indicator.py --output /tmp/phase-indicator-smoke
+
+      - name: Build and seal smoke firmware
+        env:
+          DEVICE: ${{ github.event.inputs.device || 'j813' }}
+          NTASI_MU_OUTPUT_ROOT: ${{ github.workspace }}/build-out
+        run: |
+          set -eu
+          sh Tools/mu-build "$DEVICE"
+
+      - name: Verify sealed FD image and override proof
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+
+          out = pathlib.Path("build-out")
+          fds = list(out.rglob("artifacts/*.fd"))
+          assert fds, "No .fd artifact produced"
+          fd = fds[0]
+          data = fd.read_bytes()
+          assert len(data) > 0x100000, f"Unexpectedly small FD: {len(data)}"
+          assert data[0x38:0x3C] == b"ARMd", f"Missing ARM64 Linux header magic at 0x38: {data[0x38:0x3C]!r}"
+          assert b"_FVH" in data, "Missing _FVH firmware volume header"
+
+          proofs = list(out.rglob("OVERRIDE_PROOF.txt"))
+          assert proofs, "Missing OVERRIDE_PROOF.txt"
+          proof_text = proofs[0].read_text()
+          print(proof_text)
+          assert "FAIL" not in proof_text, "OVERRIDE_PROOF reported FAIL"
+          print(f"Verified {fd} ({len(data)} bytes) and {proofs[0]}")
+          PY

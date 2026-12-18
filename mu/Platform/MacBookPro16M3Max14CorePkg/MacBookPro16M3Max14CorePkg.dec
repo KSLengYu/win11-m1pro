@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacBookPro16M3Max14CorePkg
+  PACKAGE_GUID                   = 532c7071-72eb-5f45-b51b-95196e869709
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacBookPro16M3Max14CorePkgTokenSpaceGuid = { 0x856dd460, 0xe577, 0x5cef, { 0xa8, 0x10, 0xf0, 0x52, 0xc8, 0x74, 0x05, 0xa8 } }
+

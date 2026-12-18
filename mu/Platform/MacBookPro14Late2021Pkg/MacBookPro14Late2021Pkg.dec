@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacBookPro14Late2021Pkg
+  PACKAGE_GUID                   = ee6b82df-c355-5bdb-8628-a9e70a89d73f
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacBookPro14Late2021PkgTokenSpaceGuid = { 0x6cac3d19, 0x507d, 0x5b97, { 0xb7, 0xc1, 0x9d, 0x95, 0x8d, 0xe4, 0x85, 0xc1 } }
+

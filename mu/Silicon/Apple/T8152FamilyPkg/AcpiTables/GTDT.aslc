@@ -1,0 +1,11 @@
+/** @file
+  T8152 Generic Timer Description Table (GTDT) with EL2 Virtual Timer (GSIV 28).
+
+  Copyright (c) 2026 Aurora Silicon.
+  SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT
+**/
+
+#define APPLE_GTDT_VIRTUAL_EL2_GSIV   28
+#define APPLE_GTDT_VIRTUAL_EL2_FLAGS  GTDT_GTIMER_FLAGS
+
+#include <Acpi/AppleGtdtTable.h>

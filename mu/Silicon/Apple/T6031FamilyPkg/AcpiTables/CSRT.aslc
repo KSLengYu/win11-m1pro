@@ -1,0 +1,300 @@
+/*
+ * Copyright (c) 2026 Aurora Silicon
+ */
+
+/** @file
+  T6031 / J516c (MacBook Pro 16-inch, M3 Max) native AIC3 Core System Resource
+  Table.
+
+  Project Mu representation of the versioned, pointer-free ABI in
+  AuroraSilicon/drivers/AppleAic/aic3_csrt.h.  Byte-for-byte identical to the
+  "t6031-j516c" fixture emitted by drivers/AppleAic/emit_aic3_csrt.c.
+
+  SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT
+**/
+
+#include <Base.h>
+#include <IndustryStandard/Acpi.h>
+
+#include "T6031Topology.h"
+
+//
+// Published GSIVs must sit inside Windows ARM64 PnP arbiter [32, 1024), while
+// physical lines being aliased must be >= 1024 (otherwise identity mapping
+// suffices, as for dockchannel-mtp line 676).
+//
+STATIC_ASSERT (
+  T6031_J516C_GSIV_ANS          >= 32 && T6031_J516C_GSIV_ANS          < 1024 &&
+  T6031_J516C_GSIV_USB0         >= 32 && T6031_J516C_GSIV_USB0         < 1024 &&
+  T6031_J516C_GSIV_USB1         >= 32 && T6031_J516C_GSIV_USB1         < 1024 &&
+  T6031_J516C_GSIV_USB2         >= 32 && T6031_J516C_GSIV_USB2         < 1024 &&
+  T6031_J516C_GSIV_DCP          >= 32 && T6031_J516C_GSIV_DCP          < 1024 &&
+  T6031_J516C_GSIV_GFX          >= 32 && T6031_J516C_GSIV_GFX          < 1024 &&
+  T6031_J516C_GSIV_UART0        >= 32 && T6031_J516C_GSIV_UART0        < 1024 &&
+  T6031_J516C_GSIV_DART_USB0    >= 32 && T6031_J516C_GSIV_DART_USB0    < 1024 &&
+  T6031_J516C_GSIV_DART_USB1    >= 32 && T6031_J516C_GSIV_DART_USB1    < 1024 &&
+  T6031_J516C_GSIV_DART_USB2    >= 32 && T6031_J516C_GSIV_DART_USB2    < 1024 &&
+  T6031_J516C_GSIV_ACIO0_TX0    >= 32 && T6031_J516C_GSIV_ACIO0_TX0    < 1024 &&
+  T6031_J516C_GSIV_ACIO0_RX0    >= 32 && T6031_J516C_GSIV_ACIO0_RX0    < 1024 &&
+  T6031_J516C_GSIV_DART_ACIO0   >= 32 && T6031_J516C_GSIV_DART_ACIO0   < 1024 &&
+  T6031_J516C_GSIV_APCIEC0      >= 32 && T6031_J516C_GSIV_APCIEC0      < 1024 &&
+  T6031_J516C_GSIV_DART_APCIEC0 >= 32 && T6031_J516C_GSIV_DART_APCIEC0 < 1024 &&
+  T6031_J516C_GSIV_ACIO1_TX0    >= 32 && T6031_J516C_GSIV_ACIO1_TX0    < 1024 &&
+  T6031_J516C_GSIV_ACIO1_RX0    >= 32 && T6031_J516C_GSIV_ACIO1_RX0    < 1024 &&
+  T6031_J516C_GSIV_DART_ACIO1   >= 32 && T6031_J516C_GSIV_DART_ACIO1   < 1024 &&
+  T6031_J516C_GSIV_APCIEC1      >= 32 && T6031_J516C_GSIV_APCIEC1      < 1024 &&
+  T6031_J516C_GSIV_DART_APCIEC1 >= 32 && T6031_J516C_GSIV_DART_APCIEC1 < 1024 &&
+  T6031_J516C_GSIV_ACIO2_TX0    >= 32 && T6031_J516C_GSIV_ACIO2_TX0    < 1024 &&
+  T6031_J516C_GSIV_ACIO2_RX0    >= 32 && T6031_J516C_GSIV_ACIO2_RX0    < 1024 &&
+  T6031_J516C_GSIV_DART_ACIO2   >= 32 && T6031_J516C_GSIV_DART_ACIO2   < 1024 &&
+  T6031_J516C_GSIV_APCIEC2      >= 32 && T6031_J516C_GSIV_APCIEC2      < 1024 &&
+  T6031_J516C_GSIV_DART_APCIEC2 >= 32 && T6031_J516C_GSIV_DART_APCIEC2 < 1024 &&
+  T6031_J516C_AIC_LINE_MTP      >= 32 && T6031_J516C_AIC_LINE_MTP      < 1020,
+  "published GSIV out of [32, 1024) or MTP line unexpectedly >= 1020"
+  );
+
+STATIC_ASSERT (
+  T6031_J516C_AIC_LINE_ANS          >= 1024 &&
+  T6031_J516C_AIC_LINE_USB0         >= 1024 &&
+  T6031_J516C_AIC_LINE_USB1         >= 1024 &&
+  T6031_J516C_AIC_LINE_USB2         >= 1024 &&
+  T6031_J516C_AIC_LINE_DCP          >= 1024 &&
+  T6031_J516C_AIC_LINE_GFX          >= 1024 &&
+  T6031_J516C_AIC_LINE_UART0        >= 1024 &&
+  T6031_J516C_AIC_LINE_DART_USB0    >= 1024 &&
+  T6031_J516C_AIC_LINE_DART_USB1    >= 1024 &&
+  T6031_J516C_AIC_LINE_DART_USB2    >= 1024 &&
+  T6031_J516C_AIC_LINE_ACIO0_TX0    >= 1024 &&
+  T6031_J516C_AIC_LINE_ACIO0_RX0    >= 1024 &&
+  T6031_J516C_AIC_LINE_DART_ACIO0   >= 1024 &&
+  T6031_J516C_AIC_LINE_APCIEC0      >= 1024 &&
+  T6031_J516C_AIC_LINE_DART_APCIEC0 >= 1024 &&
+  T6031_J516C_AIC_LINE_ACIO1_TX0    >= 1024 &&
+  T6031_J516C_AIC_LINE_ACIO1_RX0    >= 1024 &&
+  T6031_J516C_AIC_LINE_DART_ACIO1   >= 1024 &&
+  T6031_J516C_AIC_LINE_APCIEC1      >= 1024 &&
+  T6031_J516C_AIC_LINE_DART_APCIEC1 >= 1024 &&
+  T6031_J516C_AIC_LINE_ACIO2_TX0    >= 1024 &&
+  T6031_J516C_AIC_LINE_ACIO2_RX0    >= 1024 &&
+  T6031_J516C_AIC_LINE_DART_ACIO2   >= 1024 &&
+  T6031_J516C_AIC_LINE_APCIEC2      >= 1024 &&
+  T6031_J516C_AIC_LINE_DART_APCIEC2 >= 1024,
+  "aliasing a physical AIC line that did not exceed the 1024 GIC ceiling"
+  );
+
+STATIC_ASSERT (
+  T6031_J516C_GSIV_DART_APCIEC2 < T6031_J516C_GSIV_APCIEC2 &&
+  T6031_J516C_GSIV_APCIEC2      < T6031_J516C_GSIV_DART_ACIO2 &&
+  T6031_J516C_GSIV_DART_ACIO2   < T6031_J516C_GSIV_ACIO2_RX0 &&
+  T6031_J516C_GSIV_ACIO2_RX0    < T6031_J516C_GSIV_ACIO2_TX0 &&
+  T6031_J516C_GSIV_ACIO2_TX0    < T6031_J516C_GSIV_DART_APCIEC1 &&
+  T6031_J516C_GSIV_DART_APCIEC1 < T6031_J516C_GSIV_APCIEC1 &&
+  T6031_J516C_GSIV_APCIEC1      < T6031_J516C_GSIV_DART_ACIO1 &&
+  T6031_J516C_GSIV_DART_ACIO1   < T6031_J516C_GSIV_ACIO1_RX0 &&
+  T6031_J516C_GSIV_ACIO1_RX0    < T6031_J516C_GSIV_ACIO1_TX0 &&
+  T6031_J516C_GSIV_ACIO1_TX0    < T6031_J516C_GSIV_DART_APCIEC0 &&
+  T6031_J516C_GSIV_DART_APCIEC0 < T6031_J516C_GSIV_APCIEC0 &&
+  T6031_J516C_GSIV_APCIEC0      < T6031_J516C_GSIV_DART_ACIO0 &&
+  T6031_J516C_GSIV_DART_ACIO0   < T6031_J516C_GSIV_ACIO0_RX0 &&
+  T6031_J516C_GSIV_ACIO0_RX0    < T6031_J516C_GSIV_ACIO0_TX0 &&
+  T6031_J516C_GSIV_ACIO0_TX0    < T6031_J516C_GSIV_DART_USB2 &&
+  T6031_J516C_GSIV_DART_USB2    < T6031_J516C_GSIV_DART_USB1 &&
+  T6031_J516C_GSIV_DART_USB1    < T6031_J516C_GSIV_DART_USB0 &&
+  T6031_J516C_GSIV_DART_USB0    < T6031_J516C_GSIV_UART0 &&
+  T6031_J516C_GSIV_UART0        < T6031_J516C_GSIV_GFX &&
+  T6031_J516C_GSIV_GFX          < T6031_J516C_GSIV_DCP &&
+  T6031_J516C_GSIV_DCP          < T6031_J516C_GSIV_USB2 &&
+  T6031_J516C_GSIV_USB2         < T6031_J516C_GSIV_USB1 &&
+  T6031_J516C_GSIV_USB1         < T6031_J516C_GSIV_ANS &&
+  T6031_J516C_GSIV_ANS          < T6031_J516C_GSIV_USB0,
+  "published GSIVs must be strictly distinct"
+  );
+
+//
+// Aliased physical lines must stay below Aura's timer SWIRQ block [2400, 2528).
+//
+STATIC_ASSERT (
+  T6031_AIC3_AURA_SWIRQ_BASE == 2400 && T6031_AIC3_AURA_SWIRQ_LIMIT == 2528,
+  "Aura timer SWIRQ block mismatch with T6031 AIC3 nr_irq"
+  );
+
+STATIC_ASSERT (
+  T6031_J516C_AIC_LINE_ANS          < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_USB0         < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_USB1         < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_USB2         < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_DCP          < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_GFX          < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_UART0        < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_DART_USB0    < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_DART_USB1    < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_DART_USB2    < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_ACIO0_TX0    < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_ACIO0_RX0    < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_DART_ACIO0   < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_APCIEC0      < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_DART_APCIEC0 < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_ACIO1_TX0    < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_ACIO1_RX0    < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_DART_ACIO1   < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_APCIEC1      < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_DART_APCIEC1 < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_ACIO2_TX0    < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_ACIO2_RX0    < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_DART_ACIO2   < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_APCIEC2      < T6031_AIC3_AURA_SWIRQ_BASE &&
+  T6031_J516C_AIC_LINE_DART_APCIEC2 < T6031_AIC3_AURA_SWIRQ_BASE,
+  "an aliased physical line collides with Aura's timer SWIRQ block"
+  );
+
+STATIC_ASSERT (
+  T6031_CPU_COUNT ==
+    T6031_CLUSTER0_CORE_COUNT + T6031_CLUSTER1_CORE_COUNT + T6031_CLUSTER2_CORE_COUNT,
+  "CPU count disagrees with per-cluster core counts"
+  );
+
+STATIC_ASSERT (
+  T6031_CPU_COUNT == FixedPcdGet32 (PcdCoreCount),
+  "AIC3 payload CPU count disagrees with PcdCoreCount"
+  );
+
+STATIC_ASSERT (
+  (T6031_AIC3_MAX_IRQ % 32) == 0 && T6031_AIC3_NR_IRQ <= T6031_AIC3_MAX_IRQ &&
+  T6031_AIC3_NR_DIE <= T6031_AIC3_MAX_DIE,
+  "AIC3 IRQ/die geometry is inconsistent"
+  );
+
+STATIC_ASSERT (
+  T6031_AIC3_EVENT_BASE ==
+    T6031_AIC3_CONTROLLER_BASE + T6031_AIC3_EVENT_OFFSET,
+  "EVENT base is not controller base + ADT aic-iack-offset"
+  );
+
+//
+// Bytes generated by drivers/AppleAic/emit_aic3_csrt.c "t6031-j516c" and
+// transcribed verbatim; sha256
+// 7ffaa17e44f56f5058462e3f3c19ede5fb14fd701e8f2d86d9caf25c1cac5329.
+//
+// Layout: 36 header + 24 group + 12 descriptor + 144 AIC3 payload + 16 ALI2
+// tail header + 25 * 8 alias entries = 432.
+//
+UINT8  Csrt[] = {
+  //
+  // ACPI header: "CSRT", length 0x000001b0 = 432, revision 0, checksum 0xfe,
+  // OEM ID "NTASI ", OEM table ID "T603AIC3".
+  //
+  0x43, 0x53, 0x52, 0x54, 0xB0, 0x01, 0x00, 0x00,
+  0x00, 0xFE, 0x4E, 0x54, 0x41, 0x53, 0x49, 0x20,
+  0x54, 0x36, 0x30, 0x33, 0x41, 0x49, 0x43, 0x33,
+  0x01, 0x00, 0x00, 0x00, 0x4E, 0x54, 0x41, 0x53,
+  0x01, 0x00, 0x00, 0x00,
+  //
+  // Resource group: length 0x18c = 396, vendor "APPL", subvendor "NTAS",
+  // DeviceId 0x0008, SubdeviceId 0x0001, revision 1, SharedInfoLength 0.
+  //
+  0x8C, 0x01, 0x00, 0x00,
+  0x41, 0x50, 0x50, 0x4C, 0x4E, 0x54, 0x41, 0x53,
+  0x08, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00,
+  //
+  // Resource descriptor: length 0x174 = 372 (12 header + 144 payload + 216
+  // alias tail), type 1 (interrupt), subtype 1 (controller), UID 0.
+  //
+  0x74, 0x01, 0x00, 0x00,
+  0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+  //
+  // AIC3 vendor payload, 144 bytes: "AIC3", length 0x90, ABI 1.0,
+  // aic_version 3, flags 1 (VALUES_RESOLVED).
+  //
+  0x41, 0x49, 0x43, 0x33, 0x90, 0x00, 0x00, 0x00,
+  0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+  0x01, 0x00, 0x00, 0x00,
+  // chip_id 0x00006031, board_id 0x00000046 (J516c), reserved0 0.
+  0x31, 0x60, 0x00, 0x00,
+  0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  // controller_base 0x0000000292400000, controller_size 0x00000000001cc000.
+  0x00, 0x00, 0x40, 0x92, 0x02, 0x00, 0x00, 0x00,
+  0x00, 0xC0, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00,
+  // event_base 0x0000000292440000, event_size 0x0000000000004000.
+  0x00, 0x00, 0x44, 0x92, 0x02, 0x00, 0x00, 0x00,
+  0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  // event_offset 0, cap0_offset 4, maxnumirq_offset 12, config_offset 0x10000.
+  0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+  0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+  // nr_irq 2528, max_irq 4096, nr_die 1, max_die 2.
+  0xE0, 0x09, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
+  0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+  // extintrcfg / intmaskset / intmaskclear / hwstate strides, all 0x4a00.
+  0x00, 0x4A, 0x00, 0x00, 0x00, 0x4A, 0x00, 0x00,
+  0x00, 0x4A, 0x00, 0x00, 0x00, 0x4A, 0x00, 0x00,
+  // aic_die_offset_stride and aic_soc_offset_stride, both 0 (nr_die == 1).
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  // reserved[4]: reserved[0] == 16 (CPU count on T6031 / J516c).
+  0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  //
+  // ALI2 alias tail: signature "ALI2", version 1, reserved 0, count 25,
+  // reserved 0.
+  //
+  0x41, 0x4C, 0x49, 0x32, 0x01, 0x00, 0x00, 0x00,
+  0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  // 996 (0x3e4) -> 2366 (0x93e): ans (internal NVMe storage)
+  0xE4, 0x03, 0x00, 0x00, 0x3E, 0x09, 0x00, 0x00,
+  // 997 (0x3e5) -> 1362 (0x552): usb-drd0
+  0xE5, 0x03, 0x00, 0x00, 0x52, 0x05, 0x00, 0x00,
+  // 995 (0x3e3) -> 1390 (0x56e): usb-drd1
+  0xE3, 0x03, 0x00, 0x00, 0x6E, 0x05, 0x00, 0x00,
+  // 994 (0x3e2) -> 1418 (0x58a): usb-drd2
+  0xE2, 0x03, 0x00, 0x00, 0x8A, 0x05, 0x00, 0x00,
+  // 993 (0x3e1) -> 1032 (0x408): dcp recv-not-empty
+  0xE1, 0x03, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00,
+  // 992 (0x3e0) -> 1246 (0x4de): gfx-asc recv-not-empty
+  0xE0, 0x03, 0x00, 0x00, 0xDE, 0x04, 0x00, 0x00,
+  // 991 (0x3df) -> 1303 (0x517): uart0 (COM0)
+  0xDF, 0x03, 0x00, 0x00, 0x17, 0x05, 0x00, 0x00,
+  // 990 (0x3de) -> 1366 (0x556): dart-usb0
+  0xDE, 0x03, 0x00, 0x00, 0x56, 0x05, 0x00, 0x00,
+  // 989 (0x3dd) -> 1394 (0x572): dart-usb1
+  0xDD, 0x03, 0x00, 0x00, 0x72, 0x05, 0x00, 0x00,
+  // 988 (0x3dc) -> 1422 (0x58e): dart-usb2
+  0xDC, 0x03, 0x00, 0x00, 0x8E, 0x05, 0x00, 0x00,
+  // 987 (0x3db) -> 1540 (0x604): acio0 NHI TX0
+  0xDB, 0x03, 0x00, 0x00, 0x04, 0x06, 0x00, 0x00,
+  // 986 (0x3da) -> 1552 (0x610): acio0 NHI RX0
+  0xDA, 0x03, 0x00, 0x00, 0x10, 0x06, 0x00, 0x00,
+  // 985 (0x3d9) -> 1567 (0x61f): dart-acio0
+  0xD9, 0x03, 0x00, 0x00, 0x1F, 0x06, 0x00, 0x00,
+  // 982 (0x3d6) -> 1347 (0x543): apciec0
+  0xD6, 0x03, 0x00, 0x00, 0x43, 0x05, 0x00, 0x00,
+  // 981 (0x3d5) -> 1348 (0x544): dart-apciec0
+  0xD5, 0x03, 0x00, 0x00, 0x44, 0x05, 0x00, 0x00,
+  // 980 (0x3d4) -> 1588 (0x634): acio1 NHI TX0
+  0xD4, 0x03, 0x00, 0x00, 0x34, 0x06, 0x00, 0x00,
+  // 979 (0x3d3) -> 1600 (0x640): acio1 NHI RX0
+  0xD3, 0x03, 0x00, 0x00, 0x40, 0x06, 0x00, 0x00,
+  // 977 (0x3d1) -> 1615 (0x64f): dart-acio1
+  0xD1, 0x03, 0x00, 0x00, 0x4F, 0x06, 0x00, 0x00,
+  // 976 (0x3d0) -> 1375 (0x55f): apciec1
+  0xD0, 0x03, 0x00, 0x00, 0x5F, 0x05, 0x00, 0x00,
+  // 975 (0x3cf) -> 1376 (0x560): dart-apciec1
+  0xCF, 0x03, 0x00, 0x00, 0x60, 0x05, 0x00, 0x00,
+  // 974 (0x3ce) -> 1636 (0x664): acio2 NHI TX0
+  0xCE, 0x03, 0x00, 0x00, 0x64, 0x06, 0x00, 0x00,
+  // 973 (0x3cd) -> 1648 (0x670): acio2 NHI RX0
+  0xCD, 0x03, 0x00, 0x00, 0x70, 0x06, 0x00, 0x00,
+  // 972 (0x3cc) -> 1663 (0x67f): dart-acio2
+  0xCC, 0x03, 0x00, 0x00, 0x7F, 0x06, 0x00, 0x00,
+  // 971 (0x3cb) -> 1403 (0x57b): apciec2
+  0xCB, 0x03, 0x00, 0x00, 0x7B, 0x05, 0x00, 0x00,
+  // 970 (0x3ca) -> 1404 (0x57c): dart-apciec2
+  0xCA, 0x03, 0x00, 0x00, 0x7C, 0x05, 0x00, 0x00,
+};
+
+STATIC_ASSERT (sizeof (Csrt) == 432, "T6031 J516c AIC3 CSRT size");
+
+//
+// Reference the table being generated to prevent the optimizer from removing
+// the data structure from the executable.
+//
+VOID  *CONST  ReferenceAcpiTable = &Csrt;

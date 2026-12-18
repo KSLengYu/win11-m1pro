@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacBookPro16Early2023Pkg
+  PACKAGE_GUID                   = 95ade0c8-12ea-5d66-adc5-b737b120bbfa
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacBookPro16Early2023PkgTokenSpaceGuid = { 0x5f15d99e, 0xb478, 0x5d66, { 0x8e, 0x11, 0x5d, 0xd9, 0xdd, 0x60, 0x11, 0x74 } }
+

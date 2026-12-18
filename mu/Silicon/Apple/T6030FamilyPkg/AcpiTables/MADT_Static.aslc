@@ -1,0 +1,128 @@
+/** @file
+  Multiple APIC Description Table for the Apple T6030 / J514s family.
+
+  Live J514s boots on cluster 1 P-core 0 (smp_id:0x6, MPIDR 0x10100, UID 6),
+  which is placed first per ACPI 6.3 section 5.2.12.14. AcpiPlatformDxe trims
+  inactive cores (e.g. cpu11 on the 11-core bin) against the live ADT.
+
+  Copyright (c) 2026 Aurora Silicon
+  SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT
+**/
+
+#include <Library/AcpiLib.h>
+#include <Library/ArmLib.h>
+#include <Library/PcdLib.h>
+#include <IndustryStandard/Acpi63.h>
+#include <Acpi/AcpiHeader.h>
+#include "T6030Topology.h"
+
+#define T6030_PMU_IRQ 23 /* PMU PPI, as on T6031 */
+
+STATIC_ASSERT (
+  T6030_GICD_CARRIER_BASE == FixedPcdGet64 (PcdGicDistributorBase) &&
+  T6030_GICR_CARRIER_BASE == FixedPcdGet64 (PcdGicRedistributorsBase),
+  "T6030 MADT GIC carrier bases disagree with T6030FamilyPkg.dsc.inc PCDs"
+  );
+
+#define MADT_GICR_INIT()  {                                                    \
+   EFI_ACPI_6_4_GICR,                        /* Type */                       \
+   sizeof (EFI_ACPI_6_4_GICR_STRUCTURE),     /* Length */                     \
+   EFI_ACPI_RESERVED_WORD,                   /* Reserved */                   \
+   T6030_GICR_CARRIER_BASE,                  /* DiscoveryRangeBaseAddress */  \
+   T6030_GICR_FRAME_SIZE * FixedPcdGet32 (PcdCoreCount) /* DiscoveryRangeLength */ \
+}
+
+#define MADT_GIC_V2M_INIT()  {                                                 \
+   EFI_ACPI_6_3_GIC_MSI_FRAME,                   /* Type */                    \
+   sizeof (EFI_ACPI_6_3_GIC_MSI_FRAME_STRUCTURE), /* Length */                 \
+   EFI_ACPI_RESERVED_WORD,                       /* Reserved1 */               \
+   0,                                            /* GicMsiFrameId */           \
+   T6030_GIC_V2M_BASE,                           /* PhysicalBaseAddress */     \
+   EFI_ACPI_6_3_SPI_COUNT_BASE_SELECT,           /* Flags */                   \
+   T6030_GIC_V2M_SPI_COUNT,                      /* SPICount */                \
+   T6030_GIC_V2M_SPI_BASE                        /* SPIBase */                 \
+}
+
+STATIC_ASSERT (
+  sizeof (EFI_ACPI_6_3_GIC_MSI_FRAME_STRUCTURE) == 24,
+  "GICv2m MADT subtable must be 24 bytes per ACPI 6.3 Table 5-60"
+  );
+
+#pragma pack (1)
+
+typedef struct {
+  EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER  Header;
+  EFI_ACPI_6_3_GIC_STRUCTURE                           GicInterfaces[T6030_CPU_COUNT];
+  EFI_ACPI_6_0_GIC_DISTRIBUTOR_STRUCTURE               GicDistributor;
+  EFI_ACPI_6_4_GICR_STRUCTURE                          GicRedistributor;
+  //
+  // GICv2m MSI Frame for FEAT_NV2 GICv3 boots: exposes 16 SPIs (144..159)
+  // bridged by Aura to T6030 apcie AIC3 MSI lines 1342..1357 so PCIe Wi-Fi,
+  // Bluetooth, and SDXC get native MSI under Hyper-V. Stripped automatically
+  // by AcpiPlatformDxe / DeviceBootManagerLib when booting bare-metal EL1
+  // with native AIC3 CSRT (HalExtAppleInterruptController owns MSIs there).
+  //
+  EFI_ACPI_6_3_GIC_MSI_FRAME_STRUCTURE                 GicMsiFrame;
+} MULTIPLE_APIC_DESCRIPTION_TABLE;
+
+#pragma pack ()
+
+MULTIPLE_APIC_DESCRIPTION_TABLE  Madt = {
+  {
+    __ACPI_HEADER (
+      EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_SIGNATURE,
+      MULTIPLE_APIC_DESCRIPTION_TABLE,
+      EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_REVISION
+    ),
+    0, // LocalApicAddress
+    0, // Flags
+  },
+  {
+    // Bootstrap CPU: cluster 1 P-core 0 (cpu6, smp_id=6)
+    EFI_ACPI_6_3_GICC_STRUCTURE_INIT(
+        6, 6, GET_MPIDR(0, 1, 1, 0), EFI_ACPI_6_3_GIC_ENABLED,
+        T6030_PMU_IRQ, 0, 0, 0, 25, 0 /* GicRBase */, 1, 0),
+
+    // Cluster 0 E-cores (cpu0..5)
+    EFI_ACPI_6_3_GICC_STRUCTURE_INIT(
+        0, 0, GET_MPIDR(0, 0, 0, 0), EFI_ACPI_6_3_GIC_ENABLED,
+        T6030_PMU_IRQ, 0, 0, 0, 25, 0 /* GicRBase */, 0, 0),
+    EFI_ACPI_6_3_GICC_STRUCTURE_INIT(
+        1, 1, GET_MPIDR(0, 0, 0, 1), EFI_ACPI_6_3_GIC_ENABLED,
+        T6030_PMU_IRQ, 0, 0, 0, 25, 0 /* GicRBase */, 0, 0),
+    EFI_ACPI_6_3_GICC_STRUCTURE_INIT(
+        2, 2, GET_MPIDR(0, 0, 0, 2), EFI_ACPI_6_3_GIC_ENABLED,
+        T6030_PMU_IRQ, 0, 0, 0, 25, 0 /* GicRBase */, 0, 0),
+    EFI_ACPI_6_3_GICC_STRUCTURE_INIT(
+        3, 3, GET_MPIDR(0, 0, 0, 3), EFI_ACPI_6_3_GIC_ENABLED,
+        T6030_PMU_IRQ, 0, 0, 0, 25, 0 /* GicRBase */, 0, 0),
+    EFI_ACPI_6_3_GICC_STRUCTURE_INIT(
+        4, 4, GET_MPIDR(0, 0, 0, 4), EFI_ACPI_6_3_GIC_ENABLED,
+        T6030_PMU_IRQ, 0, 0, 0, 25, 0 /* GicRBase */, 0, 0),
+    EFI_ACPI_6_3_GICC_STRUCTURE_INIT(
+        5, 5, GET_MPIDR(0, 0, 0, 5), EFI_ACPI_6_3_GIC_ENABLED,
+        T6030_PMU_IRQ, 0, 0, 0, 25, 0 /* GicRBase */, 0, 0),
+
+    // Remaining Cluster 1 P-cores (cpu7..11)
+    EFI_ACPI_6_3_GICC_STRUCTURE_INIT(
+        7, 7, GET_MPIDR(0, 1, 1, 1), EFI_ACPI_6_3_GIC_ENABLED,
+        T6030_PMU_IRQ, 0, 0, 0, 25, 0 /* GicRBase */, 1, 0),
+    EFI_ACPI_6_3_GICC_STRUCTURE_INIT(
+        8, 8, GET_MPIDR(0, 1, 1, 2), EFI_ACPI_6_3_GIC_ENABLED,
+        T6030_PMU_IRQ, 0, 0, 0, 25, 0 /* GicRBase */, 1, 0),
+    EFI_ACPI_6_3_GICC_STRUCTURE_INIT(
+        9, 9, GET_MPIDR(0, 1, 1, 3), EFI_ACPI_6_3_GIC_ENABLED,
+        T6030_PMU_IRQ, 0, 0, 0, 25, 0 /* GicRBase */, 1, 0),
+    EFI_ACPI_6_3_GICC_STRUCTURE_INIT(
+        10, 10, GET_MPIDR(0, 1, 1, 4), EFI_ACPI_6_3_GIC_ENABLED,
+        T6030_PMU_IRQ, 0, 0, 0, 25, 0 /* GicRBase */, 1, 0),
+    EFI_ACPI_6_3_GICC_STRUCTURE_INIT(
+        11, 11, GET_MPIDR(0, 1, 1, 5), EFI_ACPI_6_3_GIC_ENABLED,
+        T6030_PMU_IRQ, 0, 0, 0, 25, 0 /* GicRBase */, 1, 0),
+  },
+  EFI_ACPI_6_0_GIC_DISTRIBUTOR_INIT (0, T6030_GICD_CARRIER_BASE, 0, 3),
+  MADT_GICR_INIT (),
+  MADT_GIC_V2M_INIT ()
+};
+
+VOID *CONST  ReferenceAcpiTable = &Madt;

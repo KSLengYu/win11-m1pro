@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = iMac24M4Pkg
+  PACKAGE_GUID                   = 921957ae-1efc-54e4-81af-78ff6044faeb
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  giMac24M4PkgTokenSpaceGuid = { 0xa280b4c0, 0xcb9b, 0x54bb, { 0x90, 0x5e, 0x34, 0xba, 0x41, 0x1c, 0xa9, 0x46 } }
+

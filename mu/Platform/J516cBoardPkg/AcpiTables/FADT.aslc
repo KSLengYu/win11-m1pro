@@ -1,0 +1,80 @@
+/** @file
+  Fixed ACPI Description Table (FADT) for J516c (MacBook Pro 16-inch, M3 Max).
+
+  Hardware-reduced ACPI mode, PSCI over SMC, power button as control.
+  LOW_POWER_S0_IDLE_CAPABLE is deliberately NOT set because the J516c CPU
+  SSDT (Cpus.asl) does not declare _LPI methods.
+
+  Copyright (c) 2025 AppleWOA authors.
+  Copyright (c) 2026 Aurora Silicon
+  SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT
+**/
+
+#include <Library/AcpiLib.h>
+#include <IndustryStandard/Acpi64.h>
+#include <Acpi/AcpiHeader.h>
+
+EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE Fadt = {
+    __ACPI_HEADER (
+      EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE_SIGNATURE,
+      EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE,
+      EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE_REVISION
+      ),
+    0,                              // FIRMWARE_CTRL
+    0,                              // DSDT
+    EFI_ACPI_RESERVED_BYTE,         // Reserved0
+    EFI_ACPI_6_4_PM_PROFILE_MOBILE, // Preferred_PM_Profile
+    0,                              // SCI_INT
+    0,                              // SMI_CMD
+    0,                              // ACPI_ENABLE
+    0,                              // ACPI_DISABLE
+    0,                              // S4BIOS_REQ
+    0,                              // PSTATE_CNT
+    0,                              // PM1a_EVT_BLK
+    0,                              // PM1b_EVT_BLK
+    0,                              // PM1a_CNT_BLK
+    0,                              // PM1b_CNT_BLK
+    0,                              // PM2_CNT_BLK
+    0,                              // PM_TMR_BLK
+    0,                              // GPE0_BLK
+    0,                              // GPE1_BLK
+    0,                              // PM1_EVT_LEN
+    0,                              // PM1_CNT_LEN
+    0,                              // PM2_CNT_LEN
+    0,                              // PM_TMR_LEN
+    0,                              // GPE0_BLK_LEN
+    0,                              // GPE1_BLK_LEN
+    0,                              // GPE1_BASE
+    0,                              // CST_CNT
+    0,                              // P_LVL2_LAT
+    0,                              // P_LVL3_LAT
+    0,                              // FLUSH_SIZE
+    0,                              // FLUSH_STRIDE
+    0,                              // DUTY_OFFSET
+    0,                              // DUTY_WIDTH
+    0,                              // DAY_ALRM
+    0,                              // MON_ALRM
+    0,                              // CENTURY
+    0,                              // IAPC_BOOT_ARCH
+    0,                              // Reserved1
+    ((EFI_ACPI_6_4_HW_REDUCED_ACPI) | (EFI_ACPI_6_3_PWR_BUTTON)),
+    NULL_GAS,                       // RESET_REG
+    0,                              // RESET_VALUE
+    (EFI_ACPI_6_4_ARM_PSCI_COMPLIANT),
+    EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE_REVISION,
+    0,                              // X_FIRMWARE_CTRL
+    0,                              // X_DSDT
+    NULL_GAS,                       // X_PM1a_EVT_BLK
+    NULL_GAS,                       // X_PM1b_EVT_BLK
+    NULL_GAS,                       // X_PM1a_CNT_BLK
+    NULL_GAS,                       // X_PM1b_CNT_BLK
+    NULL_GAS,                       // X_PM2_CNT_BLK
+    NULL_GAS,                       // X_PM_TMR_BLK
+    NULL_GAS,                       // X_GPE0_BLK
+    NULL_GAS,                       // X_GPE1_BLK
+    ARM_GASN (0),                   // SLEEP_CONTROL_REG
+    ARM_GASN (0),                   // SLEEP_STATUS_REG
+    0                               // HypervisorVendorIdentity
+};
+
+VOID *CONST ReferenceAcpiTable = &Fadt;

@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+# J804 (MacBook Pro 14-inch, M6, T8152): conditionally install the gated Audio
+# (\_SB.AOPA, NTAS0081), FaceTime HD Camera ISP (\_SB.ISP0, AURA8190), and
+# Touch ID (\_SB.MESA, NTAS00B0) SSDTs when Aura EL2 J8MEDCAP reports them
+# prepared.
+#
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = J804MediaAcpiDxe
+  FILE_GUID = 5E21A940-3C7B-4A8D-B16E-2F904D8C17A3
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT = J804MediaAcpiEntry
+
+[Sources]
+  J804MediaAcpiDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+  MacBookPro2026Pkg/MacBookPro2026Pkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  AcpiLib
+  AppleDTLib
+  ArmHvcLib
+  ArmLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  PcdLib
+
+[FixedPcd]
+  gAppleSiliconPkgTokenSpaceGuid.PcdAdtPointer
+
+[Protocols]
+  gEfiAcpiTableProtocolGuid
+
+[Depex]
+  gEfiAcpiTableProtocolGuid

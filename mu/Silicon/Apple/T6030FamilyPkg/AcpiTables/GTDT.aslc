@@ -1,0 +1,20 @@
+/** @file
+  T6030 Generic Timer Description Table (GTDT) using GICv3 PPI GSIVs.
+
+  Matches the startup-carrier and HalExtAppleInterruptController contract
+  (NTASI_GIC_GTDT_VIRTUAL_LINE == 27), mirroring T6031FamilyPkg/AcpiTables/GTDT.aslc.
+
+  Copyright (c) 2026 Aurora Silicon.
+  SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT
+**/
+
+#include "T6030Topology.h"
+
+#define APPLE_GTDT_SECURE_EL1_GSIV     T6030_GTDT_SECURE_EL1_GSIV
+#define APPLE_GTDT_NONSECURE_EL1_GSIV  T6030_GTDT_NONSECURE_EL1_GSIV
+#define APPLE_GTDT_VIRTUAL_EL1_GSIV    T6030_GTDT_VIRTUAL_EL1_GSIV
+#define APPLE_GTDT_NONSECURE_EL2_GSIV  T6030_GTDT_NONSECURE_EL2_GSIV
+#define APPLE_GTDT_VIRTUAL_EL2_GSIV    28
+#define APPLE_GTDT_VIRTUAL_EL2_FLAGS   GTDT_GTIMER_FLAGS
+
+#include <Acpi/AppleGtdtTable.h>

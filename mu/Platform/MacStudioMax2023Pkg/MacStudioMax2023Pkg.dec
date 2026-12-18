@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacStudioMax2023Pkg
+  PACKAGE_GUID                   = e930af19-b2d9-5b9c-964a-78c22f7f9f62
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacStudioMax2023PkgTokenSpaceGuid = { 0x6922c048, 0x2451, 0x598f, { 0xad, 0xc4, 0x37, 0xf8, 0x3a, 0x9c, 0x0d, 0x3d } }
+

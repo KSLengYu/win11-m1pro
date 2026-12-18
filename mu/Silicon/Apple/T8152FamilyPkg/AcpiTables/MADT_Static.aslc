@@ -1,0 +1,103 @@
+/** @file
+  Multiple APIC Description Table for the T8152 family (Apple M6).
+
+  12 cores in 3 asymmetric clusters:
+    CLU0: 6 E-cores (UIDs 0..5,   MPIDR 0x00000..0x00005, efficiency 0)
+    CLU1: 2 P-cores (UIDs 6..7,   MPIDR 0x10100..0x10101, efficiency 2)
+    CLU2: 4 M-cores (UIDs 8..11,  MPIDR 0x40102..0x40105, efficiency 1)
+
+  Bootstrap CPU6 (MPIDR 0x10100) is listed first per ACPI 5.2.12.14.
+  AcpiPlatformDxe trims absent/binned cores against the live ADT and strips
+  the GICv2m MSI frame automatically on bare-metal EL1 (retaining it under
+  Hyper-V NV2).
+
+  Copyright (c) 2026 Aurora Silicon
+  SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT
+**/
+
+#include <Library/AcpiLib.h>
+#include <Library/ArmLib.h>
+#include <Library/PcdLib.h>
+#include <IndustryStandard/Acpi64.h>
+#include <Acpi/AcpiHeader.h>
+#include "T8152J804Topology.h"
+
+#define T8152_PMU_IRQ         23
+#define T8152_VGIC_MAINT_IRQ  25
+#define T8152_GICR_STRIDE     0x20000ULL
+
+#define T8152_GICC_INIT(Uid, Mpidr, Efficiency) \
+  EFI_ACPI_6_3_GICC_STRUCTURE_INIT (            \
+    (Uid), (Uid), (Mpidr),                      \
+    EFI_ACPI_6_3_GIC_ENABLED,                   \
+    T8152_PMU_IRQ,                              \
+    0, 0, 0,                                    \
+    T8152_VGIC_MAINT_IRQ,                       \
+    0,                                          \
+    (Efficiency),                               \
+    0                                           \
+    )
+
+#pragma pack (1)
+typedef struct {
+  EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER  Header;
+  EFI_ACPI_6_3_GIC_STRUCTURE                           GicInterfaces[T8152_J804_CPU_COUNT];
+  EFI_ACPI_6_0_GIC_DISTRIBUTOR_STRUCTURE               GicDistributor;
+  EFI_ACPI_6_4_GICR_STRUCTURE                          GicRedistributor;
+  EFI_ACPI_6_3_GIC_MSI_FRAME_STRUCTURE                 GicMsiFrame;
+} T8152_MULTIPLE_APIC_DESCRIPTION_TABLE;
+#pragma pack ()
+
+T8152_MULTIPLE_APIC_DESCRIPTION_TABLE  Madt = {
+  {
+    __ACPI_HEADER (
+      EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_SIGNATURE,
+      T8152_MULTIPLE_APIC_DESCRIPTION_TABLE,
+      EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_REVISION
+      ),
+    0,
+    0
+  },
+  {
+    // Bootstrap CPU first (ADT cpu6, P-core 0).
+    T8152_GICC_INIT (6,  0x10100, T8152_J804_P_EFFICIENCY_CLASS),
+    T8152_GICC_INIT (7,  0x10101, T8152_J804_P_EFFICIENCY_CLASS),
+    // M-cores (cluster 2, UIDs 8..11).
+    T8152_GICC_INIT (8,  0x40102, T8152_J804_M_EFFICIENCY_CLASS),
+    T8152_GICC_INIT (9,  0x40103, T8152_J804_M_EFFICIENCY_CLASS),
+    T8152_GICC_INIT (10, 0x40104, T8152_J804_M_EFFICIENCY_CLASS),
+    T8152_GICC_INIT (11, 0x40105, T8152_J804_M_EFFICIENCY_CLASS),
+    // E-cores (cluster 0, UIDs 0..5).
+    T8152_GICC_INIT (0,  0x00000, T8152_J804_E_EFFICIENCY_CLASS),
+    T8152_GICC_INIT (1,  0x00001, T8152_J804_E_EFFICIENCY_CLASS),
+    T8152_GICC_INIT (2,  0x00002, T8152_J804_E_EFFICIENCY_CLASS),
+    T8152_GICC_INIT (3,  0x00003, T8152_J804_E_EFFICIENCY_CLASS),
+    T8152_GICC_INIT (4,  0x00004, T8152_J804_E_EFFICIENCY_CLASS),
+    T8152_GICC_INIT (5,  0x00005, T8152_J804_E_EFFICIENCY_CLASS),
+  },
+  EFI_ACPI_6_0_GIC_DISTRIBUTOR_INIT (
+    0,
+    FixedPcdGet64 (PcdGicDistributorBase),
+    0,
+    EFI_ACPI_6_0_GIC_V3
+    ),
+  {
+    EFI_ACPI_6_4_GICR,
+    sizeof (EFI_ACPI_6_4_GICR_STRUCTURE),
+    EFI_ACPI_RESERVED_WORD,
+    FixedPcdGet64 (PcdGicRedistributorsBase),
+    T8152_GICR_STRIDE * FixedPcdGet32 (PcdCoreCount)
+  },
+  {
+    EFI_ACPI_6_3_GIC_MSI_FRAME,
+    sizeof (EFI_ACPI_6_3_GIC_MSI_FRAME_STRUCTURE),
+    EFI_ACPI_RESERVED_WORD,
+    0,
+    T8152_J804_GIC_V2M_BASE,
+    EFI_ACPI_6_3_SPI_COUNT_BASE_SELECT,
+    T8152_J804_GIC_V2M_SPI_COUNT,
+    T8152_J804_GIC_V2M_SPI_BASE
+  },
+};
+
+VOID  *CONST  ReferenceAcpiTable = &Madt;

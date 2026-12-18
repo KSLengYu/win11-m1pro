@@ -1,0 +1,64 @@
+## @file
+#  AppleMtpHidDxe - Native UEFI ConIn keyboard console driver over Apple MTP
+#  DockChannel (M2-and-later Apple Silicon laptops, including J813 & J815).
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001000c
+  BASE_NAME                      = AppleMtpHidDxe
+  FILE_GUID                      = 0a22f551-80a7-4d6c-a5c6-0b1de41c6353
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 2.0
+  ENTRY_POINT                    = AppleMtpHidDxeInitialize
+
+[Sources]
+  AppleMtpConInCore.c
+  AppleMtpConInCore.h
+  AppleMtpHidDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  ArmPkg/ArmPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+
+[LibraryClasses]
+  AppleDTLib
+  AuroraNtfsLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DxeServicesTableLib
+  IoLib
+  MemoryAllocationLib
+  PcdLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Guids]
+  gAppleMtpConsoleDevicePathGuid
+  gEfiEventExitBootServicesGuid
+
+[Protocols]
+  gEfiBlockIoProtocolGuid               ## CONSUMES
+  gEfiDevicePathProtocolGuid            ## PRODUCES
+  gEfiSimpleFileSystemProtocolGuid      ## CONSUMES
+  gEfiSimplePointerProtocolGuid         ## PRODUCES
+  gEfiSimpleTextInProtocolGuid          ## PRODUCES
+  gEfiSimpleTextInputExProtocolGuid     ## PRODUCES
+  gAppleMtpConsoleControlProtocolGuid   ## PRODUCES
+
+[Pcd]
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleMtpStagingBase
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleMtpStagingDva
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleMtpStagingSize
+
+[Depex]
+  TRUE

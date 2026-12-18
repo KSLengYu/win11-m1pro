@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacBookPro14Max2023Pkg
+  PACKAGE_GUID                   = ade1ce24-d613-5f99-b560-67a6c2e3994f
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacBookPro14Max2023PkgTokenSpaceGuid = { 0xc3cdeaf2, 0xcb67, 0x5a0e, { 0x85, 0xd5, 0x45, 0x06, 0xca, 0x53, 0x80, 0x42 } }
+

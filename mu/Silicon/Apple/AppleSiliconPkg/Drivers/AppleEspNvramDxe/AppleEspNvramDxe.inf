@@ -1,0 +1,60 @@
+## @file
+#  AppleEspNvramDxe - Persistent non-volatile UEFI variable store backed by a
+#  dual-slot CRC32-verified snapshot on the GPT FAT32 EFI System Partition.
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AppleEspNvramDxe
+  FILE_GUID                      = 6f4d8e12-3b94-4a75-92c1-08e7d3f51a24
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = AppleEspNvramDxeEntryPoint
+
+[Sources]
+  AppleEspNvramCore.h
+  AppleEspNvramCore.c
+  AppleEspNvramDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  PcdLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Guids]
+  gEfiAuthenticatedVariableGuid
+  gEfiEventBeforeExitBootServicesGuid
+  gEfiEventExitBootServicesGuid
+  gEfiEventReadyToBootGuid
+  gEfiFileInfoGuid
+  gEfiPartTypeSystemPartGuid
+
+[Protocols]
+  gAppleEspNvramProtocolGuid                     ## PRODUCES
+  gEfiBlockIoProtocolGuid                        ## CONSUMES
+  gEfiDevicePathProtocolGuid                     ## CONSUMES
+  gEfiPartitionInfoProtocolGuid                  ## CONSUMES
+  gEfiResetNotificationProtocolGuid              ## CONSUMES
+  gEfiSimpleFileSystemProtocolGuid               ## CONSUMES
+
+[Pcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvStoreReserved  ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdVariableStoreSize           ## CONSUMES
+
+[Depex]
+  gEfiVariableArchProtocolGuid AND gEfiVariableWriteArchProtocolGuid

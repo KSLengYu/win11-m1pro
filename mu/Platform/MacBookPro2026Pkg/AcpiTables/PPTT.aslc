@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//
+// J804 (T8152 / Apple M6) Processor Properties Topology Table (PPTT).
+//
+// 12 cores in 3 asymmetric clusters matching DSDT.asl and MADT.aslc:
+//   CLU0 (_UID 0x100): 6 E-cores (ACPI UIDs 0..5)
+//   CLU1 (_UID 0x101): 2 P-cores (ACPI UIDs 6..7)
+//   CLU2 (_UID 0x102): 4 M-cores (ACPI UIDs 8..11)
+//
+#include <Library/AcpiLib.h>
+#include <Library/ArmLib.h>
+#include <Library/PcdLib.h>
+#include <IndustryStandard/Acpi64.h>
+#include <Acpi/AcpiHeader.h>
+#include <Acpi/SgiAcpiHeader.h>
+
+#define J804_ECORE_COUNT  6
+#define J804_PCORE_COUNT  2
+#define J804_MCORE_COUNT  4
+
+#define J804_CLU0_UID  0x100
+#define J804_CLU1_UID  0x101
+#define J804_CLU2_UID  0x102
+
+#pragma pack (1)
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR  Core;
+} J804_PPTT_CORE;
+
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR  Cluster;
+  J804_PPTT_CORE                         Cores[J804_ECORE_COUNT];
+} J804_PPTT_ECORE_CLUSTER;
+
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR  Cluster;
+  J804_PPTT_CORE                         Cores[J804_PCORE_COUNT];
+} J804_PPTT_PCORE_CLUSTER;
+
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR  Cluster;
+  J804_PPTT_CORE                         Cores[J804_MCORE_COUNT];
+} J804_PPTT_MCORE_CLUSTER;
+
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR  Package;
+  J804_PPTT_ECORE_CLUSTER                ECoreCluster;
+  J804_PPTT_PCORE_CLUSTER                PCoreCluster;
+  J804_PPTT_MCORE_CLUSTER                MCoreCluster;
+} J804_PPTT_PACKAGE;
+
+typedef struct {
+  EFI_ACPI_6_4_PROCESSOR_PROPERTIES_TOPOLOGY_TABLE_HEADER  Header;
+  J804_PPTT_PACKAGE                                        Pkg;
+} J804_PPTT;
+#pragma pack ()
+
+#define J804_CORE_INIT(ClusterField, AcpiUid)                                  \
+  {                                                                            \
+    EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR_INIT (                               \
+      sizeof (EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR),                          \
+      PPTT_PROCESSOR_CORE_FLAGS,                                               \
+      OFFSET_OF (J804_PPTT, Pkg.ClusterField),                                 \
+      (AcpiUid),                                                               \
+      0                                                                        \
+      )                                                                        \
+  }
+
+J804_PPTT  Pptt = {
+  {
+    __ACPI_HEADER (
+      EFI_ACPI_6_4_PROCESSOR_PROPERTIES_TOPOLOGY_TABLE_STRUCTURE_SIGNATURE,
+      J804_PPTT,
+      EFI_ACPI_6_4_PROCESSOR_PROPERTIES_TOPOLOGY_TABLE_REVISION
+      )
+  },
+  {
+    EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR_INIT (
+      OFFSET_OF (J804_PPTT_PACKAGE, ECoreCluster),
+      PPTT_PROCESSOR_PACKAGE_FLAGS,
+      0,
+      0,
+      0
+      ),
+    {
+      EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR_INIT (
+        OFFSET_OF (J804_PPTT_ECORE_CLUSTER, Cores),
+        PPTT_PROCESSOR_CLUSTER_FLAGS,
+        OFFSET_OF (J804_PPTT, Pkg.Package),
+        J804_CLU0_UID,
+        0
+        ),
+      {
+        J804_CORE_INIT (ECoreCluster, 0),
+        J804_CORE_INIT (ECoreCluster, 1),
+        J804_CORE_INIT (ECoreCluster, 2),
+        J804_CORE_INIT (ECoreCluster, 3),
+        J804_CORE_INIT (ECoreCluster, 4),
+        J804_CORE_INIT (ECoreCluster, 5),
+      }
+    },
+    {
+      EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR_INIT (
+        OFFSET_OF (J804_PPTT_PCORE_CLUSTER, Cores),
+        PPTT_PROCESSOR_CLUSTER_FLAGS,
+        OFFSET_OF (J804_PPTT, Pkg.Package),
+        J804_CLU1_UID,
+        0
+        ),
+      {
+        J804_CORE_INIT (PCoreCluster, 6),
+        J804_CORE_INIT (PCoreCluster, 7),
+      }
+    },
+    {
+      EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR_INIT (
+        OFFSET_OF (J804_PPTT_MCORE_CLUSTER, Cores),
+        PPTT_PROCESSOR_CLUSTER_FLAGS,
+        OFFSET_OF (J804_PPTT, Pkg.Package),
+        J804_CLU2_UID,
+        0
+        ),
+      {
+        J804_CORE_INIT (MCoreCluster, 8),
+        J804_CORE_INIT (MCoreCluster, 9),
+        J804_CORE_INIT (MCoreCluster, 10),
+        J804_CORE_INIT (MCoreCluster, 11),
+      }
+    }
+  }
+};
+
+VOID *CONST  ReferenceAcpiTable = &Pptt;

@@ -1,0 +1,21 @@
+## @file
+#  J516cBoardPkg -- ACPI describing the logic board of the MacBook Pro
+#  (16-inch, M3 Max, 16 CPU cores, Nov 2023, Mac15,9 / T6031).
+#
+#  Measured on live J516c hardware (macOS 27.2 ADT, live Aura boot).
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = J516cBoardPkg
+  PACKAGE_GUID                   = b3e2d8a1-6c4e-4b7f-9a1d-516c60310001
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  gJ516cBoardPkgTokenSpaceGuid = { 0xb3e2d8a2, 0x6c4e, 0x4b7f, { 0x9a, 0x1d, 0x51, 0x6c, 0x60, 0x31, 0x00, 0x02 } }

@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacStudioUltra2025Pkg
+  PACKAGE_GUID                   = ff282c34-682e-52b5-a33e-81534f225f16
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacStudioUltra2025PkgTokenSpaceGuid = { 0x3baa111f, 0x9a66, 0x5ddc, { 0x92, 0x6b, 0x2f, 0x44, 0x9b, 0x98, 0x03, 0xd1 } }
+

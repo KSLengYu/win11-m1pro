@@ -1,0 +1,45 @@
+## @file
+#  AppleAuthVarInitDxe - Early DXE driver (APRIORI DXE before VariableRuntimeDxe)
+#  that allocates the 512 KiB EfiRuntimeServicesData authenticated variable store,
+#  adopts any pre-staged store from Aura (/chosen/aura,windows-secboot-v1), and
+#  publishes its physical base via PcdEmuVariableNvStoreReserved.
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AppleAuthVarInitDxe
+  FILE_GUID                      = c84b31a9-7d2e-4f10-b3a6-5e921c840f73
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = AppleAuthVarInitDxeEntryPoint
+
+[Sources]
+  AppleAuthVarInitDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+
+[LibraryClasses]
+  AppleDTLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  PcdLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gEfiAuthenticatedVariableGuid                  ## CONSUMES
+
+[Pcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdVariableStoreSize          ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvStoreReserved ## PRODUCES
+
+[Depex]
+  gEfiPcdProtocolGuid

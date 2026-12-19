@@ -1,0 +1,50 @@
+# Meson cross-file: build vkd3d-proton (D3D12 -> Vulkan) for Windows on
+# x86_64 (x86_64-w64-mingw32) using the llvm-mingw toolchain.
+#
+# Modeled on gpu/vkd3d-port/cross-aarch64-windows.txt (same toolchain, same
+# [binaries]/[host_machine]/[properties] shape) and on
+# gpu/dxvk-port/cross-x86_64-windows.txt / gpu/honeykrisp-port/
+# cross-x86_64-windows.txt for the x86_64 [host_machine] block. Per
+# docs/gpu/directx-layer-plan.md §4.1: "Same arch matrix as DXVK; x64 is
+# the only world that matters initially" — this is also, unlike aarch64,
+# a target vkd3d-proton's own build-win64.txt template already assumes
+# (x86_64-w64-mingw32-gcc), so this file is closer to upstream's own intent
+# than the aarch64 one had to be, same relationship the DXVK x86_64
+# cross-file has to its aarch64 sibling.
+#
+#   meson setup build-win-x64 \
+#     --cross-file windows-on-apple-silicon/gpu/vkd3d-port/cross-x86_64-windows.txt
+#
+# Toolchain: github.com/mstorsjo/llvm-mingw release 20260616 (clang 22.1.8),
+# installed at $TOOLCHAINS/llvm-mingw (symlink to the dated dir).
+# Verified: emits PE32+ x86-64 for MS Windows.
+
+[binaries]
+c       = '$TOOLCHAINS/llvm-mingw/bin/x86_64-w64-mingw32-clang'
+cpp     = '$TOOLCHAINS/llvm-mingw/bin/x86_64-w64-mingw32-clang++'
+ar      = '$TOOLCHAINS/llvm-mingw/bin/llvm-ar'
+strip   = '$TOOLCHAINS/llvm-mingw/bin/llvm-strip'
+ranlib  = '$TOOLCHAINS/llvm-mingw/bin/llvm-ranlib'
+windres = '$TOOLCHAINS/llvm-mingw/bin/x86_64-w64-mingw32-windres'
+dlltool = '$TOOLCHAINS/llvm-mingw/bin/llvm-dlltool'
+# See cross-aarch64-windows.txt for the full explanation of why this entry
+# exists (vkd3d-proton's find_program('widl', required: false) falls back
+# to widl-mingw-tools-fallback, matching upstream's own build-win64.txt
+# key name). llvm-mingw ships a per-triple widl
+# (`x86_64-w64-mingw32-widl`), a host-native (Mach-O universal) binary —
+# same as the aarch64 one, just matched to this cross-file's target triple.
+widl-mingw-tools-fallback = '$TOOLCHAINS/llvm-mingw/bin/x86_64-w64-mingw32-widl'
+# glslangValidator: see cross-aarch64-windows.txt — same brew-installed
+# binary, target-arch-agnostic (runs on macOS regardless of which mingw
+# triple the Windows side targets), no new entry needed here either.
+
+[host_machine]
+system     = 'windows'
+cpu_family = 'x86_64'
+cpu        = 'x86_64'
+endian     = 'little'
+
+[properties]
+# Codegen/host tools (widl, glslang) run natively; the target is Windows
+# x86_64.
+needs_exe_wrapper = true

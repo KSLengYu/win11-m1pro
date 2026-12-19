@@ -1,0 +1,40 @@
+# Cold compute lifecycle — failure model before implementation
+
+Baseline: `dd7b4981bf5046a8c5ba1380e73c8d12d7f6c6de` (0.19.22 KMD plus metadata-only qualification probe). Written before changing production code. The original cases.json is preserved as the pre-code acceptance inventory; execution evidence is recorded separately by run.py and the build receipt. Root supplied run-58-boot117-gpu-compute: real render → copy → after image/fence PASS. This is the render-first reference, not proof of cold queue startup.
+
+## Existing contract and genuine gap
+
+`AppleAgxWddmG17Render.c:1893` refuses a compute when the device has no job, before opening or submitting it. `agxw_g17_job_check_compute:2404` requires an already published owner. `agxw_g17_job_submit_compute:2568` requires that owner, no outstanding generation and the matching VM; `agxw_g17_compute_session_admit:779` also requires a nonzero retired graphics generation. `agxw_g17_job_open:3460` constructs the owner through the first render's translated shape. This lifecycle is byte-identical to the 0.19.21 ring baseline for the relevant core, miniport and existing E2E files.
+
+The existing compute path depends on the real retained context, USC directory/free list/blocks and firmware allocator counters, shared control record, compute storage, queue12 registration and the outer ring. A successful cold path must construct and validate those resources from the actual compute input without a synthetic render, forged graphics generation, discarded context identity, or skipped completion condition. Lazy graphics must preserve the already-used common allocator and outer-ring state. The prior handoff bug documented at job.c:3203 demonstrates that rebuilding lists without their firmware counters is unsafe.
+
+Keep the adapter-wide single owner, serialized submit/fence ordering, actual mapped stream-word validation, existing profile/TIB restrictions, lifetime fault semantics, 64-slot generation record ring and all G17 shared/primary allocation guards. Full D3D11 probe ordering and dimensions remain unchanged. Changed render shape is a subsequent transaction feature, not justification to remove current geometry checks.
+
+## Failure boundaries
+
+1. **Before publication:** malformed payload, unreadable/mismatched mapped words, wrong VM/context, occupied fixed VA/registration, allocation failure or mapping collision must not publish a queue, advance an outer cursor, accept a successful fence or manufacture a generation. Record any retained allocations honestly; retry is allowed only when the actual ownership state proves it safe.
+2. **After the first firmware-visible write:** partial install, invalid acknowledgement, crash, recovery, timeout, TDR or cancellation must preserve referenced memory and become terminal for that owner. A late completion cannot resurrect it, publish queued work or report a fence twice.
+3. **Cold retirement:** generation zero means graphics has never run. Compute-only retirement and handoff must check every installed queue and shared completion condition without dereferencing absent graphics objects or inventing graphics completion.
+4. **Lazy graphics after compute:** initialize only genuinely absent graphics resources at the real requested shape. Preserve USC free-list/counter coherence, queue12 state, current outer head and VM identity. A prepublication failure must leave the old retired compute owner intact or explicitly terminal; it may not silently reinitialize it.
+5. **Object inventory and handoff:** every mapped retained allocation must be covered exactly and within capacity. Missing/unmapped/oversize/capacity failure must fail closed, not be skipped by the miniport census. Scrub client-visible state and reconstruct allocator lists/counters together before a different VM can see aliases. No new release/unmap API is assumed.
+6. **Evidence:** the existing firmware model performs a programmed fill/copy effect keyed by pipeline VA and assumes render-created resources. Its output is host-lifecycle evidence, not execution of the shader or proof of an unknown cold firmware handshake. Preserve that distinction in every receipt.
+
+## E2E mechanism
+
+Extend the production-core flow in `integration/agx-wddm-g17-compute-km/e2e.c` and its shared model `integration/agx-wddm-g17-job/replay.c`, retaining the current ring suite and targeted mutation checks. The miniport `km_*` is currently mirrored, not compiled on the host; updated routing must be source-bound and reviewed against the real miniport. Do not replace core calls with a lifecycle-only mock. The planned case inventory is `cases.json`.
+
+Each full sequence starts with boot, actual VM mappings and real payload bytes, then admission, allocation/mapping, publication, model completion, fence processing and teardown/handoff. Faults are inserted at the actual callback or publication boundary, not by setting a desired final status. Preserve command payload, mapped stream bytes, object/cursor/counter snapshots before and after, allocator calls, publication and fence traces, raw journal, decoded journal, generation records, output bytes and source/toolchain hashes. The result must identify executed, refused, failed and unavailable cases separately; no `designed` case counts as PASS.
+
+The new startup-model assumption must be explicit in an artifact. Hardware qualification separately requires a fresh held boot, exact signed candidate identity, healthy current owners, the complete cold compute payload and stream words, real queue12 registration/counters/stamp/report, output oracle and no loss/fault; then compute → real render → compute and compute-only destruction/handoff. Root alone controls hardware. Existing render-first success does not satisfy this gate.
+
+## Construction and shared-head details discovered before code
+- Graphics install/publish currently assumes outer0/2. Cold queue12 consumes real outer records first; graphics installation must require all consumers at the current head, publish there and wrap naturally, never reset outer state.
+- PB construction resets compact_next and graph construction resets USC. Cold storage occupies compact space first; lazy graphics must append after it and encode PB/graphics-only graph fields, preserving the existing USC owner/free list/UMA counters byte-for-byte.
+- Common readiness, graphics preparation and acknowledged graphics installation are separate facts. A common owner does not synthesize a render generation, scheduler completion, or installed graphics queue.
+- Before attach/publication, all allocated common/user mappings and guards must be validated. Absent optional graphics objects are allowed only before graphics construction; partially allocated/unmapped objects are errors, never silently omitted. Allocation/mapping failure during lazy graphics retains all storage and terminally closes that owner because there is no rollback/unmap contract.
+- Compute-only retirement requires real queue12 registration, all counters, scheduler/list/stamp/report and shared outer completion. Handoff after a render also verifies any installed compute queue; graphics-only retirement is not sufficient.
+- A late first graphics submit after compute must preserve queue12 event evidence (clear only graphics bits). Scrub restores only installed allocator families, preserves queue counters, removes client descriptors/command pointers and requires a new real command.
+- The startup model will assume firmware accepts the encoded common USC/UMA owner before any graphics queue. This is the new physical hypothesis, never inferred as a hardware PASS from the render-first reference.
+
+## Fault diagnostics discovered by callback failure sweep
+FC07 map transaction25 (first queue12 map) reaches fault diagnostics with no graphics queues/signals/list. The legacy unconditional graphics snapshot dereferences NULL. All diagnostic readers must encode absence without dereferencing it; absence must never satisfy graphics install/retirement. Preserve this exact callback-failure reproducer under sanitizers.

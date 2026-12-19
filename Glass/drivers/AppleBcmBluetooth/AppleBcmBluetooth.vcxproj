@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|ARM64"><Configuration>Debug</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64"><Configuration>Release</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{8FB68BF4-7160-47C9-8449-732061AC1C0F}</ProjectGuid>
+    <RootNamespace>AppleBcmBluetooth</RootNamespace>
+    <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
+    <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
+    <Platform Condition="'$(Platform)' == ''">ARM64</Platform>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <TargetVersion>Windows10</TargetVersion>
+    <DriverTargetPlatform>Windows Driver</DriverTargetPlatform>
+    <DriverType>KMDF</DriverType>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <ConfigurationType>Driver</ConfigurationType>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup><TargetName>AppleBcmBluetooth</TargetName></PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError></ClCompile>
+    <Link><EntryPointSymbol>FxDriverEntry</EntryPointSymbol></Link>
+    <DriverSign><FileDigestAlgorithm>sha256</FileDigestAlgorithm></DriverSign>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="AppleBcmBluetooth.c" />
+    <ClCompile Include="AppleBcmBluetoothCore.c" />
+    <ClCompile Include="AppleBcmBluetoothOtp.c" />
+    <ClCompile Include="AppleBcmBluetoothManifest.c" />
+    <ClCompile Include="AppleBcmBluetoothTelemetry.c" />
+    <ClCompile Include="..\AppleBcmCommon\AppleBcmRing.c" />
+    <!-- The one reconciled DART client contract and its shared transport.
+         AppleBcmBluetoothDart{,Core}.c are gone: they implemented a superseded
+         Bluetooth-only proposal that AppleDart.sys never published. -->
+    <ClCompile Include="..\AppleBcmCommon\AppleDartClientAbi.c" />
+    <ClCompile Include="..\AppleBcmCommon\AppleBcmDartClient.c" />
+    <ClCompile Include="..\AppleBcmCommon\AppleBcmMsiDiag.c" />
+    <ClCompile Include="..\AppleBcmCommon\AppleBcmInterruptDiag.c" />
+    <ClInclude Include="AppleBcmBluetooth.h" />
+    <ClInclude Include="AppleBcmBluetoothCore.h" />
+    <ClInclude Include="AppleBcmBluetoothOtp.h" />
+    <ClInclude Include="AppleBcmBluetoothManifest.h" />
+    <ClInclude Include="AppleBcmBluetoothTelemetry.h" />
+    <ClInclude Include="AppleBcmBluetoothDart.h" />
+    <ClInclude Include="..\AppleBcmCommon\AppleBcmRing.h" />
+    <ClInclude Include="..\AppleBcmCommon\AppleDartClientAbi.h" />
+    <ClInclude Include="..\AppleBcmCommon\AppleBcmDartClient.h" />
+    <Inf Include="AppleBcmBluetooth.inx"><Architecture>$(InfArch)</Architecture><SpecifyArchitecture>true</SpecifyArchitecture></Inf>
+    <FilesToPackage Include="$(TargetPath)" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

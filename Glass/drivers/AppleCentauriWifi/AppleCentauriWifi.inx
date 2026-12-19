@@ -1,0 +1,84 @@
+; SPDX-License-Identifier: MIT
+; Source prototype. Requires the platform provider described in ../AppleCentauriCommon/WINDOWS.md.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Net
+ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider = %Provider%
+DriverVer = 12/16/2026,0.2.4.0
+CatalogFile = AppleCentauriWifi.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NT$ARCH$.10.0...26100
+[Models.NT$ARCH$.10.0...26100]
+%Description% = Install, PCI\VEN_106B&DEV_1902
+%Description% = Install, AURORA\N1ALPHA
+
+[Install.NT]
+CopyFiles = DriverFiles
+AddReg = NetworkRegistration
+Characteristics = 0x84
+; AURORA\N1ALPHA is a PDO of AppleCentauriBus, not a pci.sys device: NDIS gets
+; PnPBus (15), as for inbox software-bus NetAdapterCx miniports. The adapter is a
+; WiFiCx extensible station: native 802.11 framing, so WlanSvc treats it as WLAN.
+BusType = 15
+*IfType = 71
+*MediaType = 16
+*PhysicalMediaType = 9
+NumberOfNetworkInterfaces = 1
+*IfConnectorPresent = 1
+*ConnectionType = 1
+*DirectionType = 0
+*AccessType = 2
+*HardwareLoopback = 0
+
+[NetworkRegistration]
+HKR,Ndi,Service,0,"AppleCentauriWifi"
+HKR,Ndi,CoServices,0x00010000,"AppleCentauriWifi"
+HKR,Ndi\Interfaces,UpperRange,0,"ndis5"
+HKR,Ndi\Interfaces,LowerRange,0,"wlan,ethernet"
+
+[Install.NT.Services]
+AddService = AppleCentauriWifi,0x00000002,Service
+[Service]
+DisplayName = %Description%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleCentauriWifi.sys
+
+[Install.NT.Wdf]
+KmdfService = AppleCentauriWifi,Kmdf
+[Kmdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Install.NT.HW]
+AddReg = DevicePolicy
+[DevicePolicy]
+HKR,,DeviceCharacteristics,0x00010001,0x100
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+; Device-specific REG_BINARY WifiAddress (6 bytes) must be supplied from the
+; target's identity/configuration. Optional WifiCountry (REG_BINARY 2 bytes or
+; REG_SZ 2 ASCII letters, e.g. "DE", "JP", "US") pins the regulatory country;
+; when absent, the driver resolves Windows Geo/Locale, firmware getCountryCode
+; (cmd 10), and 802.11d beacon Country IEs automatically.
+; Optional REG_DWORD tunables in the same key, read at device start (absent =
+; default; see README.md): WifiRoamScanOff, WifiBusyScanDeferMs,
+; WifiRxExtendedPrefix, WifiRxBadSkip, WifiDataPollUs, WifiDataIdleUs,
+; WifiDataHoldMs, WifiDoorbellMinUs, WifiTxInflightMax, WifiLinkStatsMs,
+; WifiEnterprise, WifiEnterpriseFwAkm, WifiPhyExtended. None is set here, so an
+; update keeps whatever an administrator configured.
+
+[DriverFiles]
+AppleCentauriWifi.sys
+[DestinationDirs]
+DriverFiles = 13
+[SourceDisksNames]
+1 = %Disk%,,,
+[SourceDisksFiles]
+AppleCentauriWifi.sys = 1
+[Strings]
+Provider = "Aurora Silicon"
+Description = "Apple N1 Wi-Fi (WiFiCx station)"
+Disk = "Aurora N1 driver source build"

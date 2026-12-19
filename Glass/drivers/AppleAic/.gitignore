@@ -1,0 +1,15 @@
+# Host-test build output (tests/run-host-tests.sh builds into a mktemp
+# directory, not here, but ignore stray local builds too).
+/build/
+*.o
+*.obj
+*.dSYM/
+/test_aic3_layout
+/test_aic3_csrt_table
+/test_aic3_runtime
+/test_vgic_lr_model
+/test_vgic_gicv3
+/test_vgic_acpi
+/emit_aic3_csrt
+/emit_vgic_acpi
+*.bin

@@ -1,0 +1,10 @@
+[CatalogHeader]
+Name=AppleMcaAudio.cat
+ResultDir=..\results
+PublicVersion=0x00000001
+EncodingType=0x00010001
+CATATTR1=0x10010001:OSAttr:2:10.0
+
+[CatalogFiles]
+<hash>AppleMcaAudio.inf=AppleMcaAudio.inf
+<hash>AppleMcaAudio.sys=AppleMcaAudio.sys

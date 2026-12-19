@@ -1,0 +1,167 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleAopAudio -- J414s (M2 Pro / T6020) internal PDM microphone array.
+;
+; Unlike AppleMcaAudio, this driver DOES publish an audio endpoint, so its Class
+; is MEDIA rather than System.  The endpoint is CAPTURE ONLY: the ACX circuit is
+; created with AcxCircuitTypeCapture and there is no render pin anywhere in the
+; binary.  Installing it cannot make a sound.
+;
+; The circuit is only created once the AOP coprocessor has answered and the PDM
+; front end has been configured.  A boot on which the coprocessor does not come
+; up, or on which aop_dart is translating rather than bypassing, leaves the
+; device started with telemetry available and NO microphone published -- which
+; is deliberate: a capture endpoint that returns silence would be selected as
+; the default microphone and would fail with no error anywhere.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = MEDIA
+ClassGuid = {4D36E96C-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+; GENERATED PER BUILD by build-macos.sh -- do NOT replace this with a literal.
+;
+; `pnputil /add-driver` and `dism /Add-Driver` will NOT replace a package in the
+; driver store whose DriverVer is unchanged. MEASURED on AppleBcmWifi
+; 2026-07-31: its INF gained an AddReg, was deployed twice with DriverVer still
+; 07/30/2026,0.5.0.0, and Windows kept serving the OLD package through an
+; uninstall and rescan -- so the machine was tested against a binary nobody
+; believed was running. A stale DriverVer with changed .sys bytes is the single
+; most expensive failure mode in this workflow, because every symptom it
+; produces is attributed to the code you think you just deployed.
+;
+; The generated value is strictly monotonic: field 3 is days since 2026-01-01
+; and field 4 is minutes since midnight, so any two builds more than a minute
+; apart compare correctly and Windows always takes the newer package.
+;
+; Never work around a stale package with `pnputil /delete-driver` first --
+; Windows falls back to an older store package and you test a stale binary
+; while believing it is new. A plain `/add-driver /install` with a bumped
+; DriverVer is the safe form.
+DriverVer = $DRIVERVER$
+CatalogFile = AppleAopAudio.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAopAudio.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleAopAudio.DeviceDesc% = AppleAopAudio_Install, ACPI\NTAS0081
+%AppleAopAudio.J813.DeviceDesc% = AppleAopAudio_J813_Install, ACPI\AURA8157
+
+[AppleAopAudio_Install.NT]
+Include = ks.inf,wdmaudio.inf
+Needs = KS.Registration,WDMAUDIO.Registration
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleAopAudio.sys
+
+[AppleAopAudio_Install.NT.Services]
+AddService = AppleAopAudio, %SPSVCINST_ASSOCSERVICE%, AppleAopAudio_Service
+
+[AppleAopAudio_Service]
+DisplayName = %AppleAopAudio.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleAopAudio.sys
+AddReg = AppleAopAudio_Service_AddReg
+
+[AppleAopAudio_Service_AddReg]
+; T8152 / J804 speaker audibility gate (1 = protected audible playback with I/V sense & BOP supervision).
+; Operating DVC stays permanently hard-clamped >= 40 (-20.0 dB) with 800 Hz tweeter HPF and thermal supervisor.
+HKR, Parameters, SpeakerAudible, %REG_DWORD%, 1
+
+; BootPolicy selects how the driver treats the AOP coprocessor's state:
+;   0 AUTO          read CPU_CONTROL and decide (default)
+;   1 FORCE_ATTACH  never write CPU_CONTROL or the bootargs
+;   2 FORCE_COLD    always patch the bootargs and set CPU_RUN
+;   3 PROBE_ONLY    take the five measurements, write nothing, stop
+;
+; PROBE_ONLY (3) IS SHIPPED, AND CHANGING IT IS A DELIBERATE ACT.
+;
+; This driver has never executed on hardware.  Its first boot is therefore the
+; one boot most likely to end in a data abort, and a machine that will not boot
+; costs several recovery boots to get back.  PROBE_ONLY takes the five
+; measurements and writes NOTHING -- no CPU_CONTROL, no bootargs, no mailbox
+; traffic -- so the first boot can only prove that the devnode enumerates, the
+; four windows map and aop_dart is in bypass.  Those are exactly the facts that
+; must hold before a write is worth attempting, and none of them requires one.
+;
+; This is not defensive by default.  It is defensive for the FIRST boot only:
+; once a probe-only boot has come back clean, raise this to 0 (AUTO) and
+; reinstall for the cold bring-up.  m1n1 measured CPU_CONTROL = 0x00000000 on
+; 2026-08-05, so the core is NOT running and AUTO will take the COLD path --
+; i.e. it will patch the bootargs and set CPU_RUN.  Expect that, and expect the
+; persisted Stage to reach BRINGUP (4) before it does.
+;
+; Asahi's aop.rs start_cpu() is an unconditional read-modify-write that never
+; tests the bit (aop.rs:804-806), so a stopped core is the case it handles --
+; whatever breaks AOP probe on J414 under Linux, it is not "nobody started the
+; core".  Do not assume this driver inherits that bug, and do not assume it
+; escapes it either; the probe boot is what tells us which.
+[AppleAopAudio_Install.NT.AddReg]
+HKR,, BootPolicy, %REG_DWORD%, 3
+
+[AppleAopAudio_Install.NT.Wdf]
+KmdfService = AppleAopAudio, AppleAopAudio_Wdf
+
+; ---------------------------------------------------------------------------
+; J813 (13-inch MacBook Air, M5, T8142): ACPI\AURA8157 from Mu J813BoardPkg
+; AUDIO.asl (NTASI_J813_AUDIO), which needs an Aura built with WINDOWS_AUDIO=1.
+; Internal microphones, the 3.5 mm jack, and the four SN012776 speaker amps
+; gated by the speakerguardd v2 Windows kernel interlock (IOCTL 0x810..0x816).
+;
+; SPEAKERS STAY MUTED BY DEFAULT: SpeakerAudible defaults to 0 (NOCLOBBER so an
+; explicit opt-in survives reinstalls) and SpeakerguardRequired is 1. Hardware
+; output requires BOTH SpeakerAudible = 1 AND an active audible speakerguardd
+; v2 lease with a verified protection profile + live sgv2_apo.dll processing.
+; The same Mu table makes ACPI\AURA8156 (AppleAopSensors) resource-less, so
+; sensors are brokered over this driver and the AOP has one owner.
+; ---------------------------------------------------------------------------
+[AppleAopAudio_J813_Install.NT]
+Include = ks.inf,wdmaudio.inf
+Needs = KS.Registration,WDMAUDIO.Registration
+CopyFiles = DriverCopyFiles
+
+[AppleAopAudio_J813_Install.NT.Services]
+AddService = AppleAopAudio, %SPSVCINST_ASSOCSERVICE%, AppleAopAudio_J813_Service
+
+[AppleAopAudio_J813_Service]
+DisplayName = %AppleAopAudio.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleAopAudio.sys
+AddReg = AppleAopAudio_J813_Service_AddReg
+
+[AppleAopAudio_J813_Service_AddReg]
+HKR, Parameters, SpeakerAudible, %REG_DWORD_NOCLOBBER%, 0
+HKR, Parameters, SpeakerguardRequired, %REG_DWORD%, 1
+
+[AppleAopAudio_J813_Install.NT.Wdf]
+KmdfService = AppleAopAudio, AppleAopAudio_Wdf
+
+[AppleAopAudio_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+REG_DWORD = 0x00010001
+REG_DWORD_NOCLOBBER = 0x00010003
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple AOP audio driver"
+AppleAopAudio.DeviceDesc = "Apple Internal Microphone Array (AOP)"
+AppleAopAudio.J813.DeviceDesc = "Apple Audio (AOP: microphones, headphone jack, speakers)"
+AppleAopAudio.ServiceDesc = "Apple AOP microphone array capture driver"

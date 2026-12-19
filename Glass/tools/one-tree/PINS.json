@@ -1,0 +1,119 @@
+{
+  "schema": "j813-one-tree-pins-v1",
+  "note": "External inputs consumed by tools/one-tree/build-package.py. Paths are placeholders overridden via local environment/CLI flags; the package manifest records the exact pins used for a build.",
+  "work_dir": "/path/to/aurora-silicon/j813/work/one-tree/work",
+  "mesa": {
+    "repository": "/path/to/aurora-silicon/j813/repos/mesa",
+    "note": "The build reads only this repository's objects at `commit`, by hermetic git: build-package.py builds from a fresh detached worktree of the commit under WORK/mesa-source; build-native-tools.py archives the commit from the repository.",
+    "branch": "aurora-j813-mesa",
+    "commit": "f91e3d9d92752d73ba8d6e151c836be18ee953e3"
+  },
+  "dxvk": {
+    "source": "/path/to/aurora-silicon/j813/build/toolchains/downloads/dxvk",
+    "commit": "1a5919b7edd111887648d1e8bf0c32733e2e00d3",
+    "expect": {
+      "dxvk_d3d11.dll": "c47215ac8c52ed590e89db907eee3c4f2d02dd2385dd9978c0f21f33f755d7e3",
+      "dxvk_dxgi.dll": "44fbf25cb27b9967241667b2e03a8479ba6b5cbd7ba74aedc75f6ec77720940b"
+    }
+  },
+  "native_tools": {
+    "note": "tools/one-tree/build-native-tools.py builds mesa_clc, vtn_bindgen2 and asahi_clc from the pinned Mesa commit with these compilers (versions checked before and after); the Windows build then generates libagx/libpoly with them. LLVM 21 (the retired pin's) is not installed here and no SPIR-V translator for LLVM 22 is; LLVM 23 with the locally built translator 23.1.3 is used.",
+    "llvm": "/opt/homebrew/opt/llvm",
+    "llvm_version": "23.1.6",
+    "llvmspirvlib": "/path/to/aurora-silicon/j813/build/toolchains/spirv-llvm-translator-23.1.3",
+    "llvmspirvlib_version": "23.1.0.0",
+    "llvmspirvlib_release": "SPIRV-LLVM-Translator 23.1.3 (built locally, static libLLVMSPIRVLib.a)",
+    "spirv_tools_pkgconfig": "/opt/homebrew/opt/spirv-tools/lib/pkgconfig",
+    "spirv_tools_version": "2026.4.1",
+    "glslang": "/path/to/aurora-silicon/j813/build/toolchains/glslang-native/bin/glslangValidator",
+    "glslang_version": "16.6.0",
+    "ninja": "/opt/homebrew/bin/ninja",
+    "libclc": "not used: Mesa looks libclc up only for rusticl and microsoft-clc (meson.build dep_clc), so mesa_clc does not link it here or on the retired pin's Linux builder; none is installed here",
+    "tools_reference": {
+      "what": "mesa_clc, vtn_bindgen2 and asahi_clc built by tools/one-tree/build-native-tools.py from the pinned Mesa commit out of the pinned worktree (TOOLS.json there; build.log beside it); kept on disk, not read by the build, which builds its own into WORK/native-tools",
+      "path": "/path/to/aurora-silicon/j813/build/vulkan/native-tools-ebfe71e46171-r2/tools",
+      "programs": {
+        "asahi_clc": "ccee3cb7ead29d5d2adaa7a6e70d04dcb6abdd1b8ece1b3ea570fdafdb903e0f",
+        "mesa_clc": "35bd97abda7914be82c5c2e99c68146567726d9ccb04bd6a7d41c180bd5f1c8e",
+        "vtn_bindgen2": "21e0d3cf69e592d06f2fb74f85e32f89c5960a92f4952b963b29de11d9961ca9"
+      }
+    },
+    "reference": {
+      "what": "the retired pinned set (its tools.txt), generated on Linux from Mesa 694afb7fdb9; kept on disk, not read by the build",
+      "path": "/path/to/aurora-silicon/j813/build/vulkan/libagx-pin-694afb7",
+      "sha256sums": "d904ab21a32efede0b7ddd65571a86e16f74af16577dc273585845e4362b342f",
+      "builder": "linux-aarch64-builder, Linux 7.0.0-42-generic aarch64",
+      "llvm": "21.1.8",
+      "clang": "Ubuntu clang version 21.1.8 (6ubuntu1)",
+      "llvmspirvlib": "21.1.5 (libllvmspirvlib-21-dev; pkg-config 21.1.0.0)",
+      "libclc": "21.1.8 (libclc-21-dev; pkg-config 0.2.0), installed but not linked by mesa_clc",
+      "spirv_tools": "2026.1.1",
+      "glslang": "/usr/bin/glslangValidator (Ubuntu)"
+    }
+  },
+  "toolchains": "/path/to/aurora-silicon/j813/build/toolchains",
+  "asahi_workspace": "/path/to/asahi-workspace",
+  "release_tool": {
+    "path": "/path/to/aurora-release-tool/uj813p01_r9b.py",
+    "sha256": "e5238fe5da6cfd1eb5e5ae9b4ae873296565b9f007be5f717d4dd4830ecffb35"
+  },
+  "rg": "rg",
+  "tools": {
+    "clang_cl": "/opt/homebrew/opt/llvm/bin/clang-cl",
+    "lld_link": "/opt/homebrew/bin/lld-link",
+    "llvm_readobj": "/opt/homebrew/opt/llvm/bin/llvm-readobj",
+    "llvm_objdump": "/opt/homebrew/opt/llvm/bin/llvm-objdump",
+    "python311": "/opt/homebrew/opt/python@3.11/bin/python3.11",
+    "umd_python": "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
+    "mesa_python": "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
+    "osslsigncode": "/opt/homebrew/bin/osslsigncode",
+    "mingw_clang": "/path/to/aurora-silicon/j813/build/toolchains/llvm-mingw/bin/aarch64-w64-mingw32-clang",
+    "pkg_config": "/opt/homebrew/bin/pkg-config",
+    "native_clang": "/opt/homebrew/opt/llvm/bin/clang",
+    "llvm_config": "/opt/homebrew/opt/llvm/bin/llvm-config",
+    "libllvm": "/opt/homebrew/opt/llvm/lib/libLLVM.dylib",
+    "libclang_cpp": "/opt/homebrew/opt/llvm/lib/libclang-cpp.dylib",
+    "llvmspirvlib": "/path/to/aurora-silicon/j813/build/toolchains/spirv-llvm-translator-23.1.3/lib/libLLVMSPIRVLib.a",
+    "libspirv_tools": "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools.dylib",
+    "libspirv_tools_opt": "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools-opt.dylib",
+    "libspirv_tools_link": "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools-link.dylib",
+    "glslang": "/path/to/aurora-silicon/j813/build/toolchains/glslang-native/bin/glslangValidator",
+    "ninja": "/opt/homebrew/bin/ninja",
+    "meson": "/path/to/aurora-silicon/j813/build/toolchains/mesa-venv/bin/meson",
+    "meson_python": "/opt/homebrew/opt/python@3.15/bin/python3.15",
+    "meson_python_framework": "/opt/homebrew/opt/python@3.15/Frameworks/Python.framework/Versions/3.15/Python"
+  },
+  "meson_note": "meson is the Meson both Mesa builds run (build-windows.sh, build-native-tools.py: TOOLCHAINS/mesa-venv/bin/meson, resolving to Homebrew's entry script); meson_python is the interpreter its first line names and meson_python_framework the Python library that interpreter loads. build-package.py checks the entry script's interpreter line names meson_python and that `meson --version` is meson_version. The mesonbuild package the script imports is held by meson_version and the versioned Cellar path only; the tools' other loaded libraries are not pinned.",
+  "meson_version": "1.12.1",
+  "tools_sha256_note": "The sha256 of each resolved tool binary listed in `tools` (and `rg` above); build-package.py verifies every tool hash before building so toolchain drift requires an explicit pin update.",
+  "tools_sha256": {
+    "clang_cl": "9d0a3f7f8ddaf3f6d8a633f7d06b2edb515e78c1929ac9edaf95f9930d8aec86",
+    "lld_link": "030cb3e4e93f36334617651e5ce97ef7ff6417986228786069b4fd63e69aa771",
+    "llvm_readobj": "248d23009285fac88e13f4e26891a7b72554cc876b6f0a9a1725d180322780e9",
+    "llvm_objdump": "a28852fb7270835a2ee09a3ed64f18ea0b2a2bc1f46e3de5c80764f379abdd7e",
+    "python311": "6c3cb7fae319bee761aeba0ebb1eeae07b4a4c28fa5b74e73f02b6a7e1ff10d8",
+    "umd_python": "c5ab4b66de397b45995cfa94cbdd320c85c1a6a03f4c1e7f55ddb4621d509fe4",
+    "mesa_python": "c5ab4b66de397b45995cfa94cbdd320c85c1a6a03f4c1e7f55ddb4621d509fe4",
+    "osslsigncode": "8b4c0560f200d3689658b1ea2eb1b594a66c90df3ed1844df6ed4a887ac0a11f",
+    "mingw_clang": "c9b86311ade81d53235c93fafabdf98328d094de344ea9a9038e0dab6695ee9f",
+    "pkg_config": "501a701438130660166fcd9f0ba5d7b12e3793c49247bdae63479f11f9b03880",
+    "native_clang": "9d0a3f7f8ddaf3f6d8a633f7d06b2edb515e78c1929ac9edaf95f9930d8aec86",
+    "llvm_config": "9f1de1724af8912f22ab4e6262ca66ae7cff70504ec150a69b397c9ca1b073b2",
+    "libllvm": "4c393561ce7ffde7cbe7deb81f36feca1c0eaf1e65d088604b46816ed1dd1a2b",
+    "libclang_cpp": "247751678fa37213937cb30ef7f8e1db9a0256e36a959fc3455ae6970888573b",
+    "llvmspirvlib": "a06d9e6b4e5db7f28b1c9984ffa1b754d487058b2b1b542a857881c2a8bfb341",
+    "libspirv_tools": "df1a0a3a8733eae75ad0e08c539c85897f7e03801b18a83ce98aedab7144bba9",
+    "libspirv_tools_opt": "84b3f6495d64c655f1208a2b04dd36c98d966d18daa45d82e6c2e3a03e34e272",
+    "libspirv_tools_link": "17c371862e80541264f361574ff22fe821cf607e9e681e92a7644bf247b308ec",
+    "glslang": "6ce8f41d742835527d3e0fdca3a3b49af99896527b1d11f786bd33ea1388534c",
+    "ninja": "48761628046784f59bd789f5a72b88da99205c5849e5d19ae4d317854ae09e83",
+    "rg": "3b18c0188336273cde9733380a3ef36b7d64456f7f94d9f136a16769625c5565",
+    "meson": "4a0b03f00272a9af5598a4be3b90a27cb55c4ff48739c5cafb7a83bc2778c6ce",
+    "meson_python": "6cc907e4a022fefc843bcd93954eaf5a2cbfc77a095640bfadeeed96154190c5",
+    "meson_python_framework": "61039a666e11d71560cdc42a19ed209ce621c524ce944386be7921c7c8bcab6b"
+  },
+  "relocate": {
+    "/path/to/aurora-silicon/asahi-workspace": "/path/to/asahi-workspace"
+  },
+  "relocate_note": "Old-path prefixes inside the cleared release tool and the package tool it loads (both pinned by hash, never edited): applied to their loaded modules' string globals only; the tools' own preflight still checks every file it names against its pinned hash."
+}

@@ -1,0 +1,57 @@
+# Meson cross-file: build DXVK (D3D8/9/10/11 + DXGI) for Windows on x86_64
+# (x86_64-w64-mingw32) using the llvm-mingw toolchain.
+#
+# Modeled on gpu/dxvk-port/cross-aarch64-windows.txt (same toolchain, same
+# [binaries]/[host_machine]/[properties] shape) and on
+# gpu/honeykrisp-port/cross-x86_64-windows.txt (same x86_64 [host_machine]
+# block, same llvm-mingw x86_64-w64-mingw32-* binaries). Per
+# docs/gpu/directx-layer-plan.md §2.3 Stage X ("everything x64" bring-up):
+# this is the DXVK half of the pure-x64 stack emulated-x64 games need under
+# Windows-on-ARM emulation, and per plan §3.1 it needs *less* new work than
+# aarch64, not more — x86_64 is DXVK's actual primary upstream target (its
+# own build-win64.txt template already assumes x86_64-w64-mingw32-gcc), so
+# this file is closer to upstream's own template than the aarch64 one had to
+# be, just swapped to llvm-mingw's clang binaries + llvm binutils, matching
+# what the aarch64 file (and the honeykrisp x86_64 cross-file) already did.
+#
+#   meson setup build-win-x64 \
+#     --cross-file windows-on-apple-silicon/gpu/dxvk-port/cross-x86_64-windows.txt
+#
+# Toolchain: github.com/mstorsjo/llvm-mingw release 20260616 (clang 22.1.8),
+# installed at $TOOLCHAINS/llvm-mingw (symlink to the dated dir).
+# Verified: emits PE32+ x86-64 for MS Windows (same toolchain proven by the
+# honeykrisp x86_64 ICD cross-build, gpu/honeykrisp-port/BUILD-STATUS.md
+# "x86_64 target" section, and by the aarch64 DXVK cross-build,
+# gpu/dxvk-port/BUILD-STATUS.md).
+
+[binaries]
+c       = '$TOOLCHAINS/llvm-mingw/bin/x86_64-w64-mingw32-clang'
+cpp     = '$TOOLCHAINS/llvm-mingw/bin/x86_64-w64-mingw32-clang++'
+ar      = '$TOOLCHAINS/llvm-mingw/bin/llvm-ar'
+strip   = '$TOOLCHAINS/llvm-mingw/bin/llvm-strip'
+ranlib  = '$TOOLCHAINS/llvm-mingw/bin/llvm-ranlib'
+windres = '$TOOLCHAINS/llvm-mingw/bin/x86_64-w64-mingw32-windres'
+dlltool = '$TOOLCHAINS/llvm-mingw/bin/llvm-dlltool'
+# glslangValidator compiles DXVK's internal GLSL helper shaders (blit/clear/
+# resolve/HUD) to SPIR-V headers at build time — it is a *build-machine*
+# (macOS/host) tool, not part of the Windows cross target, and is invoked via
+# meson's generator()/find_program() using the unprefixed PATH lookup below.
+# Same brew-installed binary the aarch64 build already uses; no separate
+# x86_64 copy needed since it never runs on the target.
+
+[host_machine]
+system     = 'windows'
+cpu_family = 'x86_64'
+cpu        = 'x86_64'
+endian     = 'little'
+
+[properties]
+# Codegen/host tools (glslangValidator, dxbc-spirv codegen if any) run
+# natively; the target is Windows x86_64.
+needs_exe_wrapper = true
+
+# Unlike the honeykrisp x86_64 ICD cross-file, no pkg_config_libdir override
+# is needed here, for the same reason the aarch64 DXVK cross-file didn't need
+# one: DXVK's only host-machine pkg-config dependency (libdisplay-info) comes
+# in via meson's subproject fallback: mechanism from the vendored submodule,
+# never touching the system pkg-config search path.

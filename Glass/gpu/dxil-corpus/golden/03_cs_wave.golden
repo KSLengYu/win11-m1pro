@@ -1,0 +1,90 @@
+# Golden reference: gpu/dxil-corpus/dxil/03_cs_wave.dxil
+#
+# Produced by EXECUTION on real hardware through the full D3D12 path
+# (Microsoft-signed DXIL -> our vkd3d-proton build -> AMD GPU -> readback).
+# Harness: gpu/vkprobe/d3dgolden.c.  Not hand-computed, not predicted.
+#
+# Environment of record:
+#   host    Windows 11 build 10.0.26200, x86-64
+#   gpu     AMD Radeon(TM) Graphics (integrated), vendor 0x1002 device 0x1681
+#   icd     AMDVLK, Vulkan 1.4.315        d3d12  vkd3d-proton 3.1.0 (3dfc6f07d0953b1)
+#   shader  cs_6_0, dxc.exe from Windows SDK 10.0.26100.0, signed by dxil.dll
+#   date    2026-07-23
+#
+# ORACLE CLASS: ARCHITECTURE-DEPENDENT -- NOT a portable equality oracle
+# Every lane returned 519. Decoded:
+#     519 = 496 (WaveActiveSum of lane over 0..31)
+#         +  23 (WaveActiveCountBits(lane>8) over lanes 9..31)
+#         +   0 (WaveReadLaneFirst(lane))
+# i.e. the device executed at WAVE WIDTH 32. A wave64 device would legitimately
+# return 2016 + 55 + 0 = 2071 and still be correct.
+#
+# Apple AGX is simd32, so an AGX implementation is EXPECTED to also produce 519.
+# But the assertion must be written as 'consistent with wave width 32', deriving
+# the expected value from the reported subgroup size -- never as a bare == 519.
+#
+# index: value
+0: 519
+1: 519
+2: 519
+3: 519
+4: 519
+5: 519
+6: 519
+7: 519
+8: 519
+9: 519
+10: 519
+11: 519
+12: 519
+13: 519
+14: 519
+15: 519
+16: 519
+17: 519
+18: 519
+19: 519
+20: 519
+21: 519
+22: 519
+23: 519
+24: 519
+25: 519
+26: 519
+27: 519
+28: 519
+29: 519
+30: 519
+31: 519
+32: 519
+33: 519
+34: 519
+35: 519
+36: 519
+37: 519
+38: 519
+39: 519
+40: 519
+41: 519
+42: 519
+43: 519
+44: 519
+45: 519
+46: 519
+47: 519
+48: 519
+49: 519
+50: 519
+51: 519
+52: 519
+53: 519
+54: 519
+55: 519
+56: 519
+57: 519
+58: 519
+59: 519
+60: 519
+61: 519
+62: 519
+63: 519

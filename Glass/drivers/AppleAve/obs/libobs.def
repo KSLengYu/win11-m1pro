@@ -1,0 +1,16 @@
+LIBRARY obs.dll
+EXPORTS
+    blog
+    obs_register_encoder_s
+    obs_encoder_video
+    obs_encoder_get_width
+    obs_encoder_get_height
+    video_output_get_info
+    obs_data_get_int
+    obs_data_get_string
+    obs_data_set_default_int
+    obs_data_set_default_string
+    obs_properties_create
+    obs_properties_add_list
+    obs_properties_add_int
+    obs_property_list_add_string

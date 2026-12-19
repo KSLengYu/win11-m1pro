@@ -1,0 +1,37 @@
+; SPDX-License-Identifier: MIT
+;
+; Exact-device fallback for the M2 Pro bring-up USB SSD.  This package does
+; not claim that a protocol-0x62 UAS interface is BOT.  Deployment is gated
+; separately on a captured descriptor containing a real 08/06/50 alternate.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = USB
+ClassGuid = {36FC9E60-C465-11CF-8056-444553540000}
+Provider = %ProviderName%
+DriverVer = 07/28/2026,0.1.0.0
+CatalogFile = AuroraUsbBot.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%DeviceDesc% = AuroraUsbBot_Install, USB\VID_310E&PID_3930
+
+[AuroraUsbBot_Install.NT]
+Include = usbstor.inf
+Needs = USBSTOR_BULK.NT
+
+[AuroraUsbBot_Install.NT.HW]
+Include = usbstor.inf
+Needs = USBSTOR_BULK.NT.HW
+
+[AuroraUsbBot_Install.NT.Services]
+Include = usbstor.inf
+Needs = USBSTOR_BULK.NT.Services
+
+[Strings]
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DeviceDesc = "USB Mass Storage Device (verified BOT fallback)"

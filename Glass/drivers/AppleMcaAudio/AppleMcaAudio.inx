@@ -1,0 +1,119 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleMcaAudio -- J414s (M2 Pro / T6020) MCA audio complex.
+;
+; This driver publishes audio endpoints, so its Class is MEDIA rather than
+; System.  There are two, and they are not equivalent:
+;
+;   * the headset microphone on the 3.5 mm jack, always published once the
+;     CS42L84 has answered on i2c2 and the SIO DART's SID-2 domain is up;
+;   * the internal speakers, published ONLY when both render opt-ins are
+;     present.  With this package as shipped they are not, so no speaker
+;     endpoint appears at all.
+;
+; INSTALLING THIS PACKAGE CANNOT MAKE A SOUND, and not because the render path
+; is missing -- it is implemented and it runs.  This binary is compiled at
+; speaker bring-up phase 1, which means the write that sets
+; PORT_ENABLES_TX_DATA -- the bit connecting the transmit SERDES to the
+; amplifier pins -- is not in it at all.  The audio is still mixed onto the six
+; amplifier slots and pushed through the DMA and the SERDES, into pins that go
+; nowhere and amplifiers that stay muted, so that the data can be read back and
+; verified before anything is ever driven.
+;
+; A second, independent gate stands behind that one:
+; NTASI_SPKSAFE_OUTPUT_AUTHORISED is compiled in as 0, and while it is, the
+; thermal supervisor pins every amplifier near -100 dB regardless of what any
+; caller asks for.  No value in this file, no ACPI property and no IOCTL can
+; change either.
+;
+; A boot on which the jack codec or the DART fails leaves the device started
+; with telemetry available and NO microphone published, which is deliberate: a
+; capture endpoint that returns silence would be selected as the default
+; microphone and would fail with no error anywhere.  The speaker endpoint is
+; withheld for the same reason.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = MEDIA
+ClassGuid = {4D36E96C-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 12/19/2026,0.4.6.1
+CatalogFile = AppleMcaAudio.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleMcaAudio.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleMcaAudio.DeviceDesc% = AppleMcaAudio_Install, ACPI\NTAS0080
+
+[AppleMcaAudio_Install.NT]
+Include = ks.inf,wdmaudio.inf
+Needs = KS.Registration,WDMAUDIO.Registration
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleMcaAudio.sys
+
+[AppleMcaAudio_Install.NT.Services]
+AddService = AppleMcaAudio, %SPSVCINST_ASSOCSERVICE%, AppleMcaAudio_Service
+
+[AppleMcaAudio_Service]
+DisplayName = %AppleMcaAudio.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleMcaAudio.sys
+
+; The registry half of the render gate.  Written as 0 on purpose.
+;
+; In bring-up phase 1 -- which is what this binary is -- setting it to 1 does
+; not make the machine audible; it enables the DRY RUN.  The speaker endpoint
+; appears, Windows makes it the default playback device, and everything on the
+; machine plays into a transmit path whose pins are not connected.  That is
+; deliberate: audio has to be flowing for there to be anything to verify.  It
+; also means a machine left this way looks exactly like one whose audio is
+; broken, so do not set it and walk away.
+;
+; Setting it to 1 does not by itself publish a speaker endpoint: the ACPI _DSD
+; property ntasp,mca-allow-render must also be present, and AOPA's sibling
+; MCA.asl does not set it.  Even with both, the thermal supervisor must be
+; armed and holding a current lease before a single period can be handed to the
+; amplifiers, and NTASI_SPKSAFE_OUTPUT_AUTHORISED must have been changed from 0
+; in a separate, reviewed edit before any of it is audible.
+;
+; DO NOT set this to 1 without reading drivers/AppleMcaAudio/SPEAKER_SAFETY.md
+; section 7 and the "What arming does and does not prove" box in section 3.4.
+; The amplifiers power on at maximum analog gain with zero digital attenuation,
+; and sustained output can permanently destroy the voice coils.
+[AppleMcaAudio_Install.NT.HW]
+AddReg = AppleMcaAudio_Install.NT.AddReg
+
+[AppleMcaAudio_Install.NT.AddReg]
+HKR,, AllowSpeakerRender, %REG_DWORD%, 0
+HKR,, SpeakerAudible, %REG_DWORD%, 0
+HKR,, SpeakerguardRequired, %REG_DWORD%, 1
+
+[AppleMcaAudio_Install.NT.Wdf]
+KmdfService = AppleMcaAudio, AppleMcaAudio_Wdf
+
+[AppleMcaAudio_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+REG_DWORD = 0x00010001
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple MCA audio driver"
+AppleMcaAudio.DeviceDesc = "Apple MCA Audio Complex"
+AppleMcaAudio.ServiceDesc = "Apple MCA audio driver"

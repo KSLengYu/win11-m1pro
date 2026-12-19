@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000010 Mon Sep 17 00:00:00 2001
+From: Apple Silicon NT GPU team <gpu@localhost>
+Date: Wed, 29 Jul 2026 00:00:00 -0400
+Subject: [PATCH] asahi: make the libagx chip include root explicit
+
+Patch 0007 adds the src/asahi include root as current_source_dir()/../.
+Meson 1.11 normalizes that path out of the custom mesa_clc command in a
+fresh cross build, leaving libagx_dgc.h unable to include lib/agx_chip.h.
+Spell the same directory from meson.project_source_root() so it survives
+command construction.
+
+This is an architecture-independent build-path correction. It changes no
+AGX source, generated ABI, or runtime behavior.
+---
+ src/asahi/libagx/meson.build | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/asahi/libagx/meson.build b/src/asahi/libagx/meson.build
+index 79dd575..63cfa5e 100644
+--- a/src/asahi/libagx/meson.build
++++ b/src/asahi/libagx/meson.build
+@@ -36,6 +36,6 @@ libagx_spv = custom_target(
+     # honeykrisp Windows port itself (host_machine.system() doesn't gate
+     # this), just never previously exercised for this CL compile.
+-    '-I' + join_paths(meson.current_source_dir(), '../'),
++    '-I' + join_paths(meson.project_source_root(), 'src/asahi'),
+     '-I' + join_paths(meson.current_source_dir(), 'shaders'),
+     '-I' + join_paths(meson.current_build_dir(), '../genxml'),
+     cl_args,
+--
+2.50.1

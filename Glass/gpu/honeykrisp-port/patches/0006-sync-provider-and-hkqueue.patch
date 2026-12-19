@@ -1,0 +1,451 @@
+From 12b4f6452d7b8ffb661821150c38518ae09dbdc9 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 23 Jul 2026 15:10:34 -0400
+Subject: [PATCH 6/6] asahi/hk: add util_sync_provider_ntagx, finish hk_queue.c
+ provider migration
+
+Adds util_sync_provider_ntagx() (agx_sync_win.c, new), the Windows
+counterpart of util_sync_provider_drm (src/util/u_sync_provider.c) --
+every provider slot issues one of kmd-uapi-core's nine pinned syncobj
+ioctls (ids 11-19) via agx_device_win.c's ntagx_ioctl(). fd-based slots
+(handle_to_fd/fd_to_handle/import_sync_file/export_sync_file) are hard
+-EINVAL stubs, matching the fact that every extension that could reach
+them is Windows-disabled. timeline_signal/timeline_wait are installed
+unconditionally (unlike the drm template's DRM_CAP_SYNCOBJ_TIMELINE probe)
+since the ntagx KMD contract requires timeline support.
+
+Refactors the six remaining direct drmSyncobj*() call sites in
+src/asahi/vulkan/hk_queue.c (queue_submit_empty's two transfer() calls,
+hk_queue_submit's debug timeline_wait(), hk_queue_init's create()/
+timeline_signal(), hk_queue_finish's destroy()) to dev->vk.sync->...()
+calls -- finishing a migration Mesa's common Vulkan runtime already
+completed elsewhere (vk_drm_syncobj.c is 100% provider-based). Also drops
+the now-unused "int fd = dev->dev.fd;" and swaps <xf86drm.h> for
+"drm-uapi/drm.h" (only the DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT constant
+is still needed, not any drmSyncobj*() declaration). Linux behavior is
+unchanged: dev->vk.sync is already populated by the existing, untouched
+vk_device_set_drm_fd() call in hk_device.c, which installs
+util_sync_provider_drm -- the same drmSyncobj*() ioctls, reached one level
+of indirection later.
+
+This is Step 6 of docs/gpu/honeykrisp-h1-execution.md (H1 SS3.1/SS3.2).
+Windows wiring (hk_device.c/hk_physical_device.c installing
+util_sync_provider_ntagx) is Step 7, not done here.
+
+NOT build-verified: same generated-header/toolchain gaps as 0005. Verified:
+exact-text match against real Mesa source for every hk_queue.c line;
+signature checks against the real util/u_sync_provider.h and the real
+kmd_uapi.h/.c pass (syntax + link + run) -- see the H1 patch series
+verification notes.
+---
+ src/asahi/lib/agx_sync_win.c | 312 +++++++++++++++++++++++++++++++++++
+ src/asahi/vulkan/hk_queue.c  |  26 +--
+ 2 files changed, 325 insertions(+), 13 deletions(-)
+ create mode 100644 src/asahi/lib/agx_sync_win.c
+
+diff --git a/src/asahi/lib/agx_sync_win.c b/src/asahi/lib/agx_sync_win.c
+new file mode 100644
+index 0000000..e5f3ac1
+--- /dev/null
++++ b/src/asahi/lib/agx_sync_win.c
+@@ -0,0 +1,312 @@
++/*
++ * Copyright 2026 the Asahi Linux contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * honeykrisp-h1-execution.md SS3.1: `util_sync_provider_ntagx`, the Windows
++ * counterpart of `util_sync_provider_drm` (src/util/u_sync_provider.c,
++ * VERIFIED template -- one drmSyncobj* call per function, copied here
++ * verb-for-verb but issuing ntagx_ioctl()/DeviceIoControl instead). Kept
++ * with the winsys (src/asahi/lib/, alongside agx_device_win.c) rather than
++ * src/util/ so it can reuse agx_device_win.h's ntagx_ioctl() without a
++ * second copy of the DeviceIoControl transport (plan SS3.1: "keep with the
++ * winsys so it can use ntagx_ioctl").
++ *
++ * Every entry point below issues exactly one of the nine syncobj ioctls
++ * kmd-uapi-core/kmd_uapi.h pins (ids 11-19, PART 2), using the SAME
++ * `struct ntasi_kmd_uapi_syncobj_*` wire shapes the kmd-syncobj-core replay
++ * tests already exercise against the KMD-side semantic model
++ * (kmd-syncobj-core/kmd_syncobj.h) -- this file is the marshalling layer
++ * over that model's real ioctl surface, not a reimplementation of the
++ * model itself. See plan SS3.1's provider-fp -> ioctl -> model-op table for
++ * the full citation chain.
++ *
++ * fd-based ops (handle_to_fd, fd_to_handle, import_sync_file,
++ * export_sync_file) are hard stubs returning -EINVAL: fd export/import is
++ * Linux-only, and every extension that could reach them
++ * (KHR_external_fence_fd, KHR_external_semaphore_fd, ...) is compiled out
++ * on Windows (honeykrisp-h1-execution.md SS2.2 row P2), so no ioctl id was
++ * ever minted for them (kmd_uapi.h's own header comment says as much).
++ *
++ * NOT build-verified: no llvm-mingw/MSVC toolchain is installed on this
++ * host. See the H1 patch series verification notes for exactly what WAS
++ * checked on this macOS/no-mingw host.
++ */
++
++#include "agx_device_win.h"
++
++#include <windows.h>
++
++#include <errno.h>
++#include <stdint.h>
++
++#include "kmd_uapi.h"
++#include "util/u_memory.h"
++#include "util/u_sync_provider.h"
++
++struct util_sync_provider_ntagx {
++   struct util_sync_provider base;
++   void *hdev;
++};
++
++static void *
++ntagx_hdev(struct util_sync_provider *p)
++{
++   struct util_sync_provider_ntagx *d = (struct util_sync_provider_ntagx *)p;
++   return d->hdev;
++}
++
++static int
++ntagx_syncobj_create(struct util_sync_provider *p, uint32_t flags,
++                      uint32_t *handle)
++{
++   struct ntasi_kmd_uapi_syncobj_create req = {.flags = flags};
++
++   int ret =
++      ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_CREATE, &req);
++   if (ret)
++      return ret;
++
++   *handle = req.handle;
++   return 0;
++}
++
++static int
++ntagx_syncobj_destroy(struct util_sync_provider *p, uint32_t handle)
++{
++   struct ntasi_kmd_uapi_syncobj_destroy req = {.handle = handle};
++
++   return ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_DESTROY,
++                       &req);
++}
++
++/*
++ * fd-based ops: hard stubs, see file header comment. Signatures match
++ * u_sync_provider.h exactly so they slot into the base struct below.
++ */
++static int
++ntagx_syncobj_handle_to_fd(struct util_sync_provider *p, uint32_t handle,
++                            int *out_obj_fd)
++{
++   (void)p;
++   (void)handle;
++   (void)out_obj_fd;
++   return -EINVAL;
++}
++
++static int
++ntagx_syncobj_fd_to_handle(struct util_sync_provider *p, int obj_fd,
++                            uint32_t *handle)
++{
++   (void)p;
++   (void)obj_fd;
++   (void)handle;
++   return -EINVAL;
++}
++
++static int
++ntagx_syncobj_import_sync_file(struct util_sync_provider *p, uint32_t handle,
++                                int sync_file_fd)
++{
++   (void)p;
++   (void)handle;
++   (void)sync_file_fd;
++   return -EINVAL;
++}
++
++static int
++ntagx_syncobj_export_sync_file(struct util_sync_provider *p, uint32_t handle,
++                                int *out_sync_file_fd)
++{
++   (void)p;
++   (void)handle;
++   (void)out_sync_file_fd;
++   return -EINVAL;
++}
++
++static int
++ntagx_syncobj_wait(struct util_sync_provider *p, uint32_t *handles,
++                    unsigned num_handles, int64_t timeout_nsec,
++                    unsigned flags, uint32_t *first_signaled)
++{
++   struct ntasi_kmd_uapi_syncobj_wait req = {
++      .handles = (uint64_t)(uintptr_t)handles,
++      .timeout_nsec = timeout_nsec,
++      .count_handles = num_handles,
++      .flags = flags,
++   };
++
++   int ret =
++      ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_WAIT, &req);
++   if (ret)
++      return ret;
++
++   if (first_signaled)
++      *first_signaled = req.first_signaled;
++
++   return 0;
++}
++
++static int
++ntagx_syncobj_reset(struct util_sync_provider *p, const uint32_t *handles,
++                     uint32_t handle_count)
++{
++   struct ntasi_kmd_uapi_syncobj_array req = {
++      .handles = (uint64_t)(uintptr_t)handles,
++      .count_handles = handle_count,
++   };
++
++   return ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_RESET,
++                       &req);
++}
++
++static int
++ntagx_syncobj_signal(struct util_sync_provider *p, const uint32_t *handles,
++                      uint32_t handle_count)
++{
++   struct ntasi_kmd_uapi_syncobj_array req = {
++      .handles = (uint64_t)(uintptr_t)handles,
++      .count_handles = handle_count,
++   };
++
++   return ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_SIGNAL,
++                       &req);
++}
++
++static int
++ntagx_syncobj_timeline_signal(struct util_sync_provider *p,
++                               const uint32_t *handles, uint64_t *points,
++                               uint32_t handle_count)
++{
++   struct ntasi_kmd_uapi_syncobj_timeline_array req = {
++      .handles = (uint64_t)(uintptr_t)handles,
++      .points = (uint64_t)(uintptr_t)points,
++      .count_handles = handle_count,
++      /* .flags = 0 (MBZ for TIMELINE_SIGNAL, kmd_uapi.h). */
++   };
++
++   return ntagx_ioctl(ntagx_hdev(p),
++                       NTASI_KMD_UAPI_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &req);
++}
++
++static int
++ntagx_syncobj_timeline_wait(struct util_sync_provider *p, uint32_t *handles,
++                             uint64_t *points, unsigned num_handles,
++                             int64_t timeout_nsec, unsigned flags,
++                             uint32_t *first_signaled)
++{
++   struct ntasi_kmd_uapi_syncobj_timeline_wait req = {
++      .handles = (uint64_t)(uintptr_t)handles,
++      .points = (uint64_t)(uintptr_t)points,
++      .timeout_nsec = timeout_nsec,
++      .count_handles = num_handles,
++      .flags = flags,
++   };
++
++   int ret = ntagx_ioctl(ntagx_hdev(p),
++                          NTASI_KMD_UAPI_IOCTL_SYNCOBJ_TIMELINE_WAIT, &req);
++   if (ret)
++      return ret;
++
++   if (first_signaled)
++      *first_signaled = req.first_signaled;
++
++   return 0;
++}
++
++static int
++ntagx_syncobj_query(struct util_sync_provider *p, uint32_t *handles,
++                     uint64_t *points, uint32_t handle_count, uint32_t flags)
++{
++   struct ntasi_kmd_uapi_syncobj_timeline_array req = {
++      .handles = (uint64_t)(uintptr_t)handles,
++      .points = (uint64_t)(uintptr_t)points,
++      .count_handles = handle_count,
++      .flags = flags,
++   };
++
++   return ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_QUERY,
++                       &req);
++}
++
++static int
++ntagx_syncobj_transfer(struct util_sync_provider *p, uint32_t dst_handle,
++                        uint64_t dst_point, uint32_t src_handle,
++                        uint64_t src_point, uint32_t flags)
++{
++   /* Field order is src-then-dst, NOT dst-then-src -- matches the real
++    * struct drm_syncobj_transfer exactly (drm.h:915-922), NOT this
++    * function's own dst-first argument order. See kmd_uapi.h's
++    * ntasi_kmd_uapi_syncobj_transfer comment. */
++   struct ntasi_kmd_uapi_syncobj_transfer req = {
++      .src_handle = src_handle,
++      .dst_handle = dst_handle,
++      .src_point = src_point,
++      .dst_point = dst_point,
++      .flags = flags,
++   };
++
++   return ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_TRANSFER,
++                       &req);
++}
++
++static void
++ntagx_sync_provider_finalize(struct util_sync_provider *p)
++{
++   free(p);
++}
++
++static struct util_sync_provider *
++ntagx_sync_provider_clone(struct util_sync_provider *p)
++{
++   struct util_sync_provider_ntagx *d = (struct util_sync_provider_ntagx *)p;
++   HANDLE new_hdev = NULL;
++
++   /* drm template re-creates from fd (u_sync_provider.c
++    * drm_sync_provider_clone); the NT analogue of "a second reference to
++    * the same underlying device" is DuplicateHandle(), not a re-open. */
++   if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)d->hdev,
++                         GetCurrentProcess(), &new_hdev, 0, FALSE,
++                         DUPLICATE_SAME_ACCESS))
++      return NULL;
++
++   return util_sync_provider_ntagx(new_hdev);
++}
++
++struct util_sync_provider *
++util_sync_provider_ntagx(void *hdev)
++{
++   struct util_sync_provider_ntagx *d =
++      CALLOC_STRUCT(util_sync_provider_ntagx);
++   if (!d)
++      return NULL;
++
++   d->hdev = hdev;
++   d->base = (struct util_sync_provider){
++      .create = ntagx_syncobj_create,
++      .destroy = ntagx_syncobj_destroy,
++      .handle_to_fd = ntagx_syncobj_handle_to_fd,
++      .fd_to_handle = ntagx_syncobj_fd_to_handle,
++      .import_sync_file = ntagx_syncobj_import_sync_file,
++      .export_sync_file = ntagx_syncobj_export_sync_file,
++      .wait = ntagx_syncobj_wait,
++      .reset = ntagx_syncobj_reset,
++      .signal = ntagx_syncobj_signal,
++      /*
++       * Unlike util_sync_provider_drm (which installs these two only after
++       * an explicit DRM_CAP_SYNCOBJ_TIMELINE capability probe), the ntagx
++       * KMD contract requires timeline support unconditionally -- these
++       * must be non-NULL or VK_SYNC_FEATURE_TIMELINE never advertises
++       * (honeykrisp-h1-execution.md SS3.1 table, vk_drm_syncobj.c:696-699).
++       */
++      .timeline_signal = ntagx_syncobj_timeline_signal,
++      .timeline_wait = ntagx_syncobj_timeline_wait,
++      .query = ntagx_syncobj_query,
++      .transfer = ntagx_syncobj_transfer,
++      .finalize = ntagx_sync_provider_finalize,
++      .clone = ntagx_sync_provider_clone,
++   };
++
++   return &d->base;
++}
+diff --git a/src/asahi/vulkan/hk_queue.c b/src/asahi/vulkan/hk_queue.c
+index e7e6aec..1ef7df2 100644
+--- a/src/asahi/vulkan/hk_queue.c
++++ b/src/asahi/vulkan/hk_queue.c
+@@ -25,7 +25,7 @@
+ #include "hk_image.h"
+ #include "hk_physical_device.h"
+
+-#include <xf86drm.h>
++#include "drm-uapi/drm.h"
+ #include "util/list.h"
+ #include "util/macros.h"
+ #include "util/u_dynarray.h"
+@@ -46,8 +46,6 @@ static VkResult
+ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
+                    struct vk_queue_submit *submit)
+ {
+-   int fd = dev->dev.fd;
+-
+    /* Transfer the waits into the queue timeline. */
+    for (unsigned i = 0; i < submit->wait_count; ++i) {
+       struct vk_sync_wait *wait = &submit->waits[i];
+@@ -55,8 +53,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
+       assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
+       const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
+
+-      drmSyncobjTransfer(fd, queue->drm.syncobj, ++queue->drm.timeline_value,
+-                         syncobj->syncobj, wait->wait_value, 0);
++      dev->vk.sync->transfer(dev->vk.sync, queue->drm.syncobj,
++                             ++queue->drm.timeline_value, syncobj->syncobj,
++                             wait->wait_value, 0);
+    }
+
+    /* Transfer the queue timeline into each out fence. They will all be
+@@ -69,8 +68,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
+       const struct vk_drm_syncobj *syncobj =
+          vk_sync_as_drm_syncobj(signal->sync);
+
+-      drmSyncobjTransfer(fd, syncobj->syncobj, signal->signal_value,
+-                         queue->drm.syncobj, queue->drm.timeline_value, 0);
++      dev->vk.sync->transfer(dev->vk.sync, syncobj->syncobj,
++                             signal->signal_value, queue->drm.syncobj,
++                             queue->drm.timeline_value, 0);
+    }
+
+    return VK_SUCCESS;
+@@ -898,8 +898,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+
+    if (dev->dev.debug & AGX_DBG_SYNC) {
+       /* Wait for completion */
+-      int err = drmSyncobjTimelineWait(
+-         dev->dev.fd, &queue->drm.syncobj, &queue->drm.timeline_value, 1,
++      int err = dev->vk.sync->timeline_wait(
++         dev->vk.sync, &queue->drm.syncobj, &queue->drm.timeline_value, 1,
+          INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+
+       if (err) {
+@@ -973,7 +973,7 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
+    queue->drm.id = agx_create_command_queue(&dev->dev, drm_priority);
+    queue->drm.virt_ring_idx = drm_priority + 1;
+
+-   if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.syncobj)) {
++   if (dev->vk.sync->create(dev->vk.sync, 0, &queue->drm.syncobj)) {
+       mesa_loge("drmSyncobjCreate() failed %d\n", errno);
+       agx_destroy_command_queue(&dev->dev, queue->drm.id);
+       vk_queue_finish(&queue->vk);
+@@ -983,8 +983,8 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
+    }
+
+    uint64_t initial_value = 1;
+-   if (drmSyncobjTimelineSignal(dev->dev.fd, &queue->drm.syncobj,
+-                                &initial_value, 1)) {
++   if (dev->vk.sync->timeline_signal(dev->vk.sync, &queue->drm.syncobj,
++                                     &initial_value, 1)) {
+       hk_queue_finish(dev, queue);
+       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                        "DRM_IOCTL_TIMELINE_SYNCOBJ_SIGNAL failed: %m");
+@@ -996,7 +996,7 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
+ void
+ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
+ {
+-   drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
++   dev->vk.sync->destroy(dev->vk.sync, queue->drm.syncobj);
+    agx_destroy_command_queue(&dev->dev, queue->drm.id);
+    vk_queue_finish(&queue->vk);
+    vk_free(&dev->vk.alloc, queue);
+--
+2.50.1 (Apple Git-155)

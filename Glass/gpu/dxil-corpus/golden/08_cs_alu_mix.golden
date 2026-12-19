@@ -1,0 +1,57 @@
+# Golden reference: gpu/dxil-corpus/dxil/08_cs_alu_mix.dxil
+#
+# Produced by EXECUTION on real hardware through the full D3D12 path
+# (Microsoft-signed DXIL -> our vkd3d-proton build -> AMD GPU -> readback).
+# Harness: gpu/vkprobe/d3dgolden.c.  Not hand-computed, not predicted.
+#
+# Environment of record:
+#   host    Windows 11 build 10.0.26200, x86-64
+#   gpu     AMD Radeon(TM) Graphics (integrated), vendor 0x1002 device 0x1681
+#   icd     AMDVLK, Vulkan 1.4.315        d3d12  vkd3d-proton 3.1.0 (3dfc6f07d0953b1)
+#   shader  cs_6_0, dxc.exe from Windows SDK 10.0.26100.0, signed by dxil.dll
+#   date    2026-07-23
+#
+# ORACLE CLASS: TOLERANCE ONLY -- transcendentals
+# Uses sqrt/sin/log2. IEEE-754 does not require bit-identical transcendental
+# results across vendors, so compare with a relative tolerance (1e-5 is ample
+# for these magnitudes), never with equality.
+#
+# Index 0 deserves note: In[0]=0, so firstbithigh(0) returns -1 (0xFFFFFFFF)
+# per the HLSL/D3D definition; (float)4294967295u rounds to exactly
+# 4294967296.0 in float32. That is defined and deterministic, but it sits at
+# the float32 precision edge -- a relative-tolerance comparison handles it,
+# an absolute one will not.
+#
+# index: value
+0: 4294967296.000000
+1: 6.179087
+2: 11.112524
+3: 19.260096
+4: 35.640152
+5: 5.158529
+6: 6.642719
+7: 9.000000
+8: 9.601570
+9: 12.262206
+10: 13.350468
+11: 16.661736
+12: 15.837576
+13: 18.071953
+14: 16.306656
+15: 18.788927
+16: 11.026539
+17: 12.057408
+18: 12.613262
+19: 16.349176
+20: 18.019867
+21: 25.782610
+22: 27.232571
+23: 38.294689
+24: 20.072872
+25: 24.706593
+26: 22.299614
+27: 26.987331
+28: 24.544327
+29: 33.115452
+30: 34.712242
+31: 56.137829

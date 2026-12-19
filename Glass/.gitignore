@@ -1,0 +1,64 @@
+# OS / editor metadata
+.DS_Store
+.vs
+.vs/
+.vscode
+.vscode/
+.env
+.env.*
+
+# Build, toolchain, .NET, and Python caches
+/build/
+**/build-*/
+apps/*/bin/
+apps/*/obj/
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Agent scratch worktrees -- never part of the tree
+.claude/
+.codex/
+.gemini/
+
+# Generated hardware captures
+screen-*.ppm
+screen-*.png
+screen-*.jpg
+
+# Compiled binaries, packages, firmware, and signing material
+*.dll
+*.dylib
+*.so
+*.exe
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+*.sys
+*.cat
+*.fd
+*.efi
+*.wim
+*.iso
+*.dmg
+*.img
+*.vhdx
+*.fw
+*.trx
+*.clm_blob
+*.spv
+*.cache
+*.pfx
+*.p12
+*.cer
+*.crt
+*.key
+*.pem
+/*.plist
+
+# Local scratch output
+/aop-mic-safe-profile.patch
+/drivers/AppleAgxGpu/cores/agx-cmdstream-core/test_agx_notifier_threshold

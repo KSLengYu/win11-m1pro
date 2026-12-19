@@ -1,0 +1,69 @@
+# Meson cross-file: build the honeykrisp Vulkan ICD for Windows on ARM64
+# (aarch64-w64-windows-gnu) using the llvm-mingw toolchain.
+#
+#   meson setup build-win-arm64 \
+#     --cross-file windows-on-apple-silicon/gpu/honeykrisp-port/cross-aarch64-windows.txt \
+#     -Dvulkan-drivers=asahi -Dgallium-drivers= -Dglx=disabled -Degl=disabled \
+#     -Dgbm=disabled -Dplatforms=windows ...
+#
+# Toolchain: github.com/mstorsjo/llvm-mingw release 20260616 (clang 22.1.8),
+# installed at $TOOLCHAINS/llvm-mingw (symlink to the dated dir).
+# Verified: emits PE32+ Aarch64 for MS Windows.
+
+[binaries]
+c       = '$TOOLCHAINS/llvm-mingw/bin/aarch64-w64-mingw32-clang'
+cpp     = '$TOOLCHAINS/llvm-mingw/bin/aarch64-w64-mingw32-clang++'
+ar      = '$TOOLCHAINS/llvm-mingw/bin/llvm-ar'
+strip   = '$TOOLCHAINS/llvm-mingw/bin/llvm-strip'
+ranlib  = '$TOOLCHAINS/llvm-mingw/bin/llvm-ranlib'
+windres = '$TOOLCHAINS/llvm-mingw/bin/aarch64-w64-mingw32-windres'
+dlltool = '$TOOLCHAINS/llvm-mingw/bin/llvm-dlltool'
+# Cross pkg-config: a real pkgconf, but see pkg_config_libdir below — the host
+# search path is isolated to our cross-built Windows-ARM64 prefixes so a macOS
+# .pc can never leak a wrong-architecture library into the Windows target.
+pkg-config = '/opt/homebrew/bin/pkgconf'
+pkgconfig  = '/opt/homebrew/bin/pkgconf'
+
+[host_machine]
+system     = 'windows'
+cpu_family = 'aarch64'
+cpu        = 'aarch64'
+endian     = 'little'
+
+# NOTE on bitfield ABI (BUILD-STATUS.md stage-2, read before adding
+# [built-in options] c_args/cpp_args here): llvm-mingw's
+# aarch64-w64-mingw32-clang defaults to MS-compatible bitfield layout (a
+# new storage unit starts whenever the declared bitfield base type
+# changes, e.g. `unsigned :1` next to `bool :1`), unlike Linux/SysV where
+# adjacent bitfields pack by bit-width regardless of declared type.
+# Several packed hardware-descriptor structs in this tree
+# (agx_linker.h's agx_fs_epilog_link_info, hk_shader.h's hk_tess_info,
+# ...) mix bitfield base types and carry
+# `static_assert(sizeof(...) == N, "packed")` guards written against the
+# SysV layout; under the target default those assertions fail (observed:
+# 16 vs 4, 8 vs 4). VERIFIED with a minimal repro
+# (aarch64-w64-mingw32-clang -mno-ms-bitfields) that this flag restores
+# the SysV/GCC packing the source was written for.
+#
+# This does NOT live in a `[built-in options]` block here: meson does not
+# merge a cross-file's `c_args`/`cpp_args` built-in option with a
+# `-Dc_args=`/`-Dcpp_args=` passed on the `meson setup` command line --
+# the command-line value wins outright and silently drops this file's
+# value. Since the stage-2 reproduction command (BUILD-STATUS.md) always
+# passes `-Dc_args`/`-Dcpp_args` (for the overlay -iquote/-include and
+# kmd-uapi-core/kmd-syncobj-core -I), `-mno-ms-bitfields` must be
+# concatenated into THAT same string instead. VERIFIED the hard way: it
+# was here first, configure succeeded, and the flag was silently absent
+# from every actual compile command in the ninja log.
+[properties]
+# Codegen/host tools run natively; the target is Windows ARM64.
+needs_exe_wrapper = true
+ntagx_kmd_uapi_core = '$NTAGX_KMD_UAPI_CORE'
+ntagx_wddm_contract_core = '$NTAGX_WDDM_CONTRACT_CORE'
+
+# Host-machine pkg-config search path: ONLY our cross-built Windows-ARM64 deps.
+# Setting pkg_config_libdir (not _path) REPLACES the default search dirs, so the
+# macOS system/brew .pc files are invisible to host-machine lookups.
+#   SPIRV-Tools 2026.3.1 cross-built with llvm-mingw (Mesa requires >= 2024.1);
+#   see gpu/honeykrisp-port/BUILD-STATUS.md for how it was produced.
+pkg_config_libdir = ['$TOOLCHAINS/spirv-tools-aarch64-windows/lib/pkgconfig']

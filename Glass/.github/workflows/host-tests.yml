@@ -1,0 +1,54 @@
+name: Host tests and hygiene
+
+on:
+  push:
+    branches: [main, unified-windows]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene-and-host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build and test tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang llvm python3-pytest
+
+      - name: Check kernel safety across driver sources
+        run: python3 tests/check-kernel-safety.py
+
+      - name: Run AIC HAL source contracts
+        run: python3 -m unittest tests.test_aic_hal_hardware_contract
+
+      - name: Check for accidental binary blobs or personal paths
+        run: |
+          ! git ls-files | grep -E '\.(dylib|so|dll|exe|sys|cat|pfx|p12|cer|crt|key|pem|fw|trx|spv|pdb|cache)$'
+          ! git grep -n -E '(/Users/[a-zA-Z0-9._-]+|/Volumes/Untitled|\.codex/worktrees)' -- ':!.github/workflows/host-tests.yml'
+
+      - name: Run portable C driver host test suites
+        run: |
+          drivers/AppleAgxWddm/tests/run-host-tests.sh --cc "$(command -v clang)"
+          ASAN_OPTIONS=detect_leaks=0 drivers/AppleDisplay/tests/run-host-tests.sh
+          drivers/AppleDcp/tests/run-host-tests.sh
+          drivers/AppleAic/tests/run-host-tests.sh
+          drivers/AppleNvme/tests/run-host-tests.sh
+          drivers/AppleIsp/tests/run-host-tests.sh
+          drivers/AppleAopAudio/tests/run-host-tests.sh
+          drivers/AppleMesaBio/tests/run-host-tests.sh
+          drivers/AppleRtkit/tests/run-host-tests.sh
+          drivers/AppleSmcButtons/tests/run-host-tests.sh
+          drivers/AppleSmcGpio/tests/run-host-tests.sh
+          drivers/AppleBcmWifi/tests/run-host-tests.sh
+          drivers/AppleBcmBluetooth/tests/run-host-tests.sh

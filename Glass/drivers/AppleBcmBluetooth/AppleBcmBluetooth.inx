@@ -1,0 +1,113 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Bluetooth
+ClassGuid = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+; Production contract:
+; - bind the physical BCM4388 PCIe transport and publish its BTHX child;
+; - use MSI when delivered and a bounded completion-ring poll otherwise;
+; - match command replies by opcode and preserve controller event order;
+; - retain the running RTI context across same-devnode PnP restarts;
+; - retain BCM4388 capability quirks without runtime A/B rewrites;
+; - keep telemetry persistence configurable for hardware diagnostics.
+DriverVer = 12/12/2026,0.35.0.0
+CatalogFile = AppleBcmBluetooth.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleBcmBluetooth.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%Bcm4388Qemu.DeviceDesc% = Synthetic_Install, PCI\VEN_14E4&DEV_5F72&SUBSYS_00021B36
+%Bcm4387.DeviceDesc% = Physical_Install, PCI\VEN_14E4&DEV_5F71
+%Bcm4388.DeviceDesc% = Physical_Install, PCI\VEN_14E4&DEV_5F72
+
+[Physical_Install.NT]
+CopyFiles = DriverCopyFiles
+AddReg = Device_FirmwarePolicy
+
+[Physical_Install.NT.HW]
+AddReg = PhysicalTransportPolicy, Device_InterruptPolicy
+
+[Synthetic_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[Synthetic_Install.NT.HW]
+AddReg = SyntheticTransportPolicy, Device_InterruptPolicy
+
+[PhysicalTransportPolicy]
+HKR,,"SyntheticTransport",0x00010001,0
+
+[SyntheticTransportPolicy]
+HKR,,"SyntheticTransport",0x00010001,1
+
+; AppleBcmBtResolveFirmwareManifest reads "FirmwarePackagePath" from
+; PLUGPLAY_REGKEY_DRIVER -- the DRIVER SOFTWARE key, not the device hardware
+; key (AppleBcmBluetooth.c:1751-1765). An AddReg in a .HW section writes the
+; hardware key and would never be seen, so this deliberately hangs off the
+; plain [Physical_Install.NT] section instead. It is also a DIRECTORY: the
+; driver appends "\manifest.json" itself. Both differences are
+; why this is not the same edit as AppleBcmWifi's "ManifestPath".
+; Synthetic never downloads firmware, so it is not referenced there.
+;
+; THE VALUE MUST BE AN NT OBJECT-MANAGER PATH -- "\??\..." or "\Device\..." --
+; and is now ENFORCED as one (AppleBcmBtQueryPackageDirectory). The driver
+; opens files with ZwCreateFile and no base directory, so the Win32 form
+; "C:\NTASI\wireless" cannot be opened from kernel mode, even though that is
+; exactly the directory the generator's ntasi-wireless-firmware-install.cmd
+; copies the payload into. A trailing separator and a trailing REG_SZ
+; terminator are both trimmed before "\manifest.json" is appended, because
+; either one produces a name the object manager cannot resolve and neither is
+; visible in a %wZ log line.
+[Device_FirmwarePolicy]
+HKR,,"FirmwarePackagePath",0x00000000,"\??\C:\NTASI\wireless"
+
+[Device_InterruptPolicy]
+HKR,"Interrupt Management\MessageSignaledInterruptProperties","MSISupported",0x00010001,1
+HKR,"Interrupt Management\MessageSignaledInterruptProperties","MessageNumberLimit",0x00010001,1
+HKR,"Interrupt Management\Affinity Policy","DevicePolicy",0x00010001,3
+
+[DriverCopyFiles]
+AppleBcmBluetooth.sys
+
+[Physical_Install.NT.Services]
+AddService = AppleBcmBluetooth, %SPSVCINST_ASSOCSERVICE%, Service_Install
+
+[Synthetic_Install.NT.Services]
+AddService = AppleBcmBluetooth, %SPSVCINST_ASSOCSERVICE%, Service_Install
+
+[Service_Install]
+DisplayName = %ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleBcmBluetooth.sys
+
+[Physical_Install.NT.Wdf]
+KmdfService = AppleBcmBluetooth, KmdfSection
+
+[Synthetic_Install.NT.Wdf]
+KmdfService = AppleBcmBluetooth, KmdfSection
+
+[KmdfSection]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple Broadcom Bluetooth driver"
+Bcm4387.DeviceDesc = "Apple BCM4387 Bluetooth"
+Bcm4388.DeviceDesc = "Apple BCM4388 Bluetooth"
+Bcm4388Qemu.DeviceDesc = "Apple BCM4388 Bluetooth synthetic test transport"
+ServiceDesc = "Apple Broadcom PCIe Bluetooth transport"

@@ -1,0 +1,60 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleUsb4.sys - Multi-SoC Apple Silicon USB4 / Thunderbolt 4
+; ACIO Host Router, RTKit, DART v2.x, and Connection Manager Driver.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = 12/15/2026,1.1.3.0
+CatalogFile = AppleUsb4.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+AppleUsb4.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$
+
+[Models.NT$ARCH$]
+%DeviceDesc% = AppleUsb4_Install, ACPI\AURAUSB4
+%DeviceDesc% = AppleUsb4_Install, ACPI\AURA8159
+%DeviceDesc% = AppleUsb4_Install, ACPI\AURA6039
+
+[AppleUsb4_Install.NT]
+CopyFiles = AppleUsb4_CopyFiles
+
+[AppleUsb4_CopyFiles]
+AppleUsb4.sys
+
+[AppleUsb4_Install.NT.Services]
+AddService = AppleUsb4, 0x00000002, AppleUsb4_Service
+
+[AppleUsb4_Service]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\AppleUsb4.sys
+
+[AppleUsb4_Install.NT.Wdf]
+KmdfService = AppleUsb4, AppleUsb4_WdfSection
+
+[AppleUsb4_WdfSection]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName     = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName         = "Aurora Silicon AppleUsb4 Installation Disk"
+DeviceDesc       = "Apple Silicon USB4 / Thunderbolt Host Router"
+ServiceDesc      = "Apple Silicon USB4 / Thunderbolt Host Router Driver"

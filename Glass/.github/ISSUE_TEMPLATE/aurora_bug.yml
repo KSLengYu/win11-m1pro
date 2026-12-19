@@ -1,0 +1,45 @@
+name: AuroraSilicon Windows bug
+description: Report one reproducible bug with Mac model, stack SHAs, and error details.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first and see [CONTRIBUTING.md](https://github.com/aurora-silicon/AuroraSilicon/blob/unified-windows/CONTRIBUTING.md).
+        Never attach serial numbers, Wi-Fi passwords, Bluetooth keys, per-machine calibration blobs, raw device trees, or copied macOS firmware images.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Mac model and stack revisions
+      description: Exact Mac model/board/SoC, Windows 11 ARM64 build, and commit SHAs for AuroraSilicon, aura, mu, and mesa.
+      placeholder: |
+        Model / board / SoC: MacBook Air M5 / j813 / T8142
+        Windows 11 ARM64 build:
+        AuroraSilicon SHA:
+        aura SHA:
+        mu SHA:
+        mesa SHA:
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction, expected result, and actual result
+      description: Shortest reproduction steps, frequency, and last known-good build if known.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant telemetry / serial / bugcheck lines
+      description: Quote literal trimmed error lines with context. Redact any machine-identifying values.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: untested
+    attributes:
+      label: What was not tested / caveats
+      description: Note missing external firmware/calibration files or untested peripherals.
+    validations:
+      required: true

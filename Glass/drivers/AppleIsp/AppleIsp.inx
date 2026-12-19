@@ -1,0 +1,101 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleIsp -- J414s (M2 Pro / T6020) FaceTime camera / ISP bring-up.
+;
+; This is an AVStream (KS) capture minidriver, NOT a KMDF driver, so there is
+; deliberately no [.Wdf] section and no KmdfLibraryVersion here.  KsInitializeDriver
+; owns the driver object's dispatch table and KMDF cannot co-own it; see the
+; header comment in AppleIsp.h.
+;
+; ==========================================================================
+; WHAT INSTALLING THIS DOES
+; ==========================================================================
+; Enumerates the ISP, adopts the DART page table iBoot left behind and checks
+; that the firmware carveout survived the Windows boot chain, raises the seven
+; power domains, resets the coprocessor, runs the three-stage firmware
+; handshake, identifies the sensor, configures a capture channel, and runs the
+; buffer-exchange loop that turns rendered frames into KS samples.
+;
+; The capture pin publishes five landscape NV12 formats: 1920x1080, 1920x1440,
+; 1280x720, 1280x960 and 640x480, at 15-30 fps.
+;
+; None of it has executed on the hardware yet.  Where it stopped is readable
+; without a debugger from the private KS property set
+; {0D5B2F21-9E31-4F7A-9C2E-4B1F1C9A5D80}, property 0, which reports the last
+; completed phase of seventeen along with the frame-loop counters.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Camera
+ClassGuid = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
+Provider = %ProviderName%
+DriverVer = 12/13/2026,0.3.18.0
+CatalogFile = AppleIsp.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleIsp.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleIsp.DeviceDesc% = AppleIsp_Install, ACPI\NTAS0090
+%AppleIsp.DeviceDesc% = AppleIsp_Install, ACPI\AURA6037
+%AppleIsp.DeviceDesc% = AppleIsp_Install, ACPI\AURA8190
+%AppleIsp.DeviceDesc% = AppleIsp_Install, ROOT\AURORA_ISP
+
+[AppleIsp_Install.NT]
+Include = ks.inf,kscaptur.inf
+Needs = KS.Registration,KSCAPTUR.Registration.NT
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleIsp.sys
+
+; KSCATEGORY_VIDEO_CAMERA is what the Windows frame server enumerates and is
+; how the Camera app, Teams and anything else on Media Foundation find the
+; device.  KSCATEGORY_CAPTURE and KSCATEGORY_VIDEO are the DirectShow pair, and
+; are registered as well so an application that still uses the older graph --
+; every webcam test tool worth having during bring-up does -- sees it too.
+[AppleIsp_Install.NT.Interfaces]
+AddInterface = %KSCATEGORY_CAPTURE%,      %Reference%, AppleIsp.Interface
+AddInterface = %KSCATEGORY_VIDEO%,        %Reference%, AppleIsp.Interface
+AddInterface = %KSCATEGORY_VIDEO_CAMERA%, %Reference%, AppleIsp.Interface
+
+[AppleIsp.Interface]
+AddReg = AppleIsp.Interface.AddReg
+
+[AppleIsp.Interface.AddReg]
+HKR,, FriendlyName, , %AppleIsp.PinDesc%
+HKR,, CLSID, , %ProxyVCap.CLSID%
+
+[AppleIsp_Install.NT.Services]
+AddService = AppleIsp, %SPSVCINST_ASSOCSERVICE%, AppleIsp_Service
+
+[AppleIsp_Service]
+DisplayName = %AppleIsp.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleIsp.sys
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple ISP camera bring-up driver"
+Reference = ""
+ProxyVCap.CLSID = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_CAPTURE = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_VIDEO = "{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_VIDEO_CAMERA = "{E5323777-F976-4F5B-9B55-B94699C46E44}"
+AppleIsp.DeviceDesc = "Apple FaceTime Camera"
+AppleIsp.ServiceDesc = "Apple ISP camera driver"
+AppleIsp.PinDesc = "Apple FaceTime Camera"

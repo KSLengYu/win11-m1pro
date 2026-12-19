@@ -1,0 +1,131 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+; 0.2.0.0 (08/01/2026): AppleSmcGpio.sys gained the driver-key telemetry
+; record (AppleSmcGpioTelemetry.h), so the .sys bytes changed.  A stale
+; DriverVer with changed bytes is a live trap here -- AppleDart shipped
+; 0.4.0.0 twice with different .sys and dism kept the old image -- so the
+; stamp moves whenever the payload does.
+; 0.3.0.0 (08/13/2026): the diagnostic surface is now served from a WDM
+; IRP_MJ_DEVICE_CONTROL preprocess ahead of GpioClx's queues.  Measured on
+; the live J414s (msgpioclx 26100 ARM64): the class extension routes
+; IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION to the miniport only for
+; resource-hub CONNECTION handles and completes it with
+; STATUS_INVALID_DEVICE_REQUEST on a GUID_DEVINTERFACE_APPLE_SMC
+; device-interface handle -- the only handle AppleSmcBattery can open,
+; since BAT0's _CRS is empty by design -- so no battery key was ever
+; readable (the lock-screen battery-X).  The preprocess services
+; GET_STATUS / GET_KEY_INFO / READ_KEY directly over the same SMC session
+; on interface handles and passes every other request down to GpioClx
+; unchanged; a wait lock now excludes the two entry points from
+; interleaving mailbox transactions.  Telemetry: flags bit 0x800
+; (DIAG_PREPROCESS registered) and the diag_preprocess_served counter
+; (claimed from the reserved0 padding slot; record stays v1/152 bytes).
+; 0.4.0.0: diag surface v3 -- firmware-enumerated fan control
+;          (SET_FAN_TARGET clamped to the SMC's own [Mn,Mx] envelope,
+;          SET_FAN_AUTO restores the autonomous curve). v2 callers
+;          (AppleSmcBattery) remain accepted unchanged.
+; 0.5.0.0: diag v3 adds GET_KEY_BY_INDEX so a monitor can walk the full
+;          SMC key directory (all temperature sensors), not a fixed probe list.
+; 0.6.0.0: diag v3 adds SET_CHARGE_LIMIT (function 7) -- battery charge
+;          limiting.  The requested percent (0..100; 0 or 100 == no limit)
+;          rides in the existing Size field, so the wire structs are
+;          unchanged (IN 24 / OUT 80).  The driver maps the percent onto the
+;          firmware's real Apple SMC charge-control keys -- CHWA (modern
+;          one-byte flag, fixed 80% cap) or CHLS (legacy two-byte u16,
+;          0x100 force-discharge | clamp(percent,[10,99])), provenance Linux
+;          macsmc-power.c -- enumerating and width-checking them via
+;          GET_KEY_INFO first and issuing a single bounded WRITE_KEY only on
+;          the explicit command (never on start, never in a loop); a SoC that
+;          exposes neither key is refused with STATUS_NOT_SUPPORTED.  The
+;          applied effective end threshold is echoed in out.Data (Size=4).
+;          v2 callers (AppleSmcBattery) remain accepted unchanged.
+; 0.7.0.0: support SMC system-mode fan unlock/relock (Ftst key, matching
+;          Linux macsmc-hwmon) so SET_FAN_TARGET/SET_FAN_AUTO work on M3 Max
+;          (F<n>Md == 3), plus an autonomous kernel thermal watchdog with a
+;          proportional dual-fan curve (65..92 C, auto release <= 58 C) and
+;          3-sample >= 110 C overheat shutdown protection.
+; 0.7.2.0: add T8152 (M6 / J804) 3-window ASCWrap-v8 post-office mailbox
+;          support (ASC 0x30C600000/0x74000, SRAM 0x30DE00000/0x120000,
+;          mailbox page 0x30C710000/0x4000 +0x80) with AP-power ACK ordering,
+;          while preserving legacy 2-window J414s/J813/J516c behavior.
+; 0.7.3.0: Parameters\ReleaseResetPinsAtStart (pin mask, default absent =
+;          nothing) drives the named allow-listed reset lines deasserted once
+;          the SMC session is up; plain DWORD AppleSmcGpioPinDiag* values in
+;          the driver key count GpioClx connects/disconnects and record the
+;          last connect refusal.
+; 0.7.4.0: the IRP_MJ_DEVICE_CONTROL preprocess skips its stack location
+;   before handing a request back to KMDF, so GpioClx sees the real IOCTL
+;   (AppleMtpHid's AFE-reset writes were refused with 0xC0000182 before).
+; 0.7.5.0: diagnostic function SET_MTP_RESET drives the reset lines of the
+;   ReleaseResetPinsAtStart mask (and only those) for AppleMtpHid, whose
+;   GpioIo connection GpioClx refuses on J815.
+; 0.7.6.0: SET_MTP_RESET drives the pin the board publishes in the SMCG _DSD
+;   ("ntasp,smc-gpio-pin-afe-reset", allow-listed pins only) instead of the
+;   ReleaseResetPinsAtStart mask, so it works on a default install.
+; 0.7.7.0: fix M3 Max (J516c) thermal fan curves -- replace boot-latched peak
+;   keys (Tf06..Tf46) and burst-spiky keys (Tp3P/Tp0c) with live die/fabric
+;   sensors, add asymmetric EMA filtering, a quiet piecewise dual-fan curve
+;   (68..98 C -> 0..100% of [Mn,Mx], 62 C x 20 s release), per-fan RPM slew
+;   rate limiting, cached [Mn,Mx] bounds, and NaN/Inf fan-target validation.
+; 0.7.8.0: every pin write (GpioClx, SET_MTP_RESET, release at start) uses
+;   the key family the board publishes in the SMCG _DSD
+;   ("ntasp,smc-gpio-key-format": "gP%02x" apple,smc-gpio, or "gp%02x"
+;   apple,smc-low-gpio, J514s); absent or anything else keeps "gP%02x".
+DriverVer = 12/10/2026,0.7.8.0
+CatalogFile = AppleSmcGpio.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleSmcGpio.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleSmcGpio.DeviceDesc% = AppleSmcGpio_Install, ACPI\NTAS0052
+
+[AppleSmcGpio_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleSmcGpio.sys
+
+[AppleSmcGpio_Install.NT.Services]
+AddService = AppleSmcGpio, %SPSVCINST_ASSOCSERVICE%, AppleSmcGpio_Service
+
+; Demand start: PnP loads the miniport when ACPI enumerates NTAS0052.  The
+; same first-bring-up rationale as ABG deployment: a
+; never-run-on-hardware driver must fail recoverably, and demand start
+; delivers the same first-boot signal without risking an early-boot bugcheck
+; before any debug surface exists.
+[AppleSmcGpio_Service]
+DisplayName = %AppleSmcGpio.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleSmcGpio.sys
+
+[AppleSmcGpio_Install.NT.Wdf]
+KmdfService = AppleSmcGpio, AppleSmcGpio_Wdf
+
+[AppleSmcGpio_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple SMC GPIO driver"
+AppleSmcGpio.DeviceDesc = "Apple SMC GPIO controller"
+AppleSmcGpio.ServiceDesc = "Apple SMC GPIO controller driver"

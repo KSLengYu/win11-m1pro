@@ -1,0 +1,5 @@
+services:
+  aura:
+    build: .
+    volumes:
+      - .:/aura

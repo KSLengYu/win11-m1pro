@@ -1,0 +1,1494 @@
+# SPDX-License-Identifier: MIT AND GPL-2.0-only
+import platform, os, sys, struct, serial, time
+from construct import *
+from enum import IntEnum, IntFlag
+from serial.tools.miniterm import Miniterm
+from serial.serialutil import SerialException
+
+from .utils import *
+from .constructutils import bool_
+from .sysreg import *
+
+__all__ = ["REGION_RWX_EL0", "REGION_RW_EL0", "REGION_RX_EL1"]
+
+# Hack to disable input buffer flushing
+class Serial(serial.Serial):
+    def _reset_input_buffer(self):
+        return
+
+    def reset_input_buffer(self):
+        return
+
+class UartError(RuntimeError):
+    pass
+
+class UartTimeout(UartError):
+    pass
+
+class UartCMDError(UartError):
+    pass
+
+class UartChecksumError(UartError):
+    pass
+
+class UartRemoteError(UartError):
+    pass
+
+class Feature(IntFlag):
+    DISABLE_DATA_CSUMS = 0x01  # Data transfers don't use checksums
+
+    @classmethod
+    def get_all(cls):
+        return cls.DISABLE_DATA_CSUMS
+
+    def __str__(self):
+        return ", ".join(feature.name for feature in self.__class__
+            if feature & self) or "<none>"
+
+
+class START(IntEnum):
+    BOOT = 0
+    EXCEPTION = 1
+    EXCEPTION_LOWER = 2
+    HV = 3
+
+class EXC(IntEnum):
+    SYNC = 0
+    IRQ = 1
+    FIQ = 2
+    SERROR = 3
+
+class EVENT(IntEnum):
+    MMIOTRACE = 1
+    IRQTRACE = 2
+    WINDOWS_SERIAL = 0x80
+
+class EXC_RET(IntEnum):
+    UNHANDLED = 1
+    HANDLED = 2
+    EXIT_GUEST = 3
+    STEP = 4
+
+class DCP_SHUTDOWN_MODE(IntEnum):
+    QUIESCED = 0
+    SLEEP_IF_EXTERNAL = 1
+    SLEEP = 2
+
+class PIX_FMT(IntEnum):
+    XRGB = 0
+    XBGR = 1
+
+class DART(IntEnum):
+    T8020 = 0
+    T8110 = 1
+    T6000 = 2
+
+ExcInfo = Struct(
+    "regs" / Array(32, Int64ul),
+    "spsr" / RegAdapter(SPSR),
+    "elr" / Int64ul,
+    "esr" / RegAdapter(ESR),
+    "far" / Int64ul,
+    "afsr1" / Int64ul,
+    "sp" / Array(3, Int64ul),
+    "cpu_id" / Int64ul,
+    "mpidr" / Int64ul,
+    "elr_phys" / Int64ul,
+    "far_phys" / Int64ul,
+    "sp_phys" / Int64ul,
+    "data" / Int64ul,
+)
+# Sends 56+ byte Commands and Expects 36 Byte Responses
+# Commands are format <I48sI
+#   4 byte command, 48 byte null padded data + 4 byte checksum
+# Responses are of the format: struct format <Ii24sI
+#   4byte Response , 4 byte status, 24 byte string,  4 byte Checksum
+#    Response must start 0xff55aaXX where XX distinguishes between them
+#    In little endian mode these numbers as listed as REQ_* constants
+# defined under UartInterface
+#
+#  Event Response REQ_EVENT passed to registered Event Handler
+#  Boot Response REQ_BOOT passed to handle_boot() which may
+#       pass to a matching registered handler based on reason, code values
+#  If the status is ST_OK returns the data field to caller
+#     Otherwise reports a remote Error
+
+class UartInterface(Reloadable):
+    REQ_NOP = 0x00AA55FF
+    REQ_PROXY = 0x01AA55FF
+    REQ_MEMREAD = 0x02AA55FF
+    REQ_MEMWRITE = 0x03AA55FF
+    REQ_BOOT = 0x04AA55FF
+    REQ_EVENT = 0x05AA55FF
+
+    CHECKSUM_SENTINEL = 0xD0DECADE
+    DATA_END_SENTINEL = 0xB0CACC10
+
+    ST_OK = 0
+    ST_BADCMD = -1
+    ST_INVAL = -2
+    ST_XFERERR = -3
+    ST_CSUMERR = -4
+
+    CMD_LEN = 56
+    REPLY_LEN = 36
+    EVENT_HDR_LEN = 8
+
+    DEFAULT_UART_DEV="/dev/aura"
+    DEFAULT_BAUD_RATE=115200
+    if platform.system() == 'Darwin':
+        DEFAULT_UART_DEV="/dev/cu.usbmodemP_01"
+
+    def __init__(self, device=None, debug=False):
+        self.debug = debug
+        self.devpath = None
+        if device is None:
+            device = os.environ.get("AURADEVICE", self.DEFAULT_UART_DEV)
+        if isinstance(device, str):
+            baud = self.DEFAULT_BAUD_RATE
+            if ":" in device:
+                device, baud = device.rsplit(":", 1)
+                baud = int(baud)
+            self.devpath = device
+            self.baudrate = baud
+
+            # wait for it to come back
+            if os.environ.get("AURAWAIT", 0) and not os.path.exists(self.devpath):
+                print("Waiting for %s to appear.." % self.devpath)
+                for n in range(100): # 10s
+                    time.sleep(0.1)
+                    if os.path.exists(self.devpath):
+                        break
+                time.sleep(0.1) # wait for udev to settle (avoid permissions issues)
+
+            device = Serial(self.devpath, baud)
+
+        self.dev = device
+        # KIS bridges DockChannel through bounded USB receive windows. Split
+        # memory transactions, including their replies, instead of just the
+        # host write calls within one unbounded proxy request.
+        # macOS kisd names its pty cu.kis-*/tty.kis-*; on Linux the bridge links its pty as
+        # /run/kis-<name> (kis-bridge) and kisd itself as /dev/m1n1. Go by the path given, not
+        # the pty it resolves to.
+        port = self.devpath or getattr(device, "port", "") or ""
+        self.is_kis = os.path.basename(port).startswith(("cu.kis-", "tty.kis-", "kis-"))
+        self.dev.timeout = 0
+        self.dev.flushOutput()
+        self.dev.flushInput()
+        self.pted = False
+        self.tty_log = None
+        # Optional: called with each complete console line (bytes, no newline) that arrives
+        # between replies.  run_guest's T8152 path keeps the carrier's fatal report with it.
+        self.tty_line_hook = None
+        self._tty_line = bytearray()
+        #d = self.dev.read(1)
+        #while d != "":
+            #d = self.dev.read(1)
+        self.dev.timeout = int(os.environ.get("AURATIMEOUT", "3"))
+        self.tty_enable = True
+        self.handlers = {}
+        self.evt_handlers = {}
+        self.enabled_features = Feature(0)
+
+    def checksum(self, data):
+        sum = 0xDEADBEEF;
+        for c in data:
+            sum *= 31337
+            sum += c ^ 0x5a
+            sum &= 0xFFFFFFFF
+
+        return (sum ^ 0xADDEDBAD) & 0xFFFFFFFF
+
+    def data_checksum(self, data):
+        if self.enabled_features & Feature.DISABLE_DATA_CSUMS:
+            return self.CHECKSUM_SENTINEL
+
+        return self.checksum(data)
+
+    def readfull(self, size):
+        d = b''
+        while len(d) < size:
+            block = self.dev.read(size - len(d))
+            if not block:
+                raise UartTimeout("Expected %d bytes, got %d bytes"%(size,len(d)))
+            d += block
+        return d
+
+    def cmd(self, cmd, payload=b""):
+        if len(payload) > self.CMD_LEN:
+            raise ValueError("Incorrect payload size %d"%len(payload))
+
+        payload = payload.ljust(self.CMD_LEN, b"\x00")
+        command = struct.pack("<I", cmd) + payload
+        command += struct.pack("<I", self.checksum(command))
+        if self.debug:
+            print("<<", hexdump(command))
+        self.dev.write(command)
+
+    def unkhandler(self, s):
+        if not self.tty_enable:
+            return
+        for c in s:
+            if not self.pted:
+                sys.stdout.write("TTY> ")
+                if self.tty_log:
+                    self.tty_log.write("TTY> ")
+                self.pted = True
+            if c == 10:
+                self.pted = False
+            sys.stdout.write(chr(c))
+            sys.stdout.flush()
+            if self.tty_log:
+                self.tty_log.write(chr(c))
+                self.tty_log.flush()
+            hook = getattr(self, "tty_line_hook", None)
+            if hook is not None:
+                if c == 10:
+                    line, self._tty_line = bytes(self._tty_line), bytearray()
+                    hook(line)
+                elif len(self._tty_line) < 4096:
+                    self._tty_line.append(c)
+
+    def ttymode(self, dev=None):
+        if dev is None:
+            dev = self.dev
+
+        tout = dev.timeout
+        self.tty_enable = True
+        dev.timeout = None
+
+        term = Miniterm(dev, eol='cr')
+        term.exit_character = chr(0x1d)  # GS/CTRL+]
+        term.menu_character = chr(0x14)  # Menu: CTRL+T
+        term.raw = True
+        term.set_rx_encoding('UTF-8')
+        term.set_tx_encoding('UTF-8')
+
+        print('--- TTY mode | Quit: CTRL+] | Menu: CTRL+T ---')
+        term.start()
+        try:
+            term.join(True)
+        except KeyboardInterrupt:
+            pass
+
+        print('--- Exit TTY mode ---')
+        term.join()
+        term.close()
+
+        dev.timeout = tout
+        self.tty_enable = False
+
+    def reply(self, cmd, drop_stale=False):
+        """Read the reply to cmd. With drop_stale, a complete, checksummed reply
+        to a different command (left over from an earlier request whose wait
+        timed out) is discarded instead of raising UartCMDError."""
+        reply = b''
+        while True:
+            if not reply or reply[-1] != 255:
+                reply = b''
+                reply += self.readfull(1)
+                if reply != b"\xff":
+                    self.unkhandler(reply)
+                    continue
+            else:
+                reply = b'\xff'
+            reply += self.readfull(1)
+            if reply != b"\xff\x55":
+                self.unkhandler(reply)
+                continue
+            reply += self.readfull(1)
+            if reply != b"\xff\x55\xaa":
+                self.unkhandler(reply)
+                continue
+            reply += self.readfull(1)
+            cmdin = struct.unpack("<I", reply)[0]
+            if cmdin == self.REQ_EVENT:
+                reply += self.readfull(self.EVENT_HDR_LEN - 4)
+                data_len, event_type = struct.unpack("<HH", reply[4:])
+                reply += self.readfull(data_len + 4)
+                if self.debug:
+                    print(">>", hexdump(reply))
+                checksum = struct.unpack("<I", reply[-4:])[0]
+                ccsum = self.data_checksum(reply[:-4])
+                if checksum != ccsum:
+                    print("Event checksum error: Expected 0x%08x, got 0x%08x"%(checksum, ccsum))
+                    raise UartChecksumError()
+                self.handle_event(EVENT(event_type), reply[self.EVENT_HDR_LEN:-4])
+                reply = b''
+                continue
+
+            reply += self.readfull(self.REPLY_LEN - 4)
+            if self.debug:
+                print(">>", hexdump(reply))
+            status, data, checksum = struct.unpack("<i24sI", reply[4:])
+            ccsum = self.checksum(reply[:-4])
+            if checksum != ccsum:
+                print("Reply checksum error: Expected 0x%08x, got 0x%08x"%(checksum, ccsum))
+                raise UartChecksumError()
+
+            if cmdin != cmd:
+                if cmdin == self.REQ_BOOT and status == self.ST_OK:
+                    self.handle_boot(data)
+                    reply = b''
+                    continue
+                if drop_stale:
+                    print("Dropped stale reply: expected 0x%08x, got 0x%08x"%(cmd, cmdin), file=sys.stderr)
+                    reply = b''
+                    continue
+                raise UartCMDError("Reply command mismatch: Expected 0x%08x, got 0x%08x"%(cmd, cmdin))
+            if status != self.ST_OK:
+                if status == self.ST_BADCMD:
+                    raise UartRemoteError("Reply error: Bad Command")
+                elif status == self.ST_INVAL:
+                    raise UartRemoteError("Reply error: Invalid argument")
+                elif status == self.ST_XFERERR:
+                    raise UartRemoteError("Reply error: Data transfer failed")
+                elif status == self.ST_CSUMERR:
+                    raise UartRemoteError("Reply error: Data checksum failed")
+                else:
+                    raise UartRemoteError("Reply error: Unknown error (%d)"%status)
+            return data
+
+    def handle_boot(self, data):
+        reason, code, info = struct.unpack("<IIQ", data[:16])
+        reason = START(reason)
+        if reason in (START.EXCEPTION, START.EXCEPTION_LOWER):
+            code = EXC(code)
+        if (reason, code) in self.handlers:
+            self.handlers[(reason, code)](reason, code, info)
+        elif reason != START.BOOT:
+            print(f"Proxy callback without handler: {reason}, {code}")
+
+    def set_handler(self, reason, code, handler):
+        self.handlers[(reason, code)] = handler
+
+    def handle_event(self, event_id, data):
+        if event_id in self.evt_handlers:
+            self.evt_handlers[event_id](data)
+
+    def set_event_handler(self, event_id, handler):
+        self.evt_handlers[event_id] = handler
+
+    def wait_boot(self):
+        try:
+            return self.reply(self.REQ_BOOT)
+        except:
+            # Over USB, reboots cause a reconnect
+            self.dev.close()
+            print("Waiting for reconnection... ", end="")
+            sys.stdout.flush()
+            for i in range(200):
+                print(".", end="")
+                sys.stdout.flush()
+                try:
+                    self.dev.open()
+                except serial.serialutil.SerialException:
+                    time.sleep(0.1)
+                else:
+                    break
+            else:
+                raise UartTimeout("Reconnection timed out")
+            print(" Connected")
+
+    def wait_and_handle_boot(self):
+        self.handle_boot(self.wait_boot())
+
+    def nop(self):
+        features = Feature.get_all()
+
+        # Send the supported feature flags in the NOP message (has no effect
+        # if the target does not support it)
+        self.cmd(self.REQ_NOP, struct.pack("<Q", features.value))
+        # A NOP is the sync point: any late reply still queued from an earlier
+        # timed-out request arrives before ours and is dropped here, so it
+        # cannot be mistaken for the reply to the next command.
+        result = self.reply(self.REQ_NOP, drop_stale=True)
+
+        # Get the enabled feature flags from the message response (returns
+        # 0 if the target does not support it)
+        features = Feature(struct.unpack("<QQQ", result)[0])
+
+        if self.debug:
+            print(f"Enabled features: {features}")
+
+        self.enabled_features = features
+
+    def proxyreq(self, req, reboot=False, no_reply=False, pre_reply=None):
+        self.cmd(self.REQ_PROXY, req)
+        if pre_reply:
+            pre_reply()
+        if no_reply:
+            return
+        elif reboot:
+            return self.wait_boot()
+        else:
+            return self.reply(self.REQ_PROXY)
+
+    def _kis_resync(self):
+        # Bring both ends back to a known state after a chunk's reply was cut short: drain any
+        # partial or stale reply the dropped transfer left in the pipe and re-establish the proxy
+        # sync point. A NOP is that sync point (it drops a late reply from an earlier request). A
+        # vanished device raises SerialException, which the caller turns into a reopen; a NOP that
+        # merely times out or mismatches is left for the next retry of the real transfer.
+        self.dev.flushOutput()
+        self.dev.flushInput()
+        try:
+            self.nop()
+        except (UartTimeout, UartChecksumError, UartRemoteError):
+            pass
+
+    def _kis_reopen(self):
+        # The KIS bridge dropped the USB device (SerialException): wait for its node to come back
+        # and reopen it, so an in-flight multi-MiB transfer survives a re-enumeration. Returns False
+        # if the device does not reappear or cannot be reopened (nothing to retry against).
+        if not self.devpath:
+            return False
+        try:
+            self.dev.close()
+        except Exception:
+            pass
+        for _ in range(100):  # up to 10 s
+            if os.path.exists(self.devpath):
+                break
+            time.sleep(0.1)
+        else:
+            return False
+        time.sleep(0.1)  # let udev settle (avoid a permissions race), as __init__ does
+        try:
+            self.dev = Serial(self.devpath, self.baudrate)
+        except SerialException:
+            return False
+        self.dev.timeout = int(os.environ.get("AURATIMEOUT", "3"))
+        self.dev.flushOutput()
+        self.dev.flushInput()
+        return True
+
+    def writemem(self, addr, data, progress=False):
+        if not self.is_kis:
+            return self._writemem_one(addr, data, progress)
+        # KIS: a memory write is idempotent, so a chunk whose reply was cut short (a dropped USB
+        # packet mid-transfer, or the bridge dropping the device) is resynced, the device reopened
+        # if it went away, and written again -- the same recovery readmem already does. Without this
+        # a single dropped packet anywhere in a multi-MiB image write (e.g. the BootKC) is fatal.
+        step = 1024
+        for offset in range(0, max(len(data), 1), step):
+            chunk = data[offset:offset + step]
+            for attempt in range(6):
+                try:
+                    self._writemem_one(addr + offset, chunk, progress)
+                    break
+                except (UartTimeout, UartChecksumError, UartRemoteError, SerialException) as e:
+                    if attempt == 5:
+                        raise
+                    print("writemem 0x%x: %s; resync and retry %d" % (addr + offset, e, attempt + 1),
+                          flush=True)
+                    time.sleep(1)
+                    if isinstance(e, SerialException) and not self._kis_reopen():
+                        raise
+                    try:
+                        self._kis_resync()
+                    except SerialException:
+                        if not self._kis_reopen():
+                            raise
+                        self._kis_resync()
+
+    def _writemem_one(self, addr, data, progress=False):
+        checksum = self.data_checksum(data)
+        size = len(data)
+        req = struct.pack("<QQI", addr, size, checksum)
+        self.cmd(self.REQ_MEMWRITE, req)
+        if self.debug:
+            print("<< DATA:")
+            chexdump(data)
+        for i in range(0, len(data), 8192):
+            self.dev.write(data[i:i + 8192])
+            if progress:
+                sys.stdout.write(".")
+                sys.stdout.flush()
+        if progress:
+            print()
+        if self.enabled_features & Feature.DISABLE_DATA_CSUMS:
+            # Extra sentinel after the data to make sure no data is lost
+            self.dev.write(struct.pack("<I", self.DATA_END_SENTINEL))
+
+        # should automatically report a CRC failure
+        self.reply(self.REQ_MEMWRITE)
+
+    def readmem(self, addr, size):
+        if size < 0:
+            raise ValueError("Negative memory read size")
+        result = bytearray()
+        for offset in range(0, size, 16 * 1024):
+            count = min(16 * 1024, size - offset)
+            if not self.is_kis:
+                result.extend(self._readmem_one(addr + offset, count))
+                continue
+            # KIS: a read is idempotent, so a chunk whose reply was cut short (USB error mid-transfer, or the
+            # bridge dropping the device) is resynced, the device reopened if it went away, and read again.
+            for attempt in range(6):
+                try:
+                    result.extend(self._readmem_one(addr + offset, count))
+                    break
+                except (UartTimeout, UartChecksumError, UartRemoteError, SerialException) as e:
+                    if attempt == 5:
+                        raise
+                    print("readmem 0x%x: %s; resync and retry %d" % (addr + offset, e, attempt + 1), flush=True)
+                    time.sleep(1)
+                    if isinstance(e, SerialException) and not self._kis_reopen():
+                        raise
+                    try:
+                        self._kis_resync()
+                    except SerialException:
+                        if not self._kis_reopen():
+                            raise
+                        self._kis_resync()
+        return bytes(result)
+
+    def _readmem_one(self, addr, size):
+        if size == 0:
+            return b""
+
+        if self.is_kis and size > 256 * 1024:
+            return b"".join(self.readmem(addr + offset, min(size - offset, 256 * 1024))
+                            for offset in range(0, size, 256 * 1024))
+
+        req = struct.pack("<QQ", addr, size)
+        self.cmd(self.REQ_MEMREAD, req)
+        reply = self.reply(self.REQ_MEMREAD)
+        checksum = struct.unpack("<I",reply[:4])[0]
+        data = self.readfull(size)
+        if self.debug:
+            print(">> DATA:")
+            chexdump(data)
+        ccsum = self.data_checksum(data)
+        if checksum != ccsum:
+            raise UartChecksumError("Reply data checksum error: Expected 0x%08x, got 0x%08x"%(checksum, ccsum))
+
+        if self.enabled_features & Feature.DISABLE_DATA_CSUMS:
+            # Extra sentinel after the data to make sure no data was lost
+            sentinel = struct.unpack("<I", self.readfull(4))[0]
+            if sentinel != self.DATA_END_SENTINEL:
+                raise UartChecksumError(f"Reply data sentinel error: Expected "
+                    f"{self.DATA_END_SENTINEL:#x}, got {sentinel:#x}")
+
+        return data
+
+    def readstruct(self, addr, stype):
+        return stype.parse(self.readmem(addr, stype.sizeof()))
+
+class ProxyError(RuntimeError):
+    pass
+
+class ProxyReplyError(ProxyError):
+    pass
+
+class ProxyRemoteError(ProxyError):
+    pass
+
+class ProxyCommandError(ProxyRemoteError):
+    pass
+
+class AlignmentError(Exception):
+    pass
+
+class IODEV(IntEnum):
+    UART = 0
+    DOCKCHANNEL_UART = 1
+    FB = 2
+    USB_VUART = 3
+    USB0 = 4
+    USB1 = 5
+    USB2 = 6
+    USB3 = 7
+    USB4 = 8
+    USB5 = 9
+    USB6 = 10
+    USB7 = 11
+
+class USAGE(IntFlag):
+    CONSOLE = (1 << 0)
+    UARTPROXY = (1 << 1)
+
+class GUARD(IntFlag):
+    OFF = 0
+    SKIP = 1
+    MARK = 2
+    RETURN = 3
+    SILENT = 0x100
+
+REGION_RWX_EL0 = 0x80000000000
+REGION_RW_EL0 = 0xa0000000000
+REGION_RX_EL1 = 0xc0000000000
+
+SleepMode = "SleepMode" / Enum(Int32ul,
+    SLEEP_NONE = 0,
+    SLEEP_LEGACY = 1,
+    SLEEP_GLOBAL = 2,
+)
+
+UncoreVersion = "UncoreVersion" / Enum(Int32ul,
+    UNCORE_NONE = 0,
+    UNCORE_V1 = 1,
+    UNCORE_V2 = 2,
+)
+
+CPUFeatures = Struct(
+    "sleep_mode" / SleepMode,
+    "uncore_version" / UncoreVersion,
+    "disable_dc_mva" / bool_,
+    "acc_cfg" / bool_,
+    "apple_sysregs_unlocked" / bool_,
+    "workaround_cyclone_cache" / bool_,
+    "nex_powergating" / bool_,
+    "fast_ipi" / bool_,
+    "mmu_sprr" / bool_,
+    "siq_cfg" / bool_,
+    "amx" / bool_,
+    "actlr_el2" / bool_,
+    "counter_redirect" / bool_,
+    "unsafe_wfi" / bool_,
+)
+
+# Uses UartInterface.proxyreq() to send requests to AURA and process
+# responses sent back.
+class AuraProxy(Reloadable):
+    S_OK = 0
+    S_BADCMD = -1
+    S_ERROR = -2
+
+    P_NOP = 0x000
+    P_EXIT = 0x001
+    P_CALL = 0x002
+    P_GET_BOOTARGS = 0x003
+    P_GET_BASE = 0x004
+    P_SET_BAUD = 0x005
+    P_UDELAY = 0x006
+    P_SET_EXC_GUARD = 0x007
+    P_GET_EXC_COUNT = 0x008
+    P_EL0_CALL = 0x009
+    P_EL1_CALL = 0x00a
+    P_VECTOR = 0x00b
+    P_GL1_CALL = 0x00c
+    P_GL2_CALL = 0x00d
+    P_GET_SIMD_STATE = 0x00e
+    P_PUT_SIMD_STATE = 0x00f
+    P_REBOOT = 0x010
+    P_SLEEP = 0x011
+    P_EL3_CALL = 0x012
+    P_GET_CHIPID = 0x013
+    P_GET_CPU_FEATURES = 0x014
+    P_WDT_ARM = 0x015
+    P_WDT_DISABLE = 0x016
+
+    P_WRITE64 = 0x100
+    P_WRITE32 = 0x101
+    P_WRITE16 = 0x102
+    P_WRITE8 = 0x103
+    P_READ64 = 0x104
+    P_READ32 = 0x105
+    P_READ16 = 0x106
+    P_READ8 = 0x107
+    P_SET64 = 0x108
+    P_SET32 = 0x109
+    P_SET16 = 0x10a
+    P_SET8 = 0x10b
+    P_CLEAR64 = 0x10c
+    P_CLEAR32 = 0x10d
+    P_CLEAR16 = 0x10e
+    P_CLEAR8 = 0x10f
+    P_MASK64 = 0x110
+    P_MASK32 = 0x111
+    P_MASK16 = 0x112
+    P_MASK8 = 0x113
+    P_WRITEREAD64 = 0x114
+    P_WRITEREAD32 = 0x115
+    P_WRITEREAD16 = 0x116
+    P_WRITEREAD8 = 0x117
+
+    P_MEMCPY64 = 0x200
+    P_MEMCPY32 = 0x201
+    P_MEMCPY16 = 0x202
+    P_MEMCPY8 = 0x203
+    P_MEMSET64 = 0x204
+    P_MEMSET32 = 0x205
+    P_MEMSET16 = 0x206
+    P_MEMSET8 = 0x207
+
+    P_IC_IALLUIS = 0x300
+    P_IC_IALLU = 0x301
+    P_IC_IVAU = 0x302
+    P_DC_IVAC = 0x303
+    P_DC_ISW = 0x304
+    P_DC_CSW = 0x305
+    P_DC_CISW = 0x306
+    P_DC_ZVA = 0x307
+    P_DC_CVAC = 0x308
+    P_DC_CVAU = 0x309
+    P_DC_CIVAC = 0x30a
+    P_MMU_SHUTDOWN = 0x30b
+    P_MMU_INIT = 0x30c
+    P_MMU_DISABLE = 0x30d
+    P_MMU_RESTORE = 0x30e
+    P_MMU_INIT_SECONDARY = 0x30f
+
+    P_XZDEC = 0x400
+    P_GZDEC = 0x401
+
+    P_SMP_START_SECONDARIES = 0x500
+    P_SMP_CALL = 0x501
+    P_SMP_CALL_SYNC = 0x502
+    P_SMP_WAIT = 0x503
+    P_SMP_SET_WFE_MODE = 0x504
+    P_SMP_IS_ALIVE = 0x505
+    P_SMP_STOP_SECONDARIES = 0x506
+    P_SMP_CALL_EL1 = 0x507
+    P_SMP_CALL_SYNC_EL1 = 0x508
+    P_SMP_CALL_EL0 = 0x509
+    P_SMP_CALL_SYNC_EL0 = 0x50a
+
+    P_HEAPBLOCK_ALLOC = 0x600
+    P_MALLOC = 0x601
+    P_MEMALIGN = 0x602
+    P_FREE = 0x603
+    P_HEAPBLOCK_SET_LIMIT = 0x604
+
+    P_KBOOT_BOOT = 0x700
+    P_KBOOT_SET_CHOSEN = 0x701
+    P_KBOOT_SET_INITRD = 0x702
+    P_KBOOT_PREPARE_DT = 0x703
+    P_KBOOT_SET_UBOOT = 0x704
+    P_KBOOT_BOOT_STORAGE = 0x705
+
+    P_PMGR_POWER_ENABLE = 0x800
+    P_PMGR_POWER_DISABLE = 0x801
+    P_PMGR_ADT_POWER_ENABLE = 0x802
+    P_PMGR_ADT_POWER_DISABLE = 0x803
+    P_PMGR_RESET = 0x804
+
+    P_IODEV_SET_USAGE = 0x900
+    P_IODEV_CAN_READ = 0x901
+    P_IODEV_CAN_WRITE = 0x902
+    P_IODEV_READ = 0x903
+    P_IODEV_WRITE = 0x904
+    P_IODEV_WHOAMI = 0x905
+    P_USB_IODEV_VUART_SETUP = 0x906
+    P_CDC_SCHEDULE = 0x907
+    P_CDC_STATUS = 0x908
+
+    P_TUNABLES_APPLY_GLOBAL = 0xa00
+    P_TUNABLES_APPLY_LOCAL = 0xa01
+    P_TUNABLES_APPLY_LOCAL_ADDR = 0xa02
+
+    P_DART_INIT = 0xb00
+    P_DART_SHUTDOWN = 0xb01
+    P_DART_MAP = 0xb02
+    P_DART_UNMAP = 0xb03
+
+    P_HV_INIT = 0xc00
+    P_HV_MAP = 0xc01
+    P_HV_START = 0xc02
+    P_HV_TRANSLATE = 0xc03
+    P_HV_PT_WALK = 0xc04
+    P_HV_MAP_VUART = 0xc05
+    P_HV_TRACE_IRQ = 0xc06
+    P_HV_WDT_START = 0xc07
+    P_HV_START_SECONDARY = 0xc08
+    P_HV_SWITCH_CPU = 0xc09
+    P_HV_SET_TIME_STEALING = 0xc0a
+    P_HV_PIN_CPU = 0xc0b
+    P_HV_WRITE_HCR = 0xc0c
+    P_HV_MAP_VIRTIO = 0xc0d
+    P_VIRTIO_PUT_BUFFER = 0xc0e
+    P_HV_EXIT_CPU = 0xc0f
+    P_HV_ADD_TIME = 0xc10
+    P_HV_SPRR_SET_ACTIVE = 0xc11
+    # Dedicated namespace: legacy m1n1 uses c11..c18 for mutating PSCI ops.
+    # Never probe those opcodes to detect a Windows Aura personality.
+    P_HV_WINDOWS_CAPS = 0xc80
+    P_HV_WINDOWS_CONFIG = 0xc81
+    P_HV_WINDOWS_N1_PREPARE = 0xc82
+    P_HV_WINDOWS_HEAP_HIGH_WATER = 0xc83
+    P_HV_WINDOWS_N1_ACQUIRE = 0xc84
+    P_HV_WINDOWS_ECPU_BOOT_STATE = 0xc86  # 0xc85: capture-kit EXIT_SNAPSHOT
+    # Windows-only HvXfer bulk channel (src/hv/windows/hv_xfer.c); same opcode as m1n1 j813.
+    P_HV_MAP_XFER = 0x1700
+    P_HV_WINDOWS_SECBOOT_PREPARE = 0x1701
+    P_HV_WINDOWS_GUEST_RAM = 0xc8c
+    P_HV_WINDOWS_CAPS2 = 0xc8d
+    P_HV_WINDOWS_AHCI = 0xc8e
+    P_HV_WINDOWS_USB = 0xc87
+    P_HV_WINDOWS_GPU = 0xc88
+    P_HV_WINDOWS_INPUT = 0xc89
+    P_HV_WINDOWS_TICK_CPU = 0xc8a
+    P_HV_WINDOWS_SCANOUT = 0xc8b
+
+    P_FB_INIT = 0xd00
+    P_FB_SHUTDOWN = 0xd01
+    P_FB_BLIT = 0xd02
+    P_FB_UNBLIT = 0xd03
+    P_FB_FILL = 0xd04
+    P_FB_CLEAR = 0xd05
+    P_FB_DISPLAY_LOGO = 0xd06
+    P_FB_RESTORE_LOGO = 0xd07
+    P_FB_IMPROVE_LOGO = 0xd08
+
+    P_PCIE_INIT = 0xe00
+    P_PCIE_SHUTDOWN = 0xe01
+
+    P_NVME_INIT = 0xf00
+    P_NVME_SHUTDOWN = 0xf01
+    P_NVME_READ = 0xf02
+    P_NVME_FLUSH = 0xf03
+
+    P_MCC_GET_CARVEOUTS = 0x1000
+
+    P_DISPLAY_INIT = 0x1100
+    P_DISPLAY_CONFIGURE = 0x1101
+    P_DISPLAY_SHUTDOWN = 0x1102
+    P_DISPLAY_START_DCP = 0x1103
+    P_DISPLAY_IS_EXTERNAL = 0x1104
+
+    P_DAPF_INIT_ALL = 0x1200
+    P_DAPF_INIT = 0x1201
+
+    P_CPUFREQ_INIT = 0x1300
+    P_CPUFREQ_GET_CLUSTER_HZ = 0x1301
+    P_CPUFREQ_SET_CLUSTER_PSTATE = 0x1302
+
+    P_READ_GIGALOCKER = 0x1400
+    P_FREE_GIGALOCKER = 0x1401
+
+    def __init__(self, iface, debug=False):
+        self.debug = debug
+        self.iface = iface
+        self.heap = None
+
+    def _request(self, opcode, *args, reboot=False, signed=False, no_reply=False, pre_reply=None):
+        if len(args) > 6:
+            raise ValueError("Too many arguments")
+        args = list(args) + [0] * (6 - len(args))
+        req = struct.pack("<7Q", opcode, *args)
+        if self.debug:
+            print("<<<< %08x: %08x %08x %08x %08x %08x %08x"%tuple([opcode] + args))
+        reply = self.iface.proxyreq(req, reboot=reboot, no_reply=no_reply, pre_reply=None)
+        if no_reply or reboot and reply is None:
+            return
+        return self._decode_reply(opcode, reply, reboot=reboot, signed=signed)
+
+    def resume_reply(self, opcode, skip=(), signed=False):
+        """Go on waiting for the reply to an `opcode` request whose wait ended in UartTimeout
+        (the request itself was sent).  Replies to the opcodes in `skip` (a nested request
+        whose own wait timed out, answered late) are read and dropped.  Exceptions and events
+        that arrive meanwhile go to their handlers, as during the original wait."""
+        while True:
+            reply = self.iface.reply(self.iface.REQ_PROXY)
+            rop = struct.unpack("<Q", reply[:8])[0]
+            if rop in skip and rop != opcode:
+                continue
+            return self._decode_reply(opcode, reply, signed=signed)
+
+    def _decode_reply(self, opcode, reply, reboot=False, signed=False):
+        ret_fmt = "q" if signed else "Q"
+        rop, status, retval = struct.unpack("<Qq" + ret_fmt, reply)
+        if self.debug:
+            print(">>>> %08x: %d %08x"%(rop, status, retval))
+        if reboot:
+            return
+        if rop != opcode:
+            raise ProxyReplyError("Reply opcode mismatch: Expected 0x%08x, got 0x%08x"%(opcode,rop))
+        if status != self.S_OK:
+            if status == self.S_BADCMD:
+                raise ProxyCommandError("Reply error: Bad Command")
+            elif status == self.S_ERROR:
+                raise ProxyRemoteError("Reply error: Remote operation failed")
+            else:
+                raise ProxyRemoteError("Reply error: Unknown error (%d)"%status)
+        return retval
+
+    def request(self, opcode, *args, **kwargs):
+        free = []
+        args = list(args)
+        args2 = []
+        for i, arg in enumerate(args):
+            if isinstance(arg, str):
+                arg = arg.encode("utf-8") + b"\0"
+            if isinstance(arg, bytes) and self.heap:
+                p = self.heap.malloc(len(arg))
+                free.append(p)
+                self.iface.writemem(p, arg)
+                if (i < (len(args) - 1)) and args[i + 1] is None:
+                    args[i + 1] = len(arg)
+                arg = p
+            if arg < 0:
+                arg &= (1 << 64) - 1
+            args2.append(arg)
+        try:
+            return self._request(opcode, *args2, **kwargs)
+        finally:
+            for i in free:
+                self.heap.free(i)
+
+    def nop(self):
+        self.request(self.P_NOP)
+    def exit(self, retval=0):
+        self.request(self.P_EXIT, retval)
+    def call(self, addr, *args, reboot=False):
+        if len(args) > 5:
+            raise ValueError("Too many arguments")
+        return self.request(self.P_CALL, addr, *args, reboot=reboot)
+    def reload(self, addr, *args, el1=False):
+        if len(args) > 4:
+            raise ValueError("Too many arguments")
+        if el1:
+            self.request(self.P_EL1_CALL, addr, *args, no_reply=True)
+        else:
+            try:
+                self.request(self.P_VECTOR, addr, *args)
+                self.iface.wait_boot()
+            except ProxyCommandError: # old aura does not support P_VECTOR
+                try:
+                    self.mmu_shutdown()
+                except ProxyCommandError: # older aura does not support MMU
+                    pass
+                self.request(self.P_CALL, addr, *args, reboot=True)
+    def get_bootargs(self):
+        return self.request(self.P_GET_BOOTARGS)
+    def get_bootargs_rev(self):
+        ba_addr = self.request(self.P_GET_BOOTARGS)
+        # can be misaligned..
+        rev = self.read8(ba_addr) | (self.read8(ba_addr+1) << 8)
+        return (ba_addr, rev)
+    def get_base(self):
+        return self.request(self.P_GET_BASE)
+    def get_cpu_features(self):
+        addr = self.request(self.P_GET_CPU_FEATURES, CPUFeatures.sizeof())
+        if not addr:
+            raise ValueError("Size mismatch (Outdated CPUFeatures struct definition?)")
+        return self.iface.readstruct(addr, CPUFeatures)
+    def set_baud(self, baudrate):
+        self.iface.tty_enable = False
+        def change():
+            self.iface.dev.baudrate = baudrate
+        try:
+            self.request(self.P_SET_BAUD, baudrate, 16, 0x005aa5f0, pre_reply=change)
+        finally:
+            self.iface.tty_enable = True
+    def udelay(self, usec):
+        self.request(self.P_UDELAY, usec)
+    def set_exc_guard(self, mode):
+        self.request(self.P_SET_EXC_GUARD, mode)
+    def get_exc_count(self):
+        return self.request(self.P_GET_EXC_COUNT)
+    def el0_call(self, addr, *args):
+        if len(args) > 4:
+            raise ValueError("Too many arguments")
+        return self.request(self.P_EL0_CALL, addr, *args)
+    def el1_call(self, addr, *args):
+        if len(args) > 4:
+            raise ValueError("Too many arguments")
+        return self.request(self.P_EL1_CALL, addr, *args)
+    def gl1_call(self, addr, *args):
+        if len(args) > 4:
+            raise ValueError("Too many arguments")
+        return self.request(self.P_GL1_CALL, addr, *args)
+    def gl2_call(self, addr, *args):
+        if len(args) > 4:
+            raise ValueError("Too many arguments")
+        return self.request(self.P_GL2_CALL, addr, *args)
+    def get_simd_state(self, buf):
+        self.request(self.P_GET_SIMD_STATE, buf)
+    def put_simd_state(self, buf):
+        self.request(self.P_PUT_SIMD_STATE, buf)
+    def reboot(self):
+        self.request(self.P_REBOOT, no_reply=True)
+    def wdt_arm(self, seconds):
+        return self.request(self.P_WDT_ARM, seconds, signed=True)
+    def wdt_disable(self):
+        self.request(self.P_WDT_DISABLE)
+    def sleep(self, deep=False):
+        self.request(self.P_SLEEP, deep, no_reply=True)
+    def el3_call(self, addr, *args):
+        if len(args) > 4:
+            raise ValueError("Too many arguments")
+        return self.request(self.P_EL3_CALL, addr, *args)
+    def get_chipid(self):
+        return self.request(self.P_GET_CHIPID)
+
+    def write64(self, addr, data):
+        '''write 8 byte value to given address'''
+        if addr & 7:
+            raise AlignmentError()
+        self.request(self.P_WRITE64, addr, data)
+    def write32(self, addr, data):
+        '''write 4 byte value to given address'''
+        if addr & 3:
+            raise AlignmentError()
+        self.request(self.P_WRITE32, addr, data)
+    def write16(self, addr, data):
+        '''write 2 byte value to given address'''
+        if addr & 1:
+            raise AlignmentError()
+        self.request(self.P_WRITE16, addr, data)
+    def write8(self, addr, data):
+        '''write 1 byte value to given address'''
+        self.request(self.P_WRITE8, addr, data)
+
+    def read64(self, addr):
+        '''return 8 byte value from given address'''
+        if addr & 7:
+            raise AlignmentError()
+        return self.request(self.P_READ64, addr)
+    def read32(self, addr):
+        '''return 4 byte value given address'''
+        if addr & 3:
+            raise AlignmentError()
+        return self.request(self.P_READ32, addr)
+    def read16(self, addr):
+        '''return 2 byte value from given address'''
+        if addr & 1:
+            raise AlignmentError()
+        return self.request(self.P_READ16, addr)
+    def read8(self, addr):
+        '''return 1 byte value from given address'''
+        return self.request(self.P_READ8, addr)
+
+    def set64(self, addr, data):
+        '''Or 64 bit value of data into memory at addr and return result'''
+        if addr & 7:
+            raise AlignmentError()
+        return self.request(self.P_SET64, addr, data)
+    def set32(self, addr, data):
+        '''Or 32 bit value of data into memory at addr and return result'''
+        if addr & 3:
+            raise AlignmentError()
+        return self.request(self.P_SET32, addr, data)
+    def set16(self, addr, data):
+        '''Or 16 bit value of data into memory at addr and return result'''
+        if addr & 1:
+            raise AlignmentError()
+        return self.request(self.P_SET16, addr, data)
+    def set8(self, addr, data):
+        '''Or byte value of data into memory at addr and return result'''
+        return self.request(self.P_SET8, addr, data)
+
+    def clear64(self, addr, data):
+        '''Clear bits in 64 bit memory at address addr that are set
+    in parameter data and return result'''
+        if addr & 7:
+            raise AlignmentError()
+        return self.request(self.P_CLEAR64, addr, data)
+    def clear32(self, addr, data):
+        '''Clear bits in 32 bit memory at address addr that are set
+    in parameter data and return result'''
+        if addr & 3:
+            raise AlignmentError()
+        return self.request(self.P_CLEAR32, addr, data)
+    def clear16(self, addr, data):
+        '''Clear bits in 16 bit memory at address addr that are set
+    in parameter data and return result'''
+        if addr & 1:
+            raise AlignmentError()
+        return self.request(self.P_CLEAR16, addr, data)
+    def clear8(self, addr, data):
+        '''Clear bits in 8 bit memory at addr that are set in data
+    and return result'''
+        return self.request(self.P_CLEAR8, addr, data)
+
+    def mask64(self, addr, clear, set):
+        '''Clear bits in 64 bit memory at address addr that are
+ set in clear, then set the bits in set and return result'''
+        if addr & 7:
+            raise AlignmentError()
+        return self.request(self.P_MASK64, addr, clear, set)
+    def mask32(self, addr, clear, set):
+        '''Clear bits in 32 bit memory at address addr that are
+ set in clear, then set the bits in set and return result'''
+        if addr & 3:
+            raise AlignmentError()
+        return self.request(self.P_MASK32, addr, clear, set)
+    def mask16(self, addr, clear, set):
+        '''Clear select bits in 16 bit memory addr that are set
+ in clear parameter, then set the bits in set parameter and return result'''
+        if addr & 1:
+            raise AlignmentError()
+        return self.request(self.P_MASK16, addr, clear, set)
+    def mask8(self, addr, clear, set):
+        '''Clear bits in 1 byte memory at addr that are set
+ in clear parameter, then set the bits in set parameter
+ and return the result'''
+        return self.request(self.P_MASK8, addr, clear, set)
+
+    def writeread64(self, addr, data):
+        return self.request(self.P_WRITEREAD64, addr, data)
+    def writeread32(self, addr, data):
+        return self.request(self.P_WRITEREAD32, addr, data)
+    def writeread16(self, addr, data):
+        return self.request(self.P_WRITEREAD16, addr, data)
+    def writeread8(self, addr, data):
+        return self.request(self.P_WRITEREAD8, addr, data)
+
+    def memcpy64(self, dst, src, size):
+        if src & 7 or dst & 7:
+            raise AlignmentError()
+        self.request(self.P_MEMCPY64, dst, src, size)
+    def memcpy32(self, dst, src, size):
+        if src & 3 or dst & 3:
+            raise AlignmentError()
+        self.request(self.P_MEMCPY32, dst, src, size)
+    def memcpy16(self, dst, src, size):
+        if src & 1 or dst & 1:
+            raise AlignmentError()
+        self.request(self.P_MEMCPY16, dst, src, size)
+    def memcpy8(self, dst, src, size):
+        self.request(self.P_MEMCPY8, dst, src, size)
+
+    def memset64(self, dst, src, size):
+        if dst & 7:
+            raise AlignmentError()
+        self.request(self.P_MEMSET64, dst, src, size)
+    def memset32(self, dst, src, size):
+        if dst & 3:
+            raise AlignmentError()
+        self.request(self.P_MEMSET32, dst, src, size)
+    def memset16(self, dst, src, size):
+        if dst & 1:
+            raise AlignmentError()
+        self.request(self.P_MEMSET16, dst, src, size)
+    def memset8(self, dst, src, size):
+        self.request(self.P_MEMSET8, dst, src, size)
+
+    def ic_ialluis(self):
+        self.request(self.P_IC_IALLUIS)
+    def ic_iallu(self):
+        self.request(self.P_IC_IALLU)
+    def ic_ivau(self, addr, size):
+        self.request(self.P_IC_IVAU, addr, size)
+    def dc_ivac(self, addr, size):
+        self.request(self.P_DC_IVAC, addr, size)
+    def dc_isw(self, sw):
+        self.request(self.P_DC_ISW, sw)
+    def dc_csw(self, sw):
+        self.request(self.P_DC_CSW, sw)
+    def dc_cisw(self, sw):
+        self.request(self.P_DC_CISW, sw)
+    def dc_zva(self, addr, size):
+        self.request(self.P_DC_ZVA, addr, size)
+    def dc_cvac(self, addr, size):
+        self.request(self.P_DC_CVAC, addr, size)
+    def dc_cvau(self, addr, size):
+        self.request(self.P_DC_CVAU, addr, size)
+    def dc_civac(self, addr, size):
+        self.request(self.P_DC_CIVAC, addr, size)
+    def mmu_shutdown(self):
+        self.request(self.P_MMU_SHUTDOWN)
+    def mmu_init(self):
+        self.request(self.P_MMU_INIT)
+    def mmu_disable(self):
+        return self.request(self.P_MMU_DISABLE)
+    def mmu_restore(self, flags):
+        self.request(self.P_MMU_RESTORE, flags)
+    def mmu_init_secondary(self, cpu):
+        self.request(self.P_MMU_INIT_SECONDARY, cpu)
+
+
+    def xzdec(self, inbuf, insize, outbuf=0, outsize=0):
+        return self.request(self.P_XZDEC, inbuf, insize, outbuf,
+                            outsize, signed=True)
+
+    def gzdec(self, inbuf, insize, outbuf, outsize):
+        return self.request(self.P_GZDEC, inbuf, insize, outbuf,
+                            outsize, signed=True)
+
+    def smp_start_secondaries(self):
+        self.request(self.P_SMP_START_SECONDARIES)
+    def smp_call(self, cpu, addr, *args):
+        if len(args) > 4:
+            raise ValueError("Too many arguments")
+        self.request(self.P_SMP_CALL, cpu, addr, *args)
+    def smp_call_sync(self, cpu, addr, *args):
+        if len(args) > 4:
+            raise ValueError("Too many arguments")
+        return self.request(self.P_SMP_CALL_SYNC, cpu, addr, *args)
+    def smp_wait(self, cpu):
+        return self.request(self.P_SMP_WAIT, cpu)
+    def smp_set_wfe_mode(self, mode):
+        return self.request(self.P_SMP_SET_WFE_MODE, mode)
+    def smp_is_alive(self, cpu):
+        return self.request(self.P_SMP_IS_ALIVE, cpu)
+    def smp_stop_secondaries(self, deep_sleep=False):
+        self.request(self.P_SMP_STOP_SECONDARIES, deep_sleep)
+    def smp_call_el1(self, cpu, addr, *args):
+        if len(args) > 3:
+            raise ValueError("Too many arguments")
+        self.request(self.P_SMP_CALL_EL1, cpu, addr, *args)
+    def smp_call_sync_el1(self, cpu, addr, *args):
+        if len(args) > 3:
+            raise ValueError("Too many arguments")
+        return self.request(self.P_SMP_CALL_SYNC_EL1, cpu, addr, *args)
+    def smp_call_el0(self, cpu, addr, *args):
+        if len(args) > 3:
+            raise ValueError("Too many arguments")
+        self.request(self.P_SMP_CALL_EL0, cpu, addr, *args)
+    def smp_call_sync_el0(self, cpu, addr, *args):
+        if len(args) > 3:
+            raise ValueError("Too many arguments")
+        return self.request(self.P_SMP_CALL_SYNC_EL0, cpu, addr, *args)
+
+    def heapblock_alloc(self, size):
+        return self.request(self.P_HEAPBLOCK_ALLOC, size)
+    def heapblock_set_limit(self, limit):
+        return self.request(self.P_HEAPBLOCK_SET_LIMIT, limit)
+    def malloc(self, size):
+        return self.request(self.P_MALLOC, size)
+    def memalign(self, align, size):
+        return self.request(self.P_MEMALIGN, align, size)
+    def free(self, ptr):
+        self.request(self.P_FREE, ptr)
+
+    def kboot_boot(self, kernel):
+        self.request(self.P_KBOOT_BOOT, kernel)
+    def kboot_set_chosen(self, name, value):
+        self.request(self.P_KBOOT_SET_CHOSEN, name, value)
+    def kboot_set_initrd(self, base, size):
+        self.request(self.P_KBOOT_SET_INITRD, base, size)
+    def kboot_prepare_dt(self, dt_addr):
+        return self.request(self.P_KBOOT_PREPARE_DT, dt_addr)
+    def kboot_set_uboot(self, name, value):
+        self.request(self.P_KBOOT_SET_UBOOT, name, value)
+    def kboot_boot_storage(self, spec):
+        return self.request(self.P_KBOOT_BOOT_STORAGE, spec)
+
+    def pmgr_power_enable(self, clkid):
+        return self.request(self.P_PMGR_POWER_ENABLE, clkid)
+    def pmgr_power_disable(self, clkid):
+        return self.request(self.P_PMGR_POWER_DISABLE, clkid)
+    def pmgr_adt_power_enable(self, path):
+        return self.request(self.P_PMGR_ADT_POWER_ENABLE, path)
+    def pmgr_adt_power_disable(self, path):
+        return self.request(self.P_PMGR_ADT_POWER_DISABLE, path)
+    def pmgr_reset(self, die, name):
+        return self.request(self.P_PMGR_RESET, die, name)
+
+    def iodev_set_usage(self, iodev, usage):
+        return self.request(self.P_IODEV_SET_USAGE, iodev, usage)
+    def iodev_can_read(self, iodev):
+        return self.request(self.P_IODEV_CAN_READ, iodev)
+    def iodev_can_write(self, iodev):
+        return self.request(self.P_IODEV_CAN_WRITE, iodev)
+    def iodev_read(self, iodev, buf, size=None):
+        return self.request(self.P_IODEV_READ, iodev, buf, size)
+    def iodev_write(self, iodev, buf, size=None):
+        return self.request(self.P_IODEV_WRITE, iodev, buf, size)
+    def iodev_whoami(self):
+        return IODEV(self.request(self.P_IODEV_WHOAMI))
+    def usb_iodev_vuart_setup(self, iodev):
+        return self.request(self.P_USB_IODEV_VUART_SETUP, iodev)
+    def cdc_schedule(self, delay_ms=1000, flags=0x6):
+        return self.request(self.P_CDC_SCHEDULE, delay_ms, 0, flags)
+    def cdc_status(self):
+        return self.request(self.P_CDC_STATUS)
+
+    def tunables_apply_global(self, path, prop):
+        return self.request(self.P_TUNABLES_APPLY_GLOBAL, path, prop)
+    def tunables_apply_local(self, path, prop, reg_offset):
+        return self.request(self.P_TUNABLES_APPLY_LOCAL, path, prop, reg_offset)
+    def tunables_apply_local_addr(self, path, prop, base):
+        return self.request(self.P_TUNABLES_APPLY_LOCAL_ADDR, path, prop, base)
+
+    def dart_init(self, base, sid, dart_type=DART.T8020):
+        return self.request(self.P_DART_INIT, base, sid, dart_type)
+    def dart_shutdown(self, dart):
+        return self.request(self.P_DART_SHUTDOWN, dart)
+    def dart_map(self, dart, iova, bfr, len):
+        return self.request(self.P_DART_MAP, dart, iova, bfr, len)
+    def dart_unmap(self, dart, iova, len):
+        return self.request(self.P_DART_UNMAP, dart, iova, len)
+
+    def hv_init(self):
+        return self.request(self.P_HV_INIT)
+    def hv_map(self, from_, to, size, incr):
+        return self.request(self.P_HV_MAP, from_, to, size, incr)
+    def hv_start(self, entry, *args):
+        return self.request(self.P_HV_START, entry, *args)
+    def hv_translate(self, addr, s1=False, w=False):
+        '''Translate virtual address
+ stage 1 only if s1, for write if w'''
+        return self.request(self.P_HV_TRANSLATE, addr, s1, w)
+    def hv_pt_walk(self, addr):
+        return self.request(self.P_HV_PT_WALK, addr)
+    def hv_map_vuart(self, base, irq, iodev):
+        return self.request(self.P_HV_MAP_VUART, base, irq, iodev)
+    def hv_trace_irq(self, evt_type, num, count, flags):
+        return self.request(self.P_HV_TRACE_IRQ, evt_type, num, count, flags)
+    def hv_wdt_start(self, cpu):
+        return self.request(self.P_HV_WDT_START, cpu)
+    def hv_start_secondary(self, cpu, entry, *args):
+        return self.request(self.P_HV_START_SECONDARY, cpu, entry, *args)
+    def hv_switch_cpu(self, cpu):
+        return self.request(self.P_HV_SWITCH_CPU, cpu)
+    def hv_set_time_stealing(self, enabled, reset):
+        return self.request(self.P_HV_SET_TIME_STEALING, int(bool(enabled)), int(bool(reset)))
+    def hv_pin_cpu(self, cpu):
+        return self.request(self.P_HV_PIN_CPU, cpu)
+    def hv_write_hcr(self, hcr):
+        return self.request(self.P_HV_WRITE_HCR, hcr)
+    def hv_map_virtio(self, base, config):
+        return self.request(self.P_HV_MAP_VIRTIO, base, config)
+    def virtio_put_buffer(self, base, qu, idx, length):
+        return self.request(self.P_VIRTIO_PUT_BUFFER, base, qu, idx, length)
+    def hv_exit_cpu(self, cpu=-1):
+        return self.request(self.P_HV_EXIT_CPU, cpu)
+    def hv_add_time(self, time):
+        return self.request(self.P_HV_ADD_TIME, time)
+    def hv_sprr_set_active(self, active):
+        return self.request(self.P_HV_SPRR_SET_ACTIVE, int(bool(active)))
+    def hv_windows_capabilities(self):
+        """Read-only Windows personality and raw-Mu ABI query; no legacy fallback."""
+        return self.request(self.P_HV_WINDOWS_CAPS)
+
+    def hv_windows_configure(self, flags):
+        return self.request(self.P_HV_WINDOWS_CONFIG, flags, signed=True)
+
+    def hv_windows_configure_ecpu(self, state, khz):
+        """Select the J813 E boot state applied once before guest entry (capability 0x4000)."""
+        return self.request(self.P_HV_WINDOWS_ECPU_BOOT_STATE, state, khz, signed=True)
+
+    def hv_windows_prepare_n1(self, address, size):
+        return self.request(self.P_HV_WINDOWS_N1_PREPARE, address, size, signed=True)
+
+    def hv_windows_acquire_n1(self, address, size):
+        return self.request(self.P_HV_WINDOWS_N1_ACQUIRE, address, size, signed=True)
+
+    def hv_windows_heap_high_water(self):
+        return self.request(self.P_HV_WINDOWS_HEAP_HIGH_WATER)
+
+    def hv_map_xfer(self, base, win, win_size):
+        """Map the HvXfer doorbell at `base` and the Aura-owned window
+        `win`/`win_size` (16 KiB aligned, from the proxy heap). Returns 0 or a
+        negative refusal; nothing is mapped on refusal."""
+        return self.request(self.P_HV_MAP_XFER, base, win, win_size, signed=True)
+
+    def hv_windows_secboot_prepare(self, mu_pa, mu_size, nvstore_pa=0, nvstore_size=0):
+        """Attach SEP (when applicable) and stage the Windows secboot handoff blob.
+        Returns the physical address of the 368-byte handoff blob, or 0 on error."""
+        return self.request(self.P_HV_WINDOWS_SECBOOT_PREPARE, mu_pa, mu_size,
+                            nvstore_pa, nvstore_size)
+
+    def hv_windows_guest_ram(self, base, size, host_top):
+        # host_top: top of this launcher's heap (ProxyUtils.heap_top), above aura's heap limit.
+        return self.request(self.P_HV_WINDOWS_GUEST_RAM, base, size, host_top, signed=True)
+
+    def hv_windows_capabilities2(self):
+        # Read-only: 'AWI2' magic and feature bits (bit 0: D1 AHCI RAM store; bits 8-12: the
+        # T8152 carrier rules).  An older resident answers Bad Command (ProxyCommandError).
+        return self.request(self.P_HV_WINDOWS_CAPS2)
+
+    def hv_windows_ahci(self, op, a1=0, a2=0, a3=0, a4=0):
+        # D1 AHCI store ops (src/hv/windows/hv_ahci.h): 0 QUERY, 1 ATTACH, 2 SEAL_UPLOAD,
+        # 3 SEAL_EXIT, 4 STATUS.  2**64 - 1 is a refusal; the resident's console says why.
+        return self.request(self.P_HV_WINDOWS_AHCI, op, a1, a2, a3, a4)
+
+    def hv_windows_usb(self, op, a1=0, a2=0):
+        """D4 USB passthrough (src/hv/windows/hv_usb.h): ATTACH(port mask), STATUS(port,
+        index), DETACH.  ATTACH returns 0 or a negative reason (signed)."""
+        return self.request(self.P_HV_WINDOWS_USB, op, a1, a2, signed=op == 1)
+
+    def hv_windows_gpu(self, op, a1=0, a2=0):
+        """G0 GPU (src/hv/windows/hv_gpu.h): ADMIT(pool base, pool size), HOOK, STATUS(index).
+        ADMIT and HOOK return 0 or a negative reason (signed)."""
+        return self.request(self.P_HV_WINDOWS_GPU, op, a1, a2, signed=op in (1, 2))
+    def hv_windows_input(self, op, a1=0, a2=0, a3=0):
+        return self.request(self.P_HV_WINDOWS_INPUT, op, a1, a2, a3, signed=op == 1)
+
+    def hv_windows_tick_cpu(self, cpu):
+        """SError A/B: the CPU that runs the host tick while it is in the guest (the boot CPU
+        before that and by default).  Before hv.start() only; 0 or -1 (refused: the resident's
+        console says why).  An older resident answers Bad Command."""
+        return self.request(self.P_HV_WINDOWS_TICK_CPU, cpu, signed=True)
+
+    def hv_windows_scanout(self, op, a1=0, a2=0, a3=0):
+        """G6-S scanout service (src/hv/windows/hv_scanout.h): QUERY(index), ATTACH(refresh
+        mHz), STATUS(index), DETACH.  ATTACH returns 0 or a negative reason (signed); other
+        refusals are 2**64 - 1."""
+        return self.request(self.P_HV_WINDOWS_SCANOUT, op, a1, a2, a3, signed=op == 1)
+
+    def fb_init(self):
+        return self.request(self.P_FB_INIT)
+    def fb_shutdown(self, restore_logo=True):
+        return self.request(self.P_FB_SHUTDOWN, restore_logo)
+    def fb_blit(self, x, y, w, h, ptr, stride, pix_fmt=PIX_FMT.XRGB):
+        return self.request(self.P_FB_BLIT, x, y, w, h, ptr, stride | pix_fmt << 32)
+    def fb_unblit(self, x, y, w, h, ptr, stride):
+        return self.request(self.P_FB_UNBLIT, x, y, w, h, ptr, stride)
+    def fb_fill(self, x, y, w, h, color):
+        return self.request(self.P_FB_FILL, x, y, w, h, color)
+    def fb_clear(self, color):
+        return self.request(self.P_FB_CLEAR, color)
+    def fb_display_logo(self):
+        return self.request(self.P_FB_DISPLAY_LOGO)
+    def fb_restore_logo(self):
+        return self.request(self.P_FB_RESTORE_LOGO)
+    def fb_improve_logo(self):
+        return self.request(self.P_FB_IMPROVE_LOGO)
+
+    def pcie_init(self):
+        return self.request(self.P_PCIE_INIT)
+    def pcie_shutdown(self):
+        return self.request(self.P_PCIE_SHUTDOWN)
+
+    def nvme_init(self):
+        return self.request(self.P_NVME_INIT)
+    def nvme_shutdown(self):
+        return self.request(self.P_NVME_SHUTDOWN)
+    def nvme_read(self, nsid, lba, bfr):
+        return self.request(self.P_NVME_READ, nsid, lba, bfr)
+    def nvme_flush(self, nsid):
+        return self.request(self.P_NVME_FLUSH, nsid)
+
+    def mcc_get_carveouts(self):
+        return self.request(self.P_MCC_GET_CARVEOUTS)
+
+    def display_init(self):
+        return self.request(self.P_DISPLAY_INIT)
+    def display_configure(self, cfg):
+        return self.request(self.P_DISPLAY_CONFIGURE, cfg)
+    def display_shutdown(self, mode):
+        return self.request(self.P_DISPLAY_SHUTDOWN, mode)
+    def display_start_dcp(self):
+        return self.request(self.P_DISPLAY_START_DCP)
+    def display_is_external(self):
+        return self.request(self.P_DISPLAY_IS_EXTERNAL)
+
+    def dapf_init_all(self):
+        return self.request(self.P_DAPF_INIT_ALL)
+    def dapf_init(self, path, index=1):
+        return self.request(self.P_DAPF_INIT, path, index)
+
+    def cpufreq_init(self):
+        return self.request(self.P_CPUFREQ_INIT)
+    def cpufreq_get_cluster_hz(self, cluster):
+        """ADT frequency for the accepted command state, not a measurement."""
+        return self.request(self.P_CPUFREQ_GET_CLUSTER_HZ, cluster)
+    def cpufreq_set_cluster_pstate(self, cluster, pstate):
+        return self.request(self.P_CPUFREQ_SET_CLUSTER_PSTATE, cluster, pstate, signed=True)
+    def read_gigalocker(self, buf):
+        return self.request(self.P_READ_GIGALOCKER, buf)
+    def free_gigalocker(self, buf):
+        return self.request(self.P_FREE_GIGALOCKER, buf)
+
+__all__.extend(k for k, v in globals().items()
+               if (callable(v) or isinstance(v, type)) and v.__module__ == __name__)
+
+# To run aura/proxy.py as script, use:
+# $ cd <path to>/aura/proxyclient
+# $ python3 -m aura.proxy aura/proxy.py
+if __name__ == "__main__":
+    uartif = UartInterface(device=None, debug=True)
+    print("Sending NOP...", end=' ')
+    uartif.nop()
+    print("OK")
+    proxy = AuraProxy(uartif, debug=True)
+    print("Sending Proxy NOP...", end=' ')
+    proxy.nop()
+    print("OK")
+    print("Boot args: 0x%x" % proxy.get_bootargs())

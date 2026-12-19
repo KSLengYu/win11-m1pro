@@ -1,0 +1,12 @@
+!build/.keep
+build/
+__pycache__
+*.pyc
+*.macho
+*.swp
+*.orig
+*.rej
+/rust/target
+.idea
+stage1-size-*.log
+/tests/hv_xfer/out*/

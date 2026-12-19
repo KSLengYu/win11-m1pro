@@ -1,0 +1,104 @@
+name: test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+    paths-ignore: [ 'docs/**', '**.md' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels the run for its older head, and a newer push to main
+# supersedes the run for the older main head. Other pushes, tags and manual runs get a group of
+# their own and are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr{0}-{1}', github.event.pull_request.number, github.event_name) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-push') || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Pytest (${{ matrix.os }} + ${{ matrix.compiler }})
+    runs-on: >-
+      ${{ github.repository == 'aurora-silicon/aura' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          (matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-latest') &&
+          'namespace-profile-linux-amd64-build' || matrix.os }}
+
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            compiler: gcc
+          - os: ubuntu-latest
+            compiler: llvm
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+        name: Checkout code
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest==9.1.1
+
+      - name: Install arm64 GCC cross-compiler
+        if: matrix.compiler == 'gcc'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Install Clang
+        if: matrix.compiler == 'llvm'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm lld
+
+      - name: Test PMP boot data fixups
+        run: sh tests/run-pmp-boot-data.sh
+
+      - name: Test keeping an FDT node off with no free space
+        run: sh tests/run-fdt-disable.sh
+
+      - name: Test locked-DART AOP OS-RAM reservation and failure handling
+        run: sh tests/run-aop-os-ram.sh
+
+      - name: Test RTKit placed-buffer DART range check and bounded crash log parse
+        run: sh tests/run-rtkit-placed-buffer.sh
+
+      - name: Test boot= splitting and initramfs checks
+        run: sh tests/run-boot-spec.sh
+
+      - name: Test the legacy /chosen aliases
+        run: sh tests/run-kboot-legacy.sh
+
+      - name: Run pytest with clang
+        if: matrix.os == 'ubuntu-latest' && matrix.compiler == 'llvm'
+        env:
+          USE_CLANG: '1'
+        run: |
+          CLEAN_PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v linuxbrew | paste -sd: -)
+          PATH="$(llvm-config --prefix)/bin:$CLEAN_PATH" pytest tests/python tests/test_t8122_gpu_reader.py tests/test_t8122_gpu_resources.py
+
+      - name: Run pytest without clang
+        if: matrix.compiler != 'llvm'
+        run: |
+          CLEAN_PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v linuxbrew | paste -sd: -)
+          PATH="$CLEAN_PATH" pytest tests/python tests/test_t8122_gpu_reader.py tests/test_t8122_gpu_resources.py
+
+      - name: Run T8122 GPU26 powered identity host test
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          CC: ${{ matrix.compiler == 'llvm' && 'clang' || 'gcc' }}
+        run: tests/run-t8122-gpu26-identity.sh

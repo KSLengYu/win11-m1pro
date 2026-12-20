@@ -12,7 +12,8 @@
 #define NTASI_GPU_BACKING_POOL_V1_SIGNATURE  SIGNATURE_32 ('A', 'G', 'B', 'P')
 #define NTASI_GPU_BACKING_POOL_V1_VERSION    1U
 #define NTASI_GPU_BACKING_POOL_V1_HEADER_SIZE  SIZE_16KB
-#define NTASI_GPU_BACKING_POOL_V1_DATA_SIZE    0x40000000ULL
+#define NTASI_GPU_BACKING_POOL_V1_DATA_SIZE      0x40000000ULL
+#define NTASI_GPU_BACKING_POOL_V1_MAX_DATA_SIZE  0x100000000ULL
 #define NTASI_GPU_BACKING_POOL_V1_RESERVATION_SIZE \
   (NTASI_GPU_BACKING_POOL_V1_HEADER_SIZE + NTASI_GPU_BACKING_POOL_V1_DATA_SIZE)
 #define NTASI_GPU_BACKING_POOL_V1_PAGE_SHIFT  14U
@@ -93,7 +94,10 @@ NtasiValidateGpuBackingPoolV1 (
   IN CONST NTASI_GPU_BACKING_POOL_V1  *Header,
   IN UINT64                           ExpectedBase,
   IN UINT64                           GuestMemoryBase,
-  IN UINT64                           PhysicalMemoryTop
+  IN UINT64                           PhysicalMemoryTop,
+  IN UINT32                           ExpectedChipId,
+  IN UINT16                           ExpectedGpuGeneration,
+  IN UINT8                            ExpectedGpuVariant
   )
 {
   NTASI_GPU_BACKING_POOL_V1  Copy;
@@ -106,16 +110,20 @@ NtasiValidateGpuBackingPoolV1 (
       ((Header->Flags & NTASI_GPU_BACKING_POOL_REQUIRED_FLAGS) !=
        NTASI_GPU_BACKING_POOL_REQUIRED_FLAGS) ||
       (Header->ReservationBase != ExpectedBase) ||
-      (Header->ReservationSize != NTASI_GPU_BACKING_POOL_V1_RESERVATION_SIZE) ||
+      (Header->DataSize < NTASI_GPU_BACKING_POOL_V1_DATA_SIZE) ||
+      (Header->DataSize > NTASI_GPU_BACKING_POOL_V1_MAX_DATA_SIZE) ||
+      ((Header->DataSize & (NTASI_GPU_BACKING_POOL_V1_HEADER_SIZE - 1ULL)) != 0) ||
+      (Header->ReservationSize != NTASI_GPU_BACKING_POOL_V1_HEADER_SIZE + Header->DataSize) ||
+      (Header->ReservationSize > PhysicalMemoryTop - ExpectedBase) ||
       (Header->DataBase != ExpectedBase + NTASI_GPU_BACKING_POOL_V1_HEADER_SIZE) ||
-      (Header->DataSize != NTASI_GPU_BACKING_POOL_V1_DATA_SIZE) ||
       (Header->GuestMemoryBase != GuestMemoryBase) ||
-      (Header->OriginalGuestTop != ExpectedBase + NTASI_GPU_BACKING_POOL_V1_RESERVATION_SIZE) ||
+      (Header->OriginalGuestTop != ExpectedBase + Header->ReservationSize) ||
       (Header->PhysicalMemoryTop != PhysicalMemoryTop) ||
       (Header->PageShift != NTASI_GPU_BACKING_POOL_V1_PAGE_SHIFT) ||
-      (Header->PageCount != NTASI_GPU_BACKING_POOL_V1_PAGE_COUNT) ||
-      (Header->ChipId != 0x6020U) || (Header->GpuGeneration != 14U) ||
-      (Header->GpuVariant != 'S') || (Header->Reserved0 != 0) ||
+      (Header->PageCount != (UINT32)(Header->DataSize >> NTASI_GPU_BACKING_POOL_V1_PAGE_SHIFT)) ||
+      (Header->ChipId != ExpectedChipId) ||
+      (Header->GpuGeneration != ExpectedGpuGeneration) ||
+      (Header->GpuVariant != ExpectedGpuVariant) || (Header->Reserved0 != 0) ||
       (Header->Reserved1 != 0) ||
       ((Header->Flags & ~NTASI_GPU_BACKING_POOL_KNOWN_FLAGS) != 0) ||
       ((BOOLEAN)(Header->GpuInitdataSize != 0) !=

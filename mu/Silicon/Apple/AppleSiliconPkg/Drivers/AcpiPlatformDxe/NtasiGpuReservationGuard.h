@@ -176,15 +176,43 @@ NtasiRangeWithinWindow (
 }
 
 /**
-  Derive m1n1's canonical AGX initdata reservation base from real DRAM top.
+  T6000/T6001/T6002 (G13) publish a 0x14000 Globals aperture; everything
+  else keeps the G14X 0x18000.  Mirrors the G13/G14X split in
+  AppleAgxGpu/cores/agx-initdata-core/agx_initdata.h and the live J316s
+  /arm-io/sgx reservation.
+**/
+#define NTASI_GPU_G13_GLOBALS_SIZE 0x14000ULL
+
+static inline NTASI_GUARD_BOOL
+NtasiGpuChipIsG13 (
+  NTASI_GUARD_U64  ChipId
+  )
+{
+  return (ChipId == 0x6000ULL || ChipId == 0x6001ULL || ChipId == 0x6002ULL)
+           ? NTASI_GUARD_TRUE : NTASI_GUARD_FALSE;
+}
+
+static inline NTASI_GUARD_U64
+NtasiGpuGlobalsSizeForChip (
+  NTASI_GUARD_U64  ChipId
+  )
+{
+  return (NtasiGpuChipIsG13 (ChipId) == NTASI_GUARD_TRUE)
+           ? NTASI_GPU_G13_GLOBALS_SIZE : NTASI_GPU_HANDOFF_GLOBALS_SIZE;
+}
+
+/**
+  Derive m1n1's canonical AGX initdata reservation base from real DRAM top,
+  for a caller-selected Globals aperture size.
 
   Returns FALSE on underflow or invalid geometry.  The result is aligned down
   to the GPU's 16 KiB page size exactly like gpu_canonical_reservation_base()
   in m1n1/src/gpu_handoff.c.
 **/
 static inline NTASI_GUARD_BOOL
-NtasiGpuCanonicalHandoffBase (
+NtasiGpuCanonicalHandoffBaseFor (
   NTASI_GUARD_U64  DramWindowTop,
+  NTASI_GUARD_U64  GlobalsSize,
   NTASI_GUARD_U64  *Base
   )
 {
@@ -195,7 +223,8 @@ NtasiGpuCanonicalHandoffBase (
   }
 
   *Base = 0;
-  Span  = NTASI_GPU_HANDOFF_TOP_MARGIN + NTASI_GPU_HANDOFF_RESERVATION_SIZE;
+  Span  = NTASI_GPU_HANDOFF_TOP_MARGIN + NTASI_GPU_HANDOFF_HWDATA_A_SIZE +
+          NTASI_GPU_HANDOFF_HWDATA_B_SIZE + GlobalsSize;
   if ((Span < NTASI_GPU_HANDOFF_TOP_MARGIN) || (DramWindowTop <= Span)) {
     return NTASI_GUARD_FALSE;
   }
@@ -205,12 +234,114 @@ NtasiGpuCanonicalHandoffBase (
 }
 
 /**
-  TRUE only when the three ADT-provided initdata apertures are the exact
-  canonical m1n1 reservation for this boot's real DRAM top.
+  The G14X form: 0x8000 + 0x4000 + 0x18000.
+**/
+static inline NTASI_GUARD_BOOL
+NtasiGpuCanonicalHandoffBase (
+  NTASI_GUARD_U64  DramWindowTop,
+  NTASI_GUARD_U64  *Base
+  )
+{
+  return NtasiGpuCanonicalHandoffBaseFor (
+           DramWindowTop, NTASI_GPU_HANDOFF_GLOBALS_SIZE, Base);
+}
 
-  This is a provenance check, not merely an overlap check: exact sizes,
-  adjacency, 16 KiB alignment and canonical placement are all required.
-  Every disagreement fails closed.
+/**
+  TRUE only when the three ADT-provided initdata apertures are the exact
+  canonical m1n1 reservation for this boot's real DRAM top and Globals size.
+**/
+static inline NTASI_GUARD_BOOL
+NtasiGpuHandoffGeometryIsCanonicalFor (
+  NTASI_GUARD_U64  DramWindowTop,
+  NTASI_GUARD_U64  HwDataABase,
+  NTASI_GUARD_U64  HwDataASize,
+  NTASI_GUARD_U64  HwDataBBase,
+  NTASI_GUARD_U64  HwDataBSize,
+  NTASI_GUARD_U64  GlobalsBase,
+  NTASI_GUARD_U64  GlobalsSize,
+  NTASI_GUARD_U64  ExpectedGlobalsSize
+  )
+{
+  NTASI_GUARD_U64  CanonicalBase;
+  NTASI_GUARD_U64  Span;
+
+  if (!NtasiGpuCanonicalHandoffBaseFor (DramWindowTop, ExpectedGlobalsSize, &CanonicalBase)) {
+    return NTASI_GUARD_FALSE;
+  }
+
+  if ((HwDataASize != NTASI_GPU_HANDOFF_HWDATA_A_SIZE) ||
+      (HwDataBSize != NTASI_GPU_HANDOFF_HWDATA_B_SIZE) ||
+      (GlobalsSize != ExpectedGlobalsSize))
+  {
+    return NTASI_GUARD_FALSE;
+  }
+
+  if (((HwDataABase | HwDataBBase | GlobalsBase) &
+       (NTASI_GPU_HANDOFF_PAGE_SIZE - 1ULL)) != 0)
+  {
+    return NTASI_GUARD_FALSE;
+  }
+
+  Span = NTASI_GPU_HANDOFF_HWDATA_A_SIZE + NTASI_GPU_HANDOFF_HWDATA_B_SIZE +
+         GlobalsSize;
+  if ((HwDataABase != CanonicalBase) ||
+      (HwDataBBase != HwDataABase + HwDataASize) ||
+      (GlobalsBase != HwDataBBase + HwDataBSize) ||
+      (GlobalsBase > ~0ULL - GlobalsSize) ||
+      (GlobalsBase + GlobalsSize != CanonicalBase + Span))
+  {
+    return NTASI_GUARD_FALSE;
+  }
+
+  return NTASI_GUARD_TRUE;
+}
+
+/**
+  TRUE when the three apertures are one contiguous, 16 KiB aligned block of the
+  expected sizes that lies wholly above Mu's RAM window and below the DRAM top:
+  the T6000 Windows producer places it at the top of the guest RAM window,
+  because the top-of-DRAM band is a TZ carveout there.
+**/
+static inline NTASI_GUARD_BOOL
+NtasiGpuHandoffGeometryIsOutOfWindowFor (
+  NTASI_GUARD_U64  SystemMemoryTop,
+  NTASI_GUARD_U64  DramWindowTop,
+  NTASI_GUARD_U64  HwDataABase,
+  NTASI_GUARD_U64  HwDataASize,
+  NTASI_GUARD_U64  HwDataBBase,
+  NTASI_GUARD_U64  HwDataBSize,
+  NTASI_GUARD_U64  GlobalsBase,
+  NTASI_GUARD_U64  GlobalsSize,
+  NTASI_GUARD_U64  ExpectedGlobalsSize
+  )
+{
+  if ((HwDataASize != NTASI_GPU_HANDOFF_HWDATA_A_SIZE) ||
+      (HwDataBSize != NTASI_GPU_HANDOFF_HWDATA_B_SIZE) ||
+      (GlobalsSize != ExpectedGlobalsSize))
+  {
+    return NTASI_GUARD_FALSE;
+  }
+
+  if (((HwDataABase | HwDataBBase | GlobalsBase) &
+       (NTASI_GPU_HANDOFF_PAGE_SIZE - 1ULL)) != 0)
+  {
+    return NTASI_GUARD_FALSE;
+  }
+
+  if ((HwDataBBase != HwDataABase + HwDataASize) ||
+      (GlobalsBase != HwDataBBase + HwDataBSize) ||
+      (GlobalsBase > ~0ULL - GlobalsSize) ||
+      (HwDataABase < SystemMemoryTop) ||
+      (GlobalsBase + GlobalsSize > DramWindowTop))
+  {
+    return NTASI_GUARD_FALSE;
+  }
+
+  return NTASI_GUARD_TRUE;
+}
+
+/**
+  The G14X form.  Kept for the existing host tests and callers.
 **/
 static inline NTASI_GUARD_BOOL
 NtasiGpuHandoffGeometryIsCanonical (
@@ -223,36 +354,9 @@ NtasiGpuHandoffGeometryIsCanonical (
   NTASI_GUARD_U64  GlobalsSize
   )
 {
-  NTASI_GUARD_U64  CanonicalBase;
-
-  if (!NtasiGpuCanonicalHandoffBase (DramWindowTop, &CanonicalBase)) {
-    return NTASI_GUARD_FALSE;
-  }
-
-  if ((HwDataASize != NTASI_GPU_HANDOFF_HWDATA_A_SIZE) ||
-      (HwDataBSize != NTASI_GPU_HANDOFF_HWDATA_B_SIZE) ||
-      (GlobalsSize != NTASI_GPU_HANDOFF_GLOBALS_SIZE))
-  {
-    return NTASI_GUARD_FALSE;
-  }
-
-  if (((HwDataABase | HwDataBBase | GlobalsBase) &
-       (NTASI_GPU_HANDOFF_PAGE_SIZE - 1ULL)) != 0)
-  {
-    return NTASI_GUARD_FALSE;
-  }
-
-  if ((HwDataABase != CanonicalBase) ||
-      (HwDataBBase != HwDataABase + HwDataASize) ||
-      (GlobalsBase != HwDataBBase + HwDataBSize) ||
-      (GlobalsBase > ~0ULL - GlobalsSize) ||
-      (GlobalsBase + GlobalsSize !=
-       CanonicalBase + NTASI_GPU_HANDOFF_RESERVATION_SIZE))
-  {
-    return NTASI_GUARD_FALSE;
-  }
-
-  return NTASI_GUARD_TRUE;
+  return NtasiGpuHandoffGeometryIsCanonicalFor (
+           DramWindowTop, HwDataABase, HwDataASize, HwDataBBase, HwDataBSize,
+           GlobalsBase, GlobalsSize, NTASI_GPU_HANDOFF_GLOBALS_SIZE);
 }
 
 #endif // NTASI_GPU_RESERVATION_GUARD_H_

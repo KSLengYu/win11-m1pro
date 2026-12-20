@@ -47,6 +47,8 @@
   gArmTokenSpaceGuid.PcdFdSize
 
   gAppleSiliconPkgTokenSpaceGuid.PcdSystemMemoryUefiRegionSize
+  gAppleSiliconPkgTokenSpaceGuid.PcdBootArgsPointer
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleSocIdentifier
 
   gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiACPIReclaimMemory
   gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiACPIMemoryNVS
@@ -67,3 +69,7 @@
   gAppleSiliconPkgTokenSpaceGuid.PcdCoreCount
 [Depex]
   TRUE
+
+[PatchPcd]
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleWirelessDartPageTableBase
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleWirelessDartPageTableSize

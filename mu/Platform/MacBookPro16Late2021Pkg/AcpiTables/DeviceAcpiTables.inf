@@ -1,0 +1,57 @@
+## @file
+#  ACPI tables for the MacBook Pro (16-inch, M1 Pro, 2021), J316s.
+#
+#  The FILE_GUID is gAppleSiliconPkgTokenSpaceGuid.PcdDeviceAcpiTableStorageFile
+#  (3ff4732c-9411-4e10-a10c-8b39df282e83). AcpiPlatformDxe looks the board tier
+#  up by that GUID; the generic package's 6d2f5c8a guid is not one of its four
+#  storage-file PCDs, so its DSDT/DBG2/MCFG were built and never installed.
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = DeviceAcpiTables
+  FILE_GUID                      = 3ff4732c-9411-4e10-a10c-8b39df282e83
+  MODULE_TYPE                    = USER_DEFINED
+  VERSION_STRING                 = 1.0
+
+[Sources]
+  DBG2.aslc
+  MCFG.aslc
+  DSDT.asl
+  SMCG.asl
+  KBL.asl
+  PBTN.asl
+  SENS.asl
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  ArmPlatformPkg/ArmPlatformPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+
+[FixedPcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorId          ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorRevision    ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemId              ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemTableId         ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemRevision        ## CONSUMES
+  gArmTokenSpaceGuid.PcdPciBusMin
+  gArmTokenSpaceGuid.PcdPciBusMax
+  gArmTokenSpaceGuid.PcdPciMmio32Base
+  gArmTokenSpaceGuid.PcdPciMmio32Size
+  gEfiMdePkgTokenSpaceGuid.PcdPciMmio32Translation
+  gEfiMdePkgTokenSpaceGuid.PcdPciMmio64Translation
+  gArmTokenSpaceGuid.PcdPciMmio64Base
+  gArmTokenSpaceGuid.PcdPciMmio64Size
+  gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseAddress
+  gAppleSiliconPkgTokenSpaceGuid.PcdPciExpressBarSize
+  gAppleSiliconPkgTokenSpaceGuid.PcdPciExpressBarLimit
+  gAppleSiliconPkgTokenSpaceGuid.PcdPciBusCount
+  gAppleSiliconPkgTokenSpaceGuid.PcdPciMmio32Limit
+  gAppleSiliconPkgTokenSpaceGuid.PcdPciMmio64Limit
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleUartBase

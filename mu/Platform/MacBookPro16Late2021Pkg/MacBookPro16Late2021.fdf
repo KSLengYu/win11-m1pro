@@ -107,7 +107,7 @@ FvNameGuid         = 02e6c12f-69f7-4626-b5de-e3cfd6c0dc56
   # See AppleSiliconPkg/AppleSiliconFvMain.fdf.inc.
   #
   DEFINE PLATFORM_PKG = MacBookPro16Late2021Pkg
-  DEFINE PLATFORM_BOARD_PKG = GenericBoardPkg
+  DEFINE PLATFORM_BOARD_PKG = MacBookPro16Late2021Pkg
   DEFINE PLATFORM_FAMILY_PKG = MacBookProFamilyPkg
   DEFINE PLATFORM_SOC_PKG = T600XFamilyPkg
   DEFINE PLATFORM_NAND_SLOT = LATE

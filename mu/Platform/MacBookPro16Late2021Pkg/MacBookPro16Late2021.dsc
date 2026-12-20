@@ -17,7 +17,7 @@
 ################################################################################
 
 [Defines]
-  DEFINE T600X_SYSTEM_MEMORY_SIZE = 0x200000000
+  DEFINE T600X_SYSTEM_MEMORY_SIZE = 0x400000000
   PLATFORM_NAME                  = MacBookPro16Late2021
   DEFINE NTASI_ENABLE_WIRELESS_DART_HANDOFF = 0
   DEFINE NTASI_ENABLE_XHC2 = 1
@@ -36,10 +36,11 @@
   # does nothing: the whole block is nested inside it.
   DEFINE NTASI_ENABLE_GPU_ACPI_PUBLICATION = 0
   # Closed selector for the driver-facing GPU ACPI identity. 23 binds the
-  # Vulkan KMD (NTAS0023); 24 binds the WDDM KMD (NTAS0024). PlatformBuild.py
-  # supplies the value and AcpiPlatform.c rejects anything else
-  # at compile time.
-  DEFINE NTASI_GPU_ACPI_HID = 23
+  # Vulkan KMD (NTAS0023); 24 binds the WDDM KMD (NTAS0024). J316s uses the
+  # WDDM driver, so the default is 24; PlatformBuild.py supplies the live
+  # value (23 without gpu-acpi, 24 with it) and AcpiPlatform.c rejects
+  # anything else at compile time.
+  DEFINE NTASI_GPU_ACPI_HID = 24
   DEFINE NTASI_ANS_DXE_BRINGUP = FALSE
   DEFINE NTASI_ANS_PUBLISH_BLOCK_IO = FALSE
   DEFINE NTASI_ANS_PRESERVE_FOR_OS = FALSE
@@ -135,7 +136,8 @@
 [BuildOptions.common]
   GCC:*_*_AARCH64_CC_FLAGS = -DSILICON_PLATFORM=6000
   *_*_*_CC_FLAGS = -D DISABLE_NEW_DEPRECATED_INTERFACES -D HAS_MEMCPY_INTRINSICS -DNTASI_T6020_J316S_HOMOGENEOUS_EFFICIENCY=$(NTASI_T6020_J316S_HOMOGENEOUS_EFFICIENCY) -DNTASI_ENABLE_WIRELESS_DART_HANDOFF=$(NTASI_ENABLE_WIRELESS_DART_HANDOFF) -DNTASI_GPU_RESOURCE_PROFILE=$(NTASI_GPU_RESOURCE_PROFILE) -DNTASI_ENABLE_GPU_ACPI_PUBLICATION=$(NTASI_ENABLE_GPU_ACPI_PUBLICATION) -DNTASI_GPU_ACPI_HID=$(NTASI_GPU_ACPI_HID) -DNTASI_ENABLE_MCA_PUBLICATION=$(NTASI_ENABLE_MCA_PUBLICATION) -DNTASI_ENABLE_AOP_PUBLICATION=$(NTASI_ENABLE_AOP_PUBLICATION) -DNTASI_ENABLE_ISP_PUBLICATION=$(NTASI_ENABLE_ISP_PUBLICATION) -DNTASI_ENABLE_BATTERY_PUBLICATION=$(NTASI_ENABLE_BATTERY_PUBLICATION) -DNTASI_ENABLE_DISPLAY_ACPI_PUBLICATION=$(NTASI_ENABLE_DISPLAY_ACPI_PUBLICATION) -DNTASI_ENABLE_DISPLAY_INTERRUPTS=$(NTASI_ENABLE_DISPLAY_INTERRUPTS) -DNTASI_DEPLOY_EVIDENCE_ECHO=$(NTASI_DEPLOY_EVIDENCE_ECHO)
-  *_*_*_ASLPP_FLAGS = -DNTASI_SOC_HAS_PCIE=$(NTASI_SOC_HAS_PCIE) -DNTASI_ENABLE_XHC2=$(NTASI_ENABLE_XHC2) -DNTASI_ENABLE_DISPLAY_INTERRUPTS=$(NTASI_ENABLE_DISPLAY_INTERRUPTS)
+  *_*_*_ASLCC_FLAGS = -DNTASI_ENABLE_GPU_ACPI_PUBLICATION=$(NTASI_ENABLE_GPU_ACPI_PUBLICATION)
+  *_*_*_ASLPP_FLAGS = -DNTASI_SOC_HAS_PCIE=$(NTASI_SOC_HAS_PCIE) -DNTASI_ENABLE_XHC2=$(NTASI_ENABLE_XHC2) -DNTASI_ENABLE_DISPLAY_INTERRUPTS=$(NTASI_ENABLE_DISPLAY_INTERRUPTS) -DNTASI_ENABLE_GPU_ACPI_PUBLICATION=$(NTASI_ENABLE_GPU_ACPI_PUBLICATION)
 
 
 
@@ -172,6 +174,8 @@
   # varied independently. The `ans-noacpi` build is exactly that experiment:
   # identical FFS set to `ans`, no NTAS2003.
   gAppleSiliconPkgTokenSpaceGuid.PcdAppleAnsPublishAcpiDevice|$(NTASI_ANS_PUBLISH_ACPI)
+  # J316s ANS/NVMe: physical AIC line 1613, published as GSIV 38 so the CSRT
+  # ALI2 tail can translate it below the 1019 arbiter limit.
   # Mu-side ANS bring-up. FALSE leaves the coprocessor exactly as iBoot left it
   # (running), which is the state every booting build has. Flip
   # NTASI_ANS_DXE_BRINGUP to TRUE and rebuild to restore the full bring-up.
@@ -192,10 +196,20 @@
 
 [Components.common]
 
-  GenericBoardPkg/AcpiTables/DeviceAcpiTables.inf
+  MacBookPro16Late2021Pkg/AcpiTables/DeviceAcpiTables.inf
 
 !include GenericBoardPkg/GenericBoardPkg.dsc.inc
 !include MacBookProFamilyPkg/MacBookProFamilyPkg.dsc.inc
 !include T600XFamilyPkg/T600XFamilyPkg.dsc.inc
 !include AppleSiliconPkg/AppleSiliconPkg.dsc.inc
 !include AppleSiliconPkg/FrontpageDsc.inc
+
+[PcdsFixedAtBuild.common]
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleSocIdentifier|0x6000
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleNumDwc3Controllers|3
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleAnsPublishedInterrupt|38
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleAnsExpectedPhysicalInterrupt|1613
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleAnsPmgrResetBase|0x28E5803B8
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleAnsPmgrApcieStBase|0x28E080148
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleAnsPmgrApcieStSysBase|0x28E0802E8
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleAnsPmgrApcieSt1SysBase|0

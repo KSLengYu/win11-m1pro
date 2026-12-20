@@ -224,6 +224,15 @@ DEVICES = {
         "fd": "MACBOOKPRO16LATE2021_EFI.fd",
         "on": (),
     },
+    # The second-stage GPU boot: same machine and identity, with NTAS0024
+    # (WDDM) publication and the AGX mailbox CSRT alias enabled. The minimal
+    # j316s profile above stays GPU-off.
+    "j316s-gpu": {
+        "platform": "MacBookPro16Late2021",
+        "description": "MacBook Pro (16-inch, M1 Pro, 2021), GPU ACPI",
+        "fd": "MACBOOKPRO16LATE2021_EFI.fd",
+        "on": ("gpu", "gpu-acpi"),
+    },
     "j314c": {
         "platform": "MacBookPro14MaxLate2021",
         "description": "MacBook Pro (14-inch, M1 Max, 2021)",

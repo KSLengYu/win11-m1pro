@@ -19,6 +19,7 @@
 #define NTASI_WIRELESS_HANDOFF_V2_MSI_L2_OFFSET     0x4000ULL
 #define NTASI_WIRELESS_HANDOFF_V2_DESCRIPTOR_OFFSET 0xc000ULL
 #define NTASI_WIRELESS_HANDOFF_V2_DART_BASE         0x594000000ULL
+#define NTASI_WIRELESS_HANDOFF_V2_DART_BASE_T6000   0x581008000ULL
 #define NTASI_WIRELESS_HANDOFF_V2_SID               1
 #define NTASI_WIRELESS_HANDOFF_V2_PAGE_SHIFT        14
 
@@ -175,7 +176,8 @@ NtasiValidateWirelessHandoffV2 (
       (Descriptor->ReservationSize != Size) ||
       (Descriptor->GuestMemoryTop != GuestMemoryTop) ||
       (Descriptor->PhysicalMemoryTop < Base + Size) ||
-      (Descriptor->DartBase != NTASI_WIRELESS_HANDOFF_V2_DART_BASE) ||
+      ((Descriptor->DartBase != NTASI_WIRELESS_HANDOFF_V2_DART_BASE) &&
+       (Descriptor->DartBase != NTASI_WIRELESS_HANDOFF_V2_DART_BASE_T6000)) ||
       (Descriptor->L1Physical != Base + NTASI_WIRELESS_HANDOFF_V2_L1_OFFSET) ||
       (Descriptor->MsiL2Physical != Base + NTASI_WIRELESS_HANDOFF_V2_MSI_L2_OFFSET) ||
       (Descriptor->DescriptorPhysical != Base + NTASI_WIRELESS_HANDOFF_V2_DESCRIPTOR_OFFSET))

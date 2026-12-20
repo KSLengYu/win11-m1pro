@@ -29,6 +29,8 @@
 #include <Library/AppleDTLib.h>
 
 #include <AppendedRamdisk.h>
+#include <IndustryStandard/GpuBackingPool.h>
+#include <IndustryStandard/WirelessHandoff.h>
 
 //Device memory map configuration file for UEFI (this is to help with pagetable initialization)
 #include <Library/T600XFamilyVirtualMemoryMapDefines.h>
@@ -45,6 +47,216 @@
 
 STATIC CONST EFI_GUID  mNtasiAppendedRamdiskLocationHobGuid =
   NTASI_APPENDED_RAMDISK_LOCATION_HOB_GUID;
+
+STATIC BOOLEAN                    mGpuBackingPoolValid;
+STATIC NTASI_GPU_BACKING_POOL_V1  mGpuBackingPool;
+
+STATIC CONST EFI_GUID  mNtasiGpuBackingPoolHobGuid =
+  NTASI_GPU_BACKING_POOL_HOB_GUID;
+
+//
+// AGBP v1 header at SystemMemoryTop, the reduced top of Mu's RAM window.
+// Aura writes it for T6000 before Mu starts; the identity is this family's
+// G13 part (0x6000/13/'S'). A missing or malformed header leaves the GPU pool
+// withheld and NTAS0024 unpublished; the boot continues.
+//
+STATIC VOID
+NtasiValidateEarlyGpuBackingPool (
+  IN EFI_PHYSICAL_ADDRESS  SystemMemoryBase,
+  IN EFI_PHYSICAL_ADDRESS  SystemMemoryTop
+  )
+{
+  CONST struct boot_args             *BootArgs;
+  CONST NTASI_GPU_BACKING_POOL_V1    *Header;
+  UINT64                             MemSizeActual;
+  UINT64                             PhysicalTop;
+  UINT64                             GuestBase;
+  UINT32                             ChipId;
+  UINT16                             Generation;
+  UINT8                              Variant;
+
+  mGpuBackingPoolValid = FALSE;
+  BootArgs = (CONST struct boot_args *)(UINTN)FixedPcdGet64 (PcdBootArgsPointer);
+  if (BootArgs == NULL) {
+    return;
+  }
+  switch (BootArgs->revision) {
+    case 1: MemSizeActual = BootArgs->rv1.mem_size_actual; break;
+    case 2: MemSizeActual = BootArgs->rv2.mem_size_actual; break;
+    case 3: MemSizeActual = BootArgs->rv3.mem_size_actual; break;
+    default: return;
+  }
+  PhysicalTop = (SystemMemoryBase & ~(SIZE_4GB - 1)) + MemSizeActual;
+  if ((SystemMemoryTop > PhysicalTop) ||
+      (NTASI_GPU_BACKING_POOL_V1_RESERVATION_SIZE > PhysicalTop - SystemMemoryTop)) {
+    return;
+  }
+
+  Header = (CONST VOID *)(UINTN)SystemMemoryTop;
+  ChipId = FixedPcdGet32 (PcdAppleSocIdentifier);
+  Generation = 13;
+  Variant = (ChipId == 0x6001U) ? (UINT8)'C' : (ChipId == 0x6002U) ? (UINT8)'D' : (UINT8)'S';
+  GuestBase = SystemMemoryBase;
+  if ((Header->GuestMemoryBase <= SystemMemoryBase) &&
+      ((Header->GuestMemoryBase & ~(SIZE_4GB - 1)) == (SystemMemoryBase & ~(SIZE_4GB - 1))))
+  {
+    GuestBase = Header->GuestMemoryBase;
+  }
+  if (!NtasiValidateGpuBackingPoolV1 (
+         Header,
+         SystemMemoryTop,
+         GuestBase,
+         PhysicalTop,
+         ChipId,
+         Generation,
+         Variant
+         ))
+  {
+    DEBUG ((
+      DEBUG_ERROR,
+      "MemoryInitPeiLib: AGBP v1 header invalid; pool withheld (sig 0x%x base 0x%lx guest 0x%lx/0x%lx top 0x%lx/0x%lx orig 0x%lx)\n",
+      Header->Signature,
+      Header->ReservationBase,
+      Header->GuestMemoryBase,
+      SystemMemoryBase,
+      Header->PhysicalMemoryTop,
+      PhysicalTop,
+      Header->OriginalGuestTop
+      ));
+    DEBUG ((
+      DEBUG_ERROR,
+      "MemoryInitPeiLib: AGBP fields: top 0x%lx ver %u ss %u flags 0x%x crc 0x%x rsz 0x%lx data 0x%lx/0x%lx ps %u pc %u chip 0x%x gen %u var 0x%x r0 %u init 0x%lx/0x%lx wl 0x%lx/0x%lx r1 0x%lx\n",
+      SystemMemoryTop,
+      Header->Version,
+      Header->StructureSize,
+      Header->Flags,
+      Header->HeaderCrc32,
+      Header->ReservationSize,
+      Header->DataBase,
+      Header->DataSize,
+      Header->PageShift,
+      Header->PageCount,
+      Header->ChipId,
+      Header->GpuGeneration,
+      Header->GpuVariant,
+      Header->Reserved0,
+      Header->GpuInitdataBase,
+      Header->GpuInitdataSize,
+      Header->WirelessBase,
+      Header->WirelessSize,
+      Header->Reserved1
+      ));
+    return;
+  }
+  if (((Header->GpuInitdataSize != 0) &&
+       ((Header->GpuInitdataBase < Header->ReservationBase + Header->ReservationSize) &&
+        (Header->ReservationBase < Header->GpuInitdataBase + Header->GpuInitdataSize))) ||
+      ((Header->WirelessSize != 0) &&
+       ((Header->WirelessBase < Header->ReservationBase + Header->ReservationSize) &&
+        (Header->ReservationBase < Header->WirelessBase + Header->WirelessSize))))
+  {
+    DEBUG ((DEBUG_ERROR, "MemoryInitPeiLib: AGBP overlaps a fixed handoff; pool withheld\n"));
+    return;
+  }
+  mGpuBackingPool = *Header;
+  mGpuBackingPoolValid = TRUE;
+  DEBUG ((DEBUG_INFO, "MemoryInitPeiLib: authenticated AGBP v1 at 0x%lx/+0x%lx\n",
+          mGpuBackingPool.ReservationBase, mGpuBackingPool.ReservationSize));
+}
+
+#if NTASI_ENABLE_WIRELESS_DART_HANDOFF
+STATIC CONST EFI_GUID  mNtasiWirelessDartReservationHobGuid =
+  NTASI_WIRELESS_DART_RESERVATION_HOB_GUID;
+
+STATIC
+BOOLEAN
+NtasiDeriveWirelessReservation (
+  IN  EFI_PHYSICAL_ADDRESS  SystemMemoryBase,
+  IN  EFI_PHYSICAL_ADDRESS  SystemMemoryTop,
+  OUT EFI_PHYSICAL_ADDRESS  *ReservationBase,
+  OUT UINT32                *ReservationSize
+  )
+{
+  CONST struct boot_args  *BootArgs;
+  UINT64                   MemSizeActual;
+  UINT64                   PhysTop;
+  UINT64                   GuestTopWithMargin;
+  UINT64                   CandidateBase;
+
+  *ReservationBase = 0;
+  *ReservationSize = 0;
+
+  BootArgs = (CONST struct boot_args *)(UINTN)FixedPcdGet64 (PcdBootArgsPointer);
+  if (BootArgs == NULL) {
+    DEBUG ((DEBUG_ERROR, "MemoryInitPeiLib: wireless: no boot_args at PcdBootArgsPointer; wireless withheld\n"));
+    return FALSE;
+  }
+
+  MemSizeActual = 0;
+  switch (BootArgs->revision) {
+    case 1:
+      MemSizeActual = BootArgs->rv1.mem_size_actual;
+      break;
+    case 2:
+      MemSizeActual = BootArgs->rv2.mem_size_actual;
+      break;
+    case 3:
+      MemSizeActual = BootArgs->rv3.mem_size_actual;
+      break;
+    default:
+      DEBUG ((DEBUG_ERROR, "MemoryInitPeiLib: wireless: unknown boot_args revision %u; wireless withheld\n", BootArgs->revision));
+      return FALSE;
+  }
+
+  if ((MemSizeActual == 0) || (MemSizeActual > (1ULL << 40))) {
+    DEBUG ((DEBUG_ERROR, "MemoryInitPeiLib: wireless: boot_args mem_size_actual unusable (0x%lx); wireless withheld\n", MemSizeActual));
+    return FALSE;
+  }
+
+  PhysTop = (SystemMemoryBase & ~(SIZE_4GB - 1)) + MemSizeActual;
+  if (PhysTop <= NTASI_WIRELESS_HANDOFF_V2_RESERVATION_SIZE) {
+    DEBUG ((DEBUG_ERROR, "MemoryInitPeiLib: wireless: computed PhysTop 0x%lx too small; wireless withheld\n", PhysTop));
+    return FALSE;
+  }
+
+  CandidateBase = (PhysTop - NTASI_WIRELESS_HANDOFF_V2_RESERVATION_SIZE) &
+                  ~(NTASI_WIRELESS_HANDOFF_V2_PAGE_SIZE - 1);
+  GuestTopWithMargin = SystemMemoryTop + SIZE_16KB;
+
+  if (CandidateBase < GuestTopWithMargin) {
+    DEBUG ((
+      DEBUG_ERROR,
+      "MemoryInitPeiLib: wireless: derived base 0x%lx is below guest_top+16KiB 0x%lx; wireless withheld\n",
+      CandidateBase,
+      GuestTopWithMargin
+      ));
+    return FALSE;
+  }
+
+  if ((CandidateBase & (NTASI_WIRELESS_HANDOFF_V2_PAGE_SIZE - 1)) != 0) {
+    DEBUG ((DEBUG_ERROR, "MemoryInitPeiLib: wireless: derived base 0x%lx is not 16KiB-aligned; wireless withheld\n", CandidateBase));
+    return FALSE;
+  }
+
+  if (CandidateBase + NTASI_WIRELESS_HANDOFF_V2_RESERVATION_SIZE > PhysTop) {
+    DEBUG ((DEBUG_ERROR, "MemoryInitPeiLib: wireless: derived reservation 0x%lx/+0x%lx exceeds PhysTop 0x%lx; wireless withheld\n", CandidateBase, NTASI_WIRELESS_HANDOFF_V2_RESERVATION_SIZE, PhysTop));
+    return FALSE;
+  }
+
+  *ReservationBase = CandidateBase;
+  *ReservationSize = (UINT32)NTASI_WIRELESS_HANDOFF_V2_RESERVATION_SIZE;
+  DEBUG ((
+    DEBUG_INFO,
+    "MemoryInitPeiLib: wireless: derived reservation 0x%lx/+0x%x (guest_top=0x%lx, mem_size_actual=0x%lx, PhysTop=0x%lx)\n",
+    *ReservationBase,
+    *ReservationSize,
+    SystemMemoryTop,
+    MemSizeActual,
+    PhysTop
+    ));
+  return TRUE;
+}
+#endif // NTASI_ENABLE_WIRELESS_DART_HANDOFF
 
 VOID BuildMemoryTypeInformationHob(VOID);
 
@@ -164,6 +376,32 @@ EFI_STATUS EFIAPI MemoryPeim(IN EFI_PHYSICAL_ADDRESS UefiMemoryBase, IN UINT64 U
   EFI_PHYSICAL_ADDRESS                AppendedTop;
   NTASI_APPENDED_RAMDISK_LOCATION     AppendedLocation;
 
+  NtasiValidateEarlyGpuBackingPool (
+    PcdGet64 (PcdSystemMemoryBase),
+    PcdGet64 (PcdSystemMemoryBase) + PcdGet64 (PcdSystemMemorySize)
+    );
+
+#if NTASI_ENABLE_WIRELESS_DART_HANDOFF
+  {
+    EFI_PHYSICAL_ADDRESS  EarlySystemMemoryTop;
+    EFI_PHYSICAL_ADDRESS  EarlyWirelessDartBase;
+    UINT32                EarlyWirelessDartSize;
+
+    EarlySystemMemoryTop = (EFI_PHYSICAL_ADDRESS)PcdGet64 (PcdSystemMemoryBase) +
+                           (EFI_PHYSICAL_ADDRESS)PcdGet64 (PcdSystemMemorySize);
+    if (NtasiDeriveWirelessReservation (
+          PcdGet64 (PcdSystemMemoryBase),
+          EarlySystemMemoryTop,
+          &EarlyWirelessDartBase,
+          &EarlyWirelessDartSize
+          ))
+    {
+      PatchPcdSet64 (PcdAppleWirelessDartPageTableBase, EarlyWirelessDartBase);
+      PatchPcdSet32 (PcdAppleWirelessDartPageTableSize, EarlyWirelessDartSize);
+    }
+  }
+#endif // NTASI_ENABLE_WIRELESS_DART_HANDOFF
+
   // build up virtual memory map
   BuildVirtualMemoryMap(&MemoryTable);
 
@@ -207,6 +445,29 @@ EFI_STATUS EFIAPI MemoryPeim(IN EFI_PHYSICAL_ADDRESS UefiMemoryBase, IN UINT64 U
       PcdGet64 (PcdSystemMemoryBase),
       PcdGet64 (PcdSystemMemorySize)
       );
+  }
+
+  if (mGpuBackingPoolValid) {
+    BuildResourceDescriptorHob (
+      EFI_RESOURCE_SYSTEM_MEMORY,
+      ResourceAttributes,
+      mGpuBackingPool.ReservationBase,
+      mGpuBackingPool.ReservationSize
+      );
+    BuildMemoryAllocationHob (
+      mGpuBackingPool.ReservationBase,
+      mGpuBackingPool.ReservationSize,
+      EfiReservedMemoryType
+      );
+    if (BuildGuidDataHob (
+          &mNtasiGpuBackingPoolHobGuid,
+          &mGpuBackingPool,
+          sizeof (mGpuBackingPool)
+          ) == NULL)
+    {
+      DEBUG ((DEBUG_ERROR, "MemoryInitPeiLib: AGBP HOB allocation failed; NTAS0024 pool withheld\n"));
+      mGpuBackingPoolValid = FALSE;
+    }
   }
 
   //
@@ -350,6 +611,71 @@ EFI_STATUS EFIAPI MemoryPeim(IN EFI_PHYSICAL_ADDRESS UefiMemoryBase, IN UINT64 U
     DEBUG ((DEBUG_INFO, "MemoryInitPeiLib: no appended ramdisk header at FdTop 0x%lx\n", FdTop));
   }
 
+#if NTASI_ENABLE_WIRELESS_DART_HANDOFF
+  {
+    EFI_PHYSICAL_ADDRESS  WirelessDartBase;
+    UINT32                WirelessDartSize;
+
+    WirelessDartBase = PcdGet64 (PcdAppleWirelessDartPageTableBase);
+    WirelessDartSize = PcdGet32 (PcdAppleWirelessDartPageTableSize);
+    if (WirelessDartBase != 0) {
+      if (!NtasiValidateWirelessHandoffV2 (
+             WirelessDartBase,
+             WirelessDartSize,
+             SystemMemoryTop
+             ))
+      {
+        DEBUG ((
+          DEBUG_ERROR,
+          "MemoryInitPeiLib: wireless: invalid ABI v2 descriptor at derived 0x%lx/+0x%x; wireless withheld\n",
+          WirelessDartBase,
+          WirelessDartSize
+          ));
+        PatchPcdSet64 (PcdAppleWirelessDartPageTableBase, 0);
+        PatchPcdSet32 (PcdAppleWirelessDartPageTableSize, 0);
+      } else {
+        NTASI_WIRELESS_DART_RESERVATION_HOB  Reservation;
+
+        BuildResourceDescriptorHob (
+          EFI_RESOURCE_SYSTEM_MEMORY,
+          ResourceAttributes,
+          WirelessDartBase,
+          WirelessDartSize
+          );
+        BuildMemoryAllocationHob (
+          WirelessDartBase,
+          WirelessDartSize,
+          EfiReservedMemoryType
+          );
+        DEBUG ((DEBUG_INFO, "MemoryInitPeiLib: wireless: authenticated and reserved ABI v2 at 0x%lx (0x%x bytes)\n", WirelessDartBase, WirelessDartSize));
+
+        Reservation.Signature       = NTASI_WIRELESS_DART_RESERVATION_HOB_SIGNATURE;
+        Reservation.Version         = NTASI_WIRELESS_DART_RESERVATION_HOB_VERSION;
+        Reservation.StructureSize   = sizeof (Reservation);
+        Reservation.ReservationBase = WirelessDartBase;
+        Reservation.ReservationSize = WirelessDartSize;
+        Reservation.GuestMemoryTop  = SystemMemoryTop;
+        if (BuildGuidDataHob (
+              &mNtasiWirelessDartReservationHobGuid,
+              &Reservation,
+              sizeof (Reservation)
+              ) == NULL)
+        {
+          DEBUG ((DEBUG_ERROR, "MemoryInitPeiLib: wireless: could not publish reservation HOB; DRT0 withheld\n"));
+        } else {
+          DEBUG ((
+            DEBUG_INFO,
+            "MemoryInitPeiLib: wireless: published reservation HOB 0x%lx/+0x%x (guest_top 0x%lx) for AcpiPlatformDxe\n",
+            WirelessDartBase,
+            WirelessDartSize,
+            SystemMemoryTop
+            ));
+        }
+      }
+    }
+  }
+#endif // NTASI_ENABLE_WIRELESS_DART_HANDOFF
+
   //reserve secondary stacks carveouts passed into cpm-impl-reg
   for(int i = 0; i < PcdGet32(PcdCoreCount); i++){
     CHAR8 CpuNodeName[14];
@@ -486,6 +812,28 @@ VOID BuildVirtualMemoryMap(OUT ARM_MEMORY_REGION_DESCRIPTOR **VirtualMemoryMap)
   Index--;
 
   //System DRAM
+#if NTASI_ENABLE_WIRELESS_DART_HANDOFF
+  {
+    EFI_PHYSICAL_ADDRESS  WirelessDartBase;
+    UINT32                WirelessDartSize;
+    EFI_PHYSICAL_ADDRESS  MapSystemTop;
+
+    WirelessDartBase = PcdGet64 (PcdAppleWirelessDartPageTableBase);
+    WirelessDartSize = PcdGet32 (PcdAppleWirelessDartPageTableSize);
+    MapSystemTop     = PcdGet64 (PcdSystemMemoryBase) + PcdGet64 (PcdSystemMemorySize);
+    if ((WirelessDartBase != 0) && (WirelessDartSize != 0) &&
+        ((WirelessDartBase < PcdGet64 (PcdSystemMemoryBase)) ||
+         (WirelessDartBase + WirelessDartSize > MapSystemTop)))
+    {
+      ASSERT ((Index + 3) <= MAX_VIRTUAL_MEMORY_MAP_DESCRIPTORS);
+      VirtualMemoryTable[++Index].PhysicalBase = WirelessDartBase;
+      VirtualMemoryTable[Index].VirtualBase    = WirelessDartBase;
+      VirtualMemoryTable[Index].Length         = WirelessDartSize;
+      VirtualMemoryTable[Index].Attributes     = CacheAttributes;
+    }
+  }
+#endif // NTASI_ENABLE_WIRELESS_DART_HANDOFF
+
   VirtualMemoryTable[++Index].PhysicalBase = PcdGet64(PcdSystemMemoryBase);
   VirtualMemoryTable[Index].VirtualBase    = PcdGet64(PcdSystemMemoryBase);
   VirtualMemoryTable[Index].Length         = PcdGet64(PcdSystemMemorySize);

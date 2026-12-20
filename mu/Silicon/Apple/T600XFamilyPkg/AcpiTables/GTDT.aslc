@@ -1,8 +1,13 @@
 /** @file
-  Generic Timer Description Table (GTDT) — uses shared AppleGtdtTable.h defaults.
+  T600X Generic Timer Description Table (GTDT) using GICv3 PPI GSIVs.
 
   Copyright (c) 2026 Aurora Silicon.
   SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT
 **/
+
+#define APPLE_GTDT_SECURE_EL1_GSIV     29
+#define APPLE_GTDT_NONSECURE_EL1_GSIV  30
+#define APPLE_GTDT_VIRTUAL_EL1_GSIV    27
+#define APPLE_GTDT_NONSECURE_EL2_GSIV  26
 
 #include <Acpi/AppleGtdtTable.h>

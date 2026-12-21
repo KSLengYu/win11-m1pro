@@ -137,7 +137,11 @@ fi
 
 if [[ $validate_only -eq 0 && $do_chainload -eq 1 ]]; then
     print "Chainloading $aura_win via $device..."
-    AURADEVICE="$device" M1N1DEVICE="$device" "$python_bin" "$proxy_dir/tools/chainload.py" "$aura_win"
+    chainload_args=()
+    if [[ -f "$kit_dir/dist/aura/chainload-stub.bin" ]]; then
+        chainload_args+=(--stub "$kit_dir/dist/aura/chainload-stub.bin")
+    fi
+    AURADEVICE="$device" M1N1DEVICE="$device" "$python_bin" "$proxy_dir/tools/chainload.py" "${chainload_args[@]}" "$aura_win"
     print "Waiting for Aura Windows resident to re-enumerate on USB CDC..."
     sleep 3
     ports=(/dev/cu.usbmodem*(N))

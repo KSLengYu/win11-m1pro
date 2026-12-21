@@ -368,18 +368,20 @@ PY
 fi
 
 print "Staging signed J316s drivers..."
+setopt local_options null_glob
 cp -f "$drivers_dir/AicHal/HalExtAppleInterruptController.dll" "$stage_root/drivers/AicHal/"
-cp -f "$drivers_dir/AicHal/"*.inf "$drivers_dir/AicHal/"*.cat "$stage_root/drivers/AicHal/" 2>/dev/null || true
+for f in "$drivers_dir/AicHal/"*.inf "$drivers_dir/AicHal/"*.cat; do cp -f "$f" "$stage_root/drivers/AicHal/"; done
 cp -f "$drivers_dir/AppleNvme/"*.inf "$drivers_dir/AppleNvme/"*.sys "$stage_root/drivers/AppleNvme/"
-cp -f "$drivers_dir/AppleNvme/"*.cat "$stage_root/drivers/AppleNvme/" 2>/dev/null || true
+for f in "$drivers_dir/AppleNvme/"*.cat; do cp -f "$f" "$stage_root/drivers/AppleNvme/"; done
 cp -f "$drivers_dir/AppleTso/AppleTso.sys" "$stage_root/drivers/AppleTso/"
 
 # Baseline safe PnP drivers injected offline by WinPE installer.
 for drv in AppleSerial AppleDart AppleSmcGpio AppleSmcBattery AppleSmcButtons AppleSmcSensors AppleKbdBacklight AppleTypeC; do
     if [[ -d "$drivers_dir/$drv" ]]; then
         mkdir -p "$stage_root/drivers/pnp/$drv"
-        cp -f "$drivers_dir/$drv/"*.inf "$drivers_dir/$drv/"*.sys "$stage_root/drivers/pnp/$drv/"
-        cp -f "$drivers_dir/$drv/"*.cat "$stage_root/drivers/pnp/$drv/" 2>/dev/null || true
+        for f in "$drivers_dir/$drv/"*.inf "$drivers_dir/$drv/"*.sys "$drivers_dir/$drv/"*.cat; do
+            cp -f "$f" "$stage_root/drivers/pnp/$drv/"
+        done
     fi
 done
 
@@ -387,8 +389,9 @@ done
 for drv in AppleDisplay AppleBcmWifi AppleAgxWddm AppleCpuFreqPep; do
     if [[ -d "$drivers_dir/$drv" ]]; then
         mkdir -p "$stage_root/drivers/post-boot/$drv"
-        cp -f "$drivers_dir/$drv/"*.sys "$stage_root/drivers/post-boot/$drv/" 2>/dev/null || true
-        cp -f "$drivers_dir/$drv/"*.inf "$drivers_dir/$drv/"*.cat "$stage_root/drivers/post-boot/$drv/" 2>/dev/null || true
+        for f in "$drivers_dir/$drv/"*.sys "$drivers_dir/$drv/"*.inf "$drivers_dir/$drv/"*.cat; do
+            cp -f "$f" "$stage_root/drivers/post-boot/$drv/"
+        done
     fi
 done
 if [[ -f "$target_dir/tools/stage-j316s-windows.ps1" ]]; then
@@ -425,6 +428,9 @@ stage_recovery() {
 }
 stage_recovery "$stage_root/recovery"
 stage_recovery "$esp_mount/aurora/recovery"
+
+# Strip macOS AppleDouble (._*) sidecar files so DISM /Add-Driver /Recurse never trips on them.
+find "$stage_root" "$esp_mount/aurora" -name '._*' -delete 2>/dev/null || true
 
 sync
 print ""

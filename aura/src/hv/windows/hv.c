@@ -2173,7 +2173,6 @@ static int hv_j316s_map_gpu_carveouts(u64 mem_top)
         "gfx-shared-region",
         "gfx-handoff",
         "gfx-shared-l2-region",
-        "rtkit-private-vm-region",
     };
 
     int sgx = adt_path_offset(adt, "/arm-io/sgx");

@@ -20,6 +20,7 @@ Options:
   --edk2-code PATH         EDK2 AArch64 firmware FD (default: /opt/homebrew/share/qemu/edk2-aarch64-code.fd)
   --test-pfx PATH          Test-signing PKCS#12 (default: <drivers-dir>/cert/aurora-j316s-test.pfx)
   --hal-pfx PATH           WDK HAL PKCS#12 (default: <drivers-dir>/cert/OEM_HAL_Extension_Test_Cert_2017.pfx)
+  --only NAME              Only generate/sign/verify this driver (repeatable, e.g. --only AppleSpi3Diag)
   -h, --help               Show this help
 EOF
 }
@@ -38,6 +39,7 @@ install_wim_index=3
 edk2_code="/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
 test_pfx=""
 hal_pfx=""
+typeset -a only_drivers=()
 
 while (($# > 0)); do
     case "$1" in
@@ -51,6 +53,7 @@ while (($# > 0)); do
         --edk2-code)         edk2_code=${2:?missing --edk2-code}; shift 2 ;;
         --test-pfx)          test_pfx=${2:?missing --test-pfx}; shift 2 ;;
         --hal-pfx)           hal_pfx=${2:?missing --hal-pfx}; shift 2 ;;
+        --only)              only_drivers+=("${2:?missing --only}"); shift 2 ;;
         -h|--help)           usage; exit 0 ;;
         *)                   print -u2 "Unknown option: $1"; usage >&2; exit 2 ;;
     esac
@@ -136,18 +139,25 @@ PY
     } >> "$cat_cmd"
 }
 
-add_pkg AppleNvme AppleNvme.inf AppleNvme.sys AppleNvme.cat
-add_pkg AppleSerial AppleSerial.inf AppleSerial.sys AppleSerial.cat
-add_pkg AppleDart AppleDart.inf AppleDart.sys AppleDart.cat
-add_pkg AppleSmcGpio AppleSmcGpio.inf AppleSmcGpio.sys AppleSmcGpio.cat
-add_pkg AppleSmcBattery AppleSmcBattery.inf AppleSmcBattery.sys AppleSmcBattery.cat
-add_pkg AppleSmcButtons AppleSmcButtons.inf AppleSmcButtons.sys AppleSmcButtons.cat
-add_pkg AppleSmcSensors AppleSmcSensors.inf AppleSmcSensors.sys AppleSmcSensors.cat
-add_pkg AppleKbdBacklight AppleKbdBacklight.inf AppleKbdBacklight.sys AppleKbdBacklight.cat
-add_pkg AppleTypeC AppleTypeC.inf AppleTypeC.sys AppleTypeC.cat
-add_pkg AppleDisplay AppleDisplay.inf AppleDisplay.sys AppleDisplay.cat
-add_pkg AppleBcmWifi AppleBcmWifi.inf AppleBcmWifi.sys AppleBcmWifi.cat
-add_pkg AicHal HalExtAppleInterruptController.inf HalExtAppleInterruptController.dll HalExtAppleInterruptController.cat
+typeset -a selected_drivers=()
+if (( ${#only_drivers[@]} > 0 )); then
+    selected_drivers=("${only_drivers[@]}")
+else
+    selected_drivers=(
+        AppleNvme AppleSerial AppleDart AppleSmcGpio AppleSmcBattery
+        AppleSmcButtons AppleSmcSensors AppleKbdBacklight AppleTypeC
+        AppleDisplay AppleBcmWifi AicHal
+    )
+    [[ -f "$drivers_dir/AppleSpi3Diag/AppleSpi3Diag.sys" ]] && selected_drivers+=(AppleSpi3Diag)
+fi
+
+for drv in "${selected_drivers[@]}"; do
+    if [[ $drv == "AicHal" ]]; then
+        add_pkg AicHal HalExtAppleInterruptController.inf HalExtAppleInterruptController.dll HalExtAppleInterruptController.cat
+    else
+        add_pkg "$drv" "${drv}.inf" "${drv}.sys" "${drv}.cat"
+    fi
+done
 
 # Append non-fatal diagnostics for zh-CN diskpart byte-offset matching and certutil -addstore -f.
 {
@@ -249,8 +259,8 @@ mkfs.fat -F 32 -S 512 -a -g 64/32 --mbr=n -n CATPE -C "$flat_pe" $((752 * 1024))
 MTOOLS_SKIP_CHECK=1 mcopy -s -i "$flat_pe" "$work_dir/winpe/fat-root/efi" "$work_dir/winpe/fat-root/boot" "$work_dir/winpe/fat-root/sources" ::/
 python3 "$wrap_tool" --input "$flat_pe" --output "$work_dir/winpe-gpt.img" --label CATPE >/dev/null
 
-# 4. Run QEMU ARM64 HVF to execute MakeCat for all 12 packages.
-print "Running QEMU ARM64 MakeCat batch (12 drivers)..."
+# 4. Run QEMU ARM64 HVF to execute MakeCat for selected packages.
+print "Running QEMU ARM64 MakeCat batch (${#selected_drivers[@]} driver(s))..."
 truncate -s 67108864 "$work_dir/efivars.fd"
 qemu-system-aarch64 \
     -M virt,highmem=on -accel hvf -cpu host -smp 4 -m 4096 \
@@ -282,9 +292,12 @@ sign_and_verify() {
     python3 "$verify_tool" "$drivers_dir/$name/$catname" "$drivers_dir/$name/$inf" "$drivers_dir/$name/$bin"
 }
 
-for drv in AppleNvme AppleSerial AppleDart AppleSmcGpio AppleSmcBattery AppleSmcButtons AppleSmcSensors AppleKbdBacklight AppleTypeC AppleDisplay AppleBcmWifi; do
-    sign_and_verify "$drv" "${drv}.inf" "${drv}.sys" "${drv}.cat" "$test_pfx"
+for drv in "${selected_drivers[@]}"; do
+    if [[ $drv == "AicHal" ]]; then
+        sign_and_verify AicHal HalExtAppleInterruptController.inf HalExtAppleInterruptController.dll HalExtAppleInterruptController.cat "$hal_pfx" 1785903600
+    else
+        sign_and_verify "$drv" "${drv}.inf" "${drv}.sys" "${drv}.cat" "$test_pfx"
+    fi
 done
-sign_and_verify AicHal HalExtAppleInterruptController.inf HalExtAppleInterruptController.dll HalExtAppleInterruptController.cat "$hal_pfx" 1785903600
 
-print "All 12 J316s driver catalogs generated, signed, and verified!"
+print "All ${#selected_drivers[@]} J316s driver catalog(s) generated, signed, and verified!"

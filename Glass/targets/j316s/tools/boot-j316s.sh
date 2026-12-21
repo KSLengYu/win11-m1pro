@@ -18,6 +18,7 @@ Options:
   --serial MODE            Serial mode: auto, cdc, capture, disabled (default: auto)
   --no-chainload           Skip chainloading aura-windows-tethered.macho (already resident)
   --no-usb                 Disable j316s-v1 non-proxy USB-C ADT passthrough
+  --pcie                   Enable j316s-v1 PCIe handoff (BCM4387 Wi-Fi / GL9755 SD)
   --no-tso                 Disable hardware TSO flag in profile
   --no-reboot              Stay in Aura proxy on Windows reset/poweroff
   --validate-only          Generate and validate aura.windows.boot.v1 profile without hardware
@@ -41,6 +42,7 @@ guest_serial=""
 serial_mode="auto"
 do_chainload=1
 enable_usb=1
+enable_pcie=0
 enable_tso=1
 reboot_on_exit=1
 validate_only=0
@@ -58,6 +60,7 @@ while (($# > 0)); do
         --serial)         serial_mode=${2:?missing --serial}; shift 2 ;;
         --no-chainload)   do_chainload=0; shift ;;
         --no-usb)         enable_usb=0; shift ;;
+        --pcie)           enable_pcie=1; shift ;;
         --no-tso)         enable_tso=0; shift ;;
         --no-reboot)      reboot_on_exit=0; shift ;;
         --validate-only)  validate_only=1; shift ;;
@@ -160,11 +163,11 @@ trap 'rm -f "$profile_file"' EXIT
 # NOTE: Do NOT emit "unified_display" or "pcie" keys here unless supported by
 # aura/proxyclient/aura/windows.py (plan_profile rejects "unified_display": "disabled").
 # J316s uses SPI3 (not RTKit MTP) and native T6000 boot P-state handling in hv_platform.c.
-"$python_bin" - "$profile_file" "$mode" "$mu_fd" "$winpe_img" "$serial_mode" "$enable_usb" "$enable_tso" "$reboot_on_exit" <<'PY'
+"$python_bin" - "$profile_file" "$mode" "$mu_fd" "$winpe_img" "$serial_mode" "$enable_usb" "$enable_pcie" "$enable_tso" "$reboot_on_exit" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 
-out_path, mode, mu_fd, winpe_img, serial_mode, enable_usb, enable_tso, reboot_on_exit = sys.argv[1:]
+out_path, mode, mu_fd, winpe_img, serial_mode, enable_usb, enable_pcie, enable_tso, reboot_on_exit = sys.argv[1:]
 
 def sha256(p: Path) -> str:
     h = hashlib.sha256()
@@ -197,6 +200,9 @@ profile = {
     "on_poweroff": "reboot" if reboot_on_exit == "1" else "stay",
 }
 
+if enable_pcie == "1":
+    profile["pcie"] = "j316s-v1"
+
 if mode == "winpe":
     w_path = Path(winpe_img).resolve()
     profile["append"] = [
@@ -210,7 +216,7 @@ if mode == "winpe":
 Path(out_path).write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
 PY
 
-print "Validating J316s boot profile (mode=$mode, serial=$serial_mode, usb=$enable_usb, tso=$enable_tso, reboot=$reboot_on_exit)..."
+print "Validating J316s boot profile (mode=$mode, serial=$serial_mode, usb=$enable_usb, pcie=$enable_pcie, tso=$enable_tso, reboot=$reboot_on_exit)..."
 "$python_bin" "$proxy_dir/tools/boot_windows.py" validate --profile "$profile_file"
 
 if [[ $validate_only -eq 1 ]]; then

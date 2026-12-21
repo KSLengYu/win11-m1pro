@@ -7,7 +7,6 @@ setlocal EnableExtensions EnableDelayedExpansion
 net session >nul 2>&1
 if errorlevel 1 (
     echo [AURORA] Please right-click this script and select "Run as administrator"!
-    echo [AURORA] 请右键本脚本，选择“以管理员身份运行”！
     pause
     exit /b 1
 )
@@ -62,7 +61,7 @@ if exist "%AURORA_ROOT%\certs\aurora-j316s-test.cer" (
 echo.
 echo === 1. Built-in Keyboard & Precision Touchpad (AppleSpi3Diag) ===
 if exist "%AURORA_ROOT%\drivers\post-boot\AppleSpi3Diag\AppleSpi3Diag.inf" (
-    echo [AURORA] Installing AppleSpi3Diag (built-in keyboard/trackpad)... >con
+    echo [AURORA] Installing AppleSpi3Diag - built-in keyboard/trackpad... >con
     pnputil.exe /add-driver "%AURORA_ROOT%\drivers\post-boot\AppleSpi3Diag\AppleSpi3Diag.inf" /install
     echo pnputil AppleSpi3Diag exit=!ERRORLEVEL!
 ) else (
@@ -82,20 +81,20 @@ if exist "%AURORA_ROOT%\wireless\manifest.json" (
 
 if exist "C:\NTASI\wireless\manifest.json" (
     if exist "%AURORA_ROOT%\drivers\post-boot\AppleBcmWifi\AppleBcmWifi.inf" (
-        echo [AURORA] Installing AppleBcmWifi (BCM4387 Wi-Fi)... >con
+        echo [AURORA] Installing AppleBcmWifi - BCM4387 Wi-Fi... >con
         pnputil.exe /add-driver "%AURORA_ROOT%\drivers\post-boot\AppleBcmWifi\AppleBcmWifi.inf" /install
         echo pnputil AppleBcmWifi exit=!ERRORLEVEL!
     ) else (
         echo [AURORA] SKIP: AppleBcmWifi.inf not staged
     )
 ) else (
-    echo [AURORA] SKIP: C:\NTASI\wireless\manifest.json missing (AppleBcmWifi requires verified firmware manifest)
+    echo [AURORA] SKIP: C:\NTASI\wireless\manifest.json missing - AppleBcmWifi requires verified firmware manifest
 )
 
 echo.
 echo === 3. Native Display Driver (AppleDisplay, EnableDcpTakeover stays 0) ===
 if exist "%AURORA_ROOT%\drivers\post-boot\AppleDisplay\AppleDisplay.inf" (
-    echo [AURORA] Installing AppleDisplay (safe mode, EnableDcpTakeover=0)... >con
+    echo [AURORA] Installing AppleDisplay - safe mode, EnableDcpTakeover=0... >con
     pnputil.exe /add-driver "%AURORA_ROOT%\drivers\post-boot\AppleDisplay\AppleDisplay.inf" /install
     echo pnputil AppleDisplay exit=!ERRORLEVEL!
 ) else (

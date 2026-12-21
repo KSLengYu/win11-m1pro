@@ -209,11 +209,11 @@ if [[ $stage_only -eq 0 ]]; then
         exit 5
     fi
 
-    print "Shrinking $main_apfs_id to ${target_apfs_bytes}B and creating WINESP (${esp_bytes}B), WINDOWS (${windows_bytes}B), WINSRC (R)..."
+    print "Shrinking $main_apfs_id to ${target_apfs_bytes}B and creating WINESP (${esp_bytes}B), WINDOWS (${windows_bytes}B), WINSRC (${src_bytes}B)..."
     diskutil apfs resizeContainer "$main_apfs_id" "${target_apfs_bytes}B" \
         FAT32 WINESP "${esp_bytes}B" \
         ExFAT WINDOWS "${windows_bytes}B" \
-        ExFAT WINSRC R
+        ExFAT WINSRC "${src_bytes}B"
 fi
 
 print "Reading authoritative GPT UUIDs and byte offsets from $phys_disk..."

@@ -307,11 +307,10 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .restore_hpm_irqs = true,
         .standalone_board_prep = true,
         .map_el2_adt_alias = true,
-        .adt_36bit_va = true,
         .preferred_tick_cpu = -1,
     },
     {
-        /* Generic T6000 (M1 Pro, 36-bit VA). */
+        /* Generic T6000 (M1 Pro, 42-bit PA). */
         .chip_id = T6000,
         .board_id = 0,
         .name = "T6000",
@@ -327,7 +326,6 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .restore_hpm_irqs = true,
         .standalone_board_prep = true,
         .map_el2_adt_alias = true,
-        .adt_36bit_va = true,
         .preferred_tick_cpu = -1,
     },
     {

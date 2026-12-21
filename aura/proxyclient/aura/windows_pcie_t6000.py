@@ -15,6 +15,7 @@ J316S_BAR_WINDOW = (0x5a0000000, 0x600000000)
 J316S_XHCI = 0xf02280000
 J316S_XHCI_ALIAS = 0x60000000
 J316S_XHCI_SIZE = 0x10000
+J316S_ADT_EL2_42BIT = 0x5300000000
 S2_MEMATTR_DEVICE_NGNRE = 0b0001 << 2
 
 
@@ -196,4 +197,13 @@ def prepare_j316s_usb_handoff(hv):
     require(hv.u.adt["/arm-io/usb-drd2"].get_reg(0)[0] == J316S_XHCI, "unexpected usb-drd2 base")
     hv.map_hw(J316S_XHCI_ALIAS, J316S_XHCI, J316S_XHCI_SIZE)
     print(f"J316s USB handoff: usb-drd2 xHCI {J316S_XHCI:#x} at IPA {J316S_XHCI_ALIAS:#x}", flush=True)
+    ba = hv.u.ba
+    adt_pa = (ba.devtree - ba.virt_base + ba.phys_base) & ((1 << 64) - 1)
+    adt_size = (ba.devtree_size + 0x3fff) & ~0x3fff
+    require(adt_size > 0 and (adt_pa & 0x3fff) == 0,
+            f"unaligned live ADT {adt_pa:#x}+{adt_size:#x}")
+    ro_attrs = (hv.PTE_ATTRIBUTES & ~hv.PTE_S2AP_RW) | (0b01 << 6) | hv.PTE_VALID
+    require(hv.p.hv_map(J316S_ADT_EL2_42BIT, adt_pa | ro_attrs, adt_size, 1) >= 0,
+            "stage-2 RO mapping of 42-bit ADT alias failed")
+    print(f"J316s ADT alias: RO {J316S_ADT_EL2_42BIT:#x} -> {adt_pa:#x}+{adt_size:#x}", flush=True)
     return True

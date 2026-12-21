@@ -13,7 +13,7 @@
  * the bottom of the scanout for HV_LOGSTRIP_SECONDS after the guest starts, so
  * a hang in firmware or the boot loader leaves its last lines on the panel.
  */
-#define HV_LOGSTRIP_SECONDS 300
+#define HV_LOGSTRIP_SECONDS 15
 
 /* Trap the guest's uart0 page (16K aligned, from the ADT) into the emulation. */
 int hv_logstrip_map_guest_uart(void);

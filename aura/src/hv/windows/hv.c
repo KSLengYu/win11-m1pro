@@ -2481,8 +2481,15 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         }
     }
 
-    /* Native 32bpp BGRA needs no 250 Hz shadow conversion tick: use 100 Hz for housekeeping. */
-    hv_tick_interval = mrs(CNTFRQ_EL0) / ((flags & HV_WINDOWS_FB_SHADOW) ? 250 : 100);
+    /*
+     * T6000 does not trap guest WFI, so idle cores never run hv_fb_convert_idle();
+     * with 30-bpp BGRA shadow conversion, keep HV_TICK_RATE (matching tethered ~61 fps)
+     * instead of 250 Hz (~6.7 fps). Native 32bpp BGRA needs only 100 Hz housekeeping.
+     */
+    u64 standalone_tick_hz = (flags & HV_WINDOWS_FB_SHADOW)
+                                 ? (chip_id == T6000 ? HV_TICK_RATE : 250)
+                                 : 100;
+    hv_tick_interval = mrs(CNTFRQ_EL0) / standalone_tick_hz;
     hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
 
     standalone_uart_total = 0;

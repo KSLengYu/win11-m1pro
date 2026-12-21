@@ -1698,7 +1698,7 @@ static void hv_j316s_prepare_board(void)
             printf("HV: J316s standalone: failed to alias usb-drd2 xHCI\n");
         else
             printf("HV: J316s standalone: usb-drd2 xHCI 0x%lx at IPA 0x%lx\n",
-                   J316S_XHCI, J316S_XHCI_ALIAS);
+                   (unsigned long)J316S_XHCI, (unsigned long)J316S_XHCI_ALIAS);
     } else {
         printf("HV: J316s standalone: unexpected /arm-io/usb-drd2 base 0x%lx\n", xhci_base);
     }
@@ -2721,9 +2721,21 @@ static int hv_start_session(void *entry, u64 regs[4])
     u64 adt_base = caps->adt_36bit_va ? ADT_EL2_36_BIT : ADT_EL2_42_BIT;
 
     u64 adt_size = ALIGN_UP(cur_boot_args.devtree_size, SZ_16K);
+    u64 adt_guard = adt_size < 0x200000ULL ? 0x200000ULL : adt_size;
     int adt_mapped = 0;
-    if (caps->map_el2_adt_alias)
-        adt_mapped = hv_map_hw(adt_base, (u64)adt, adt_size);
+    if (caps->map_el2_adt_alias) {
+        /*
+         * Standalone boot identity-maps [0x4000, phys_base), which covers the unpopulated
+         * EL2 ADT alias window (e.g. 0x5300000000 on T6000). Unmap a 2 MiB guard region
+         * before remapping the live ADT so guest drivers mapping a fixed ADT window (such
+         * as 0x7C000 in AppleAdtCore.h) cannot trigger an L2C fabric SError via speculative
+         * prefetch on [adt_base + adt_size, ...).
+         */
+        if (chip_id != T8152)
+            adt_mapped = hv_unmap(adt_base, adt_guard);
+        if (adt_mapped >= 0)
+            adt_mapped = hv_map_hw(adt_base, (u64)adt, adt_size);
+    }
     if (adt_mapped < 0) {
         printf("HV: cannot map the Mu ADT alias\n");
         hv_windows_mtp_stop();

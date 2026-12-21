@@ -17,6 +17,7 @@
 #include "gxf.h"
 #include "heapblock.h"
 #include "hv_ahci_nvme.h"
+#include "ahci_model.h"
 #include "hv_aic_alias.h"
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
@@ -1616,6 +1617,268 @@ static void hv_t8103_prepare_board(bool standalone)
     tps6598x_foreach_hpm(hv_t8103_hpm_match, hv_t8103_hpm_wake_one, &skip_idx);
 }
 
+#define J316S_BOARD_ID        0x0aU
+#define J316S_DART0           0x581008000ULL
+#define J316S_ECAM            0x590000000ULL
+#define J316S_RC              0x580000000ULL
+#define J316S_PORT0           0x581000000ULL
+#define J316S_PORT0_PERST_PIN 4U
+#define J316S_BAR_BASE        0x5a0000000ULL
+#define J316S_BAR_SIZE        0x60000000ULL
+#define J316S_XHCI            0xf02280000ULL
+#define J316S_XHCI_ALIAS      0x60000000ULL
+#define J316S_XHCI_SIZE       0x10000ULL
+#define J316S_NWH2_MAGIC      0x3248574eU /* "NWH2" */
+#define J316S_SMC_GP0D        0x67503064U /* "gP0d" BCM4387 rail */
+#define J316S_SMC_GP1A        0x67503161U /* "gP1a" GL9755 rail */
+
+struct __attribute__((packed)) j316s_nwh2_desc_v2 {
+    u32 magic;
+    u16 version;
+    u16 header_size;
+    u32 port_count;
+    u16 sid;
+    u16 page_shift;
+    u64 reservation_base;
+    u64 reservation_size;
+    u64 guest_top;
+    u64 phys_top;
+    u64 dart_base;
+    u64 l1_phys;
+    u64 msi_l2_phys;
+    u64 desc_phys;
+    u32 l1_crc32;
+    u32 l2_crc32;
+    u32 desc_crc32;
+    u32 reserved;
+};
+_Static_assert(sizeof(struct j316s_nwh2_desc_v2) == 96, "NWH2 v2 descriptor must be 96 bytes");
+
+static inline u64 j316s_nwh2_pte(u64 pa)
+{
+    return (0xfffULL << 40) | (((pa >> 14) & 0x3fffffffULL) << 10) | 1ULL;
+}
+
+static inline void hv_j316s_gpio_out(u64 gpio0, u32 pin, bool level)
+{
+    u64 addr = gpio0 + 4ULL * pin;
+    write32(addr, (read32(addr) & ~0xfu) | (1u << 1) | (level ? 1u : 0u));
+}
+
+/* Power BCM4387 (gP0d) and GL9755 (gP1a) rails via SMC before hv_init() on standalone J316s. */
+static void hv_j316s_prepare_pcie_power(void)
+{
+    smc_dev_t *smc = smc_init_timed(2 * USEC_PER_SEC);
+    if (!smc) {
+        printf("HV: J316s standalone: SMC unavailable for PCIe rail power\n");
+        return;
+    }
+    if (smc_write_u32(smc, J316S_SMC_GP0D, SMC_GPIO_CMD_OUTPUT | 1U))
+        printf("HV: J316s standalone: SMC gP0d write failed\n");
+    if (smc_write_u32(smc, J316S_SMC_GP1A, SMC_GPIO_CMD_OUTPUT | 1U))
+        printf("HV: J316s standalone: SMC gP1a write failed\n");
+    smc_shutdown(smc);
+    mdelay(150);
+}
+
+/*
+ * Standalone J316s (T6000 / board 0x0a) board handoff matching proxyclient windows_pcie_t6000.py:
+ * train apcie port 0 (BCM4387), program MSI/RID2SID, emit NWH2 v2 descriptor + dart-apcie0 SID 1,
+ * remap PCIe BAR window as Device-nGnRE, and alias usb-drd2 xHCI at IPA 0x60000000.
+ * Failures log diagnostics and remain non-fatal so Mu still boots without Wi-Fi.
+ */
+static void hv_j316s_prepare_board(void)
+{
+    int path[8];
+    u64 gpio0 = 0, dart_base = 0, xhci_base = 0;
+
+    if (adt_path_offset_trace(adt, "/arm-io/usb-drd2", path) > 0 &&
+        adt_get_reg(adt, path, "reg", 0, &xhci_base, NULL) == 0 && xhci_base == J316S_XHCI) {
+        if (hv_map_hw(J316S_XHCI_ALIAS, J316S_XHCI, J316S_XHCI_SIZE) < 0)
+            printf("HV: J316s standalone: failed to alias usb-drd2 xHCI\n");
+        else
+            printf("HV: J316s standalone: usb-drd2 xHCI 0x%lx at IPA 0x%lx\n",
+                   J316S_XHCI, J316S_XHCI_ALIAS);
+    } else {
+        printf("HV: J316s standalone: unexpected /arm-io/usb-drd2 base 0x%lx\n", xhci_base);
+    }
+
+    if (hv_map_hw_ngnre(J316S_BAR_BASE, J316S_BAR_BASE, J316S_BAR_SIZE) < 0)
+        printf("HV: J316s standalone: failed to remap PCIe BAR window as Device-nGnRE\n");
+
+    if (adt_path_offset_trace(adt, "/arm-io/gpio0", path) <= 0 ||
+        adt_get_reg(adt, path, "reg", 0, &gpio0, NULL) != 0 || !gpio0) {
+        printf("HV: J316s standalone: /arm-io/gpio0 missing; skipping PCIe\n");
+        return;
+    }
+    if (adt_path_offset_trace(adt, "/arm-io/dart-apcie0", path) <= 0 ||
+        adt_get_reg(adt, path, "reg", 0, &dart_base, NULL) != 0 || dart_base != J316S_DART0) {
+        printf("HV: J316s standalone: unexpected dart-apcie0 base 0x%lx; skipping PCIe\n",
+               dart_base);
+        return;
+    }
+    if (pcie_init() != 0) {
+        printf("HV: J316s standalone: pcie_init() failed; skipping PCIe\n");
+        return;
+    }
+
+    set32(J316S_RC + 0x24, BIT(0));
+    if (poll32(J316S_RC + 0x28, 0x10u, 0x10u, 200000)) {
+        printf("HV: J316s standalone: apcie PHYIF refclk timeout\n");
+        return;
+    }
+
+    u64 lane_cfg = J316S_RC + 0x84000ULL;
+    u64 lane_ctl = lane_cfg + 4ULL;
+    set32(J316S_PORT0 + 0x800, BIT(0));
+    hv_j316s_gpio_out(gpio0, J316S_PORT0_PERST_PIN, false);
+    set32(lane_ctl, BIT(15));
+    set32(lane_cfg, BIT(0));
+    if (poll32(lane_cfg, BIT(2), BIT(2), 200000)) {
+        printf("HV: J316s standalone: port 0 REFCLK0 ack timeout\n");
+        return;
+    }
+    set32(lane_cfg, BIT(1));
+    if (poll32(lane_cfg, BIT(3), BIT(3), 200000)) {
+        printf("HV: J316s standalone: port 0 REFCLK1 ack timeout\n");
+        return;
+    }
+    clear32(lane_ctl, BIT(15));
+    set32(lane_cfg, BIT(9) | BIT(10));
+    set32(J316S_PORT0 + 0x810, BIT(0));
+    udelay(1000);
+    set32(J316S_PORT0 + 0x814, BIT(0));
+    hv_j316s_gpio_out(gpio0, J316S_PORT0_PERST_PIN, true);
+    mdelay(110);
+    if (poll32(J316S_PORT0 + 0x804, BIT(0), BIT(0), 500000)) {
+        printf("HV: J316s standalone: port 0 not ready\n");
+        return;
+    }
+    clear32(J316S_PORT0 + 0x810, BIT(8));
+    clear32(J316S_PORT0 + 0x800, BIT(8));
+    if (poll32(J316S_PORT0 + 0x208, BIT(2), 0, 500000)) {
+        printf("HV: J316s standalone: port 0 link busy\n");
+        return;
+    }
+    write32(J316S_PORT0 + 0x80, BIT(0));
+    bool link_up = poll32(J316S_PORT0 + 0x208, BIT(0), BIT(0), 1000000) == 0;
+    u32 ep0 = 0xffffffffu, ep1 = 0xffffffffu;
+    if (link_up) {
+        write32(J316S_ECAM + 0x18, (read32(J316S_ECAM + 0x18) & 0xff000000u) | (1u << 16) | (1u << 8));
+        ep0 = read32(J316S_ECAM + (1u << 20));
+        ep1 = read32(J316S_ECAM + (1u << 20) + (1u << 12));
+    }
+
+    /* MSI doorbell 0xfffff000, 32 shared vectors from MSIBASE 0. */
+    write32(J316S_PORT0 + 0x168, 0xfffff000u);
+    write32(J316S_PORT0 + 0x128, 0u);
+    write32(J316S_PORT0 + 0x124, (5u << 4) | 1u);
+    write32(J316S_PORT0 + 0x104, 0xffffffffu);
+    write32(J316S_PORT0 + 0x100, 0xffffffffu);
+
+    if (!link_up || ep0 != 0x443314e4u) {
+        printf("HV: J316s standalone: BCM4387 link_up=%d ep0=0x%08x ep1=0x%08x; skipping NWH2\n",
+               link_up, ep0, ep1);
+        return;
+    }
+
+    /* Port 0 RID2SID: 01:00.0 and 01:00.1 -> SID 1 (Asahi t600x iommu-map). */
+    write32(J316S_PORT0 + 0x828, 0x80010100u);
+    write32(J316S_PORT0 + 0x82c, 0x80010101u);
+    if (read32(J316S_PORT0 + 0x828) != 0x80010100u) {
+        printf("HV: J316s standalone: port 0 RID2SID readback mismatch\n");
+        return;
+    }
+
+    u64 phys_top = (cur_boot_args.phys_base & ~0xffffffffULL) + mem_size_actual;
+    u64 guest_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    const u64 rsv_size = 0x10000ULL;
+    u64 rsv_base = (phys_top - rsv_size) & ~0x3fffULL;
+    if (rsv_base < guest_top + 0x4000ULL) {
+        printf("HV: J316s standalone: NWH2 reservation 0x%lx overlaps guest top 0x%lx\n",
+               rsv_base, guest_top);
+        return;
+    }
+
+    int def_node = adt_path_offset(adt, "/defaults");
+    u32 pmap_len = 0;
+    const u8 *pmap = def_node >= 0 ? adt_getprop(adt, def_node, "pmap-io-ranges", &pmap_len) : NULL;
+    if (!pmap || pmap_len < 24u) {
+        printf("HV: J316s standalone: /defaults pmap-io-ranges missing\n");
+        return;
+    }
+    /* Each PMAPIORanges ADT entry is 24 bytes: u64 addr, u64 size, u32 flags, u32 fourcc. */
+    for (u32 off = 0; off + 24u <= pmap_len; off += 24u) {
+        u64 eaddr = 0, esize = 0;
+        memcpy(&eaddr, pmap + off, sizeof(eaddr));
+        memcpy(&esize, pmap + off + 8u, sizeof(esize));
+        if (esize && eaddr <= UINT64_MAX - esize &&
+            rsv_base < eaddr + esize && eaddr < rsv_base + rsv_size) {
+            printf("HV: J316s standalone: NWH2 0x%lx overlaps pmap-io-range 0x%lx+0x%lx\n",
+                   rsv_base, eaddr, esize);
+            return;
+        }
+    }
+
+    u64 l1_phys = rsv_base;
+    u64 msi_l2_phys = rsv_base + 0x4000ULL;
+    u64 desc_phys = rsv_base + 0xc000ULL;
+    u8 *rsv = (u8 *)rsv_base;
+    memset(rsv, 0, rsv_size);
+
+    u64 l1_entry = j316s_nwh2_pte(msi_l2_phys);
+    u64 l2_entry = j316s_nwh2_pte(0xffffc000ULL);
+    memcpy(rsv + 127u * 8u, &l1_entry, sizeof(l1_entry));
+    memcpy(rsv + 0x4000u + 2047u * 8u, &l2_entry, sizeof(l2_entry));
+    u32 l1_crc = ahci_crc32(0, rsv, 0x4000u);
+    u32 l2_crc = ahci_crc32(0, rsv + 0x4000u, 0x4000u);
+
+    struct j316s_nwh2_desc_v2 d = {
+        .magic = J316S_NWH2_MAGIC,
+        .version = 2,
+        .header_size = sizeof(d),
+        .port_count = 1,
+        .sid = 1,
+        .page_shift = 14,
+        .reservation_base = rsv_base,
+        .reservation_size = rsv_size,
+        .guest_top = guest_top,
+        .phys_top = phys_top,
+        .dart_base = J316S_DART0,
+        .l1_phys = l1_phys,
+        .msi_l2_phys = msi_l2_phys,
+        .desc_phys = desc_phys,
+        .l1_crc32 = l1_crc,
+        .l2_crc32 = l2_crc,
+        .desc_crc32 = 0,
+        .reserved = 0,
+    };
+    d.desc_crc32 = ahci_crc32(0, &d, sizeof(d));
+    memcpy(rsv + 0xc000u, &d, sizeof(d));
+    dc_civac_range(rsv, rsv_size);
+    sysop("dsb sy");
+
+    /* dart,t6000 (T8020 register layout): SID 1 TTBR0 at 0x210, TCR at 0x104. */
+    write32(J316S_DART0 + 0x104, 0u);
+    write32(J316S_DART0 + 0x210, 0u);
+    write32(J316S_DART0 + 0x210, (1u << 31) | (u32)(l1_phys >> 12));
+    write32(J316S_DART0 + 0x104, 1u << 7);
+    set32(J316S_DART0 + 0xfc, 1u << 1);
+    write32(J316S_DART0 + 0x34, 1u << 1);
+    write32(J316S_DART0 + 0x20, 1u << 20);
+    if (poll32(J316S_DART0 + 0x20, 1u << 2, 0, 5000)) {
+        printf("HV: J316s standalone: dart-apcie0 SID 1 invalidate timeout\n");
+        return;
+    }
+
+    if (hv_map_hw(rsv_base, rsv_base, rsv_size) < 0)
+        printf("HV: J316s standalone: failed to map NWH2 reservation 0x%lx+0x%lx\n",
+               rsv_base, rsv_size);
+
+    printf("HV: J316s standalone: PCIe port0 UP (ep0=0x%08x ep1=0x%08x), NWH2 v2 @ 0x%lx crc=0x%08x\n",
+           ep0, ep1, rsv_base, d.desc_crc32);
+}
+
 #define SMC_KEY_MBSE  0x4d425345U /* MBSE */
 #define SMC_MBSE_OFFW 0x6f666677U /* offw */
 #define SMC_MBSE_OFF1 0x6f666631U /* off1 */
@@ -1893,6 +2156,9 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         }
     }
 
+    if (chip_id == T6000 && board_id == J316S_BOARD_ID)
+        hv_j316s_prepare_pcie_power();
+
     hv_standalone_prepare_board();
 
     u64 flags = HV_WINDOWS_TSO;
@@ -1951,6 +2217,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             return -1;
         }
     }
+    if (chip_id == T6000 && board_id == J316S_BOARD_ID)
+        hv_j316s_prepare_board();
 #ifdef WINDOWS_AUDIO
     /* J813 AOP audio (hv_audio_j813.c): DMA arena, dart-aop streams and handoff for AppleAopAudio. */
     if (hv_audio_j813_prepare() < 0)

@@ -245,7 +245,9 @@ fi
 {
     print -r -- "add '$work_dir/winpe/winpeshl.ini' '\\Windows\\System32\\winpeshl.ini'"
     print -r -- "add '$work_dir/winpe/launch-cat.cmd' '\\Windows\\System32\\launch-cat.cmd'"
-    [[ -n $certutil_bin && -f $certutil_bin ]] && print -r -- "add '$certutil_bin' '\\Windows\\System32\\certutil.exe'"
+    if [[ -n $certutil_bin && -f $certutil_bin ]]; then
+        print -r -- "add '$certutil_bin' '\\Windows\\System32\\certutil.exe'"
+    fi
 } | wimlib-imagex update "$cat_boot_wim" 2 --check >/dev/null
 
 cp -R "$iso_boot_tree/efi" "$work_dir/winpe/fat-root/efi"

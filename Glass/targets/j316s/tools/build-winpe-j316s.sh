@@ -182,8 +182,8 @@ PY
     hivexsh -w -f "$work/runtime/trust-cert.hivex" "$software_hive"
     cert_thumb=$(python3 -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha1(Path(sys.argv[1]).read_bytes()).hexdigest().upper())' "$test_cer")
     for store in ROOT TrustedPublisher; do
-        rb=$(printf 'cd \\Microsoft\\SystemCertificates\\%s\\Certificates\\%s\nlsval Blob\nquit\n' "$store" "$cert_thumb" | hivexsh "$software_hive")
-        print -r -- "$rb" | grep -Fq '20,00,00,00,01,00,00,00' || {
+        rb=$(printf 'cd \\Microsoft\\SystemCertificates\\%s\\Certificates\\%s\nlsval\nquit\n' "$store" "$cert_thumb" | hivexsh "$software_hive")
+        print -r -- "$rb" | grep -Fq '"Blob"=hex(3):20,00,00,00,01,00,00,00' || {
             print -u2 "ERROR: WinPE SOFTWARE cert readback failed for $store/$cert_thumb"
             exit 3
         }

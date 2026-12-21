@@ -1681,6 +1681,42 @@ static void hv_j316s_prepare_pcie_power(void)
     mdelay(150);
 }
 
+static int hv_j316s_map_arm_io_ranges(void)
+{
+    int node = adt_path_offset(adt, "/arm-io");
+    u32 ranges_len = 0;
+    const u8 *ranges = node >= 0 ? adt_getprop(adt, node, "ranges", &ranges_len) : NULL;
+    if (!ranges || ranges_len < 24u || (ranges_len % 24u) != 0) {
+        printf("HV: J316s standalone: /arm-io ranges missing or invalid (len=%u)\n", ranges_len);
+        return -1;
+    }
+
+    int mapped = 0;
+    for (u32 off = 0; off + 24u <= ranges_len; off += 24u) {
+        u64 parent_addr = 0, size = 0;
+        memcpy(&parent_addr, ranges + off + 8u, sizeof(parent_addr));
+        memcpy(&size, ranges + off + 16u, sizeof(size));
+        if (!size)
+            continue;
+        if (parent_addr > UINT64_MAX - size) {
+            printf("HV: J316s standalone: /arm-io range overflow (0x%lx + 0x%lx)\n",
+                   (unsigned long)parent_addr, (unsigned long)size);
+            return -1;
+        }
+        u64 lo = ALIGN_DOWN(parent_addr, SZ_16K);
+        u64 hi = ALIGN_UP(parent_addr + size, SZ_16K);
+        if (hi <= lo || hv_map_hw(lo, lo, hi - lo) < 0) {
+            printf("HV: J316s standalone: failed to map MMIO [0x%lx, 0x%lx)\n",
+                   (unsigned long)lo, (unsigned long)hi);
+            return -1;
+        }
+        printf("HV: J316s standalone: MMIO [0x%lx, 0x%lx)\n",
+               (unsigned long)lo, (unsigned long)hi);
+        mapped++;
+    }
+    return mapped > 0 ? 0 : -1;
+}
+
 /*
  * Standalone J316s (T6000 / board 0x0a) board handoff matching proxyclient windows_pcie_t6000.py:
  * train apcie port 0 (BCM4387), program MSI/RID2SID, emit NWH2 v2 descriptor + dart-apcie0 SID 1,
@@ -2192,6 +2228,15 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
          */
         if (!aic || !aic->base || hv_map_hw(aic->base, aic->base, 0x1cc000ULL) < 0) {
             printf("HV: T8152 standalone failed to map AIC\n");
+            standalone_mu_active = false;
+            return -1;
+        }
+    } else if (chip_id == T6000 && board_id == J316S_BOARD_ID) {
+        /* Match tethered hv/__init__.py: map only real /arm-io MMIO ranges from ADT
+         * instead of identity-mapping 1 TiB of unpopulated fabric [0x4000, phys_base),
+         * which exposes dead addresses (e.g. 0x150bd000, 0x5300070000) to L2C SErrors. */
+        if (hv_j316s_map_arm_io_ranges() < 0) {
+            printf("HV: J316s standalone failed to map /arm-io MMIO ranges\n");
             standalone_mu_active = false;
             return -1;
         }
@@ -2741,6 +2786,12 @@ static int hv_start_session(void *entry, u64 regs[4])
         hv_windows_mtp_stop();
         hv_windows_quarantine();
         return -1;
+    }
+    if (caps->map_el2_adt_alias) {
+        sysop("dsb ishst");
+        sysop("tlbi vmalls12e1is");
+        sysop("dsb ish");
+        sysop("isb");
     }
 
     if (chip_id == T8103) {

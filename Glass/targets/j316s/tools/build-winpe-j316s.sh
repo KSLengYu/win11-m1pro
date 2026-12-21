@@ -70,6 +70,7 @@ for f in \
     "$hal_dll" \
     "$nvme_inf" \
     "$nvme_sys" \
+    "$nvme_cat" \
     "$winpeshl_src" \
     "$installer_src" \
     "$fat_builder"; do
@@ -126,12 +127,76 @@ readback_hal=$(printf 'cd \\ControlSet001\\Control\\OSExtensionDatabase\\VEN_APP
     exit 3
 }
 
-# 3. Update boot.wim index 2 with AicHal, patched SYSTEM, AppleNvme (+cat if present), certs, winpeshl.ini, and installer.
+# 2b. Pre-inject aurora-j316s-test.cer into WinPE's offline SOFTWARE hive
+#     (ROOT and TrustedPublisher) so drvload trusts our signed .cat even if
+#     certutil.exe lacks helper files inside WinPE.
+software_hive=""
+if [[ -f $test_cer ]]; then
+    print "[1b/4] Pre-injecting aurora-j316s-test.cer into WinPE SOFTWARE hive..."
+    wimlib-imagex extract "$boot_wim" 2 Windows/System32/config/SOFTWARE \
+        --preserve-dir-structure --dest-dir="$work/runtime" >/dev/null
+    software_hive="$work/runtime/Windows/System32/config/SOFTWARE"
+    chmod u+w "$software_hive"
+    python3 - "$software_hive" "$test_cer" "$work/runtime/trust-cert.hivex" <<'PY'
+import hashlib, struct, subprocess, sys
+from pathlib import Path
+
+hive_path, cer_path, out_cmd = sys.argv[1:]
+der = Path(cer_path).read_bytes()
+if der[:1] != b"\x30":
+    sys.exit(f"ERROR: {cer_path} is not a DER certificate")
+thumb = hashlib.sha1(der).hexdigest().upper()
+blob = struct.pack("<III", 32, 1, len(der)) + der
+hex_str = ",".join(f"{b:02x}" for b in blob)
+
+def key_exists(parts):
+    path = "\\" + "\\".join(parts)
+    proc = subprocess.run(
+        ["hivexsh", hive_path],
+        input=f"cd {path}\nquit\n",
+        text=True,
+        capture_output=True,
+    )
+    return proc.returncode == 0
+
+cmds = []
+for store in ("ROOT", "TrustedPublisher"):
+    segments = ["Microsoft", "SystemCertificates", store, "Certificates", thumb]
+    cmds.append("cd \\")
+    cur = []
+    for seg in segments:
+        nxt = cur + [seg]
+        if not key_exists(nxt):
+            cmds.append(f"add {seg}")
+        cmds.append(f"cd {seg}")
+        cur = nxt
+    cmds.extend([
+        "setval 1",
+        "Blob",
+        f"hex:3:{hex_str}",
+    ])
+cmds.extend(["commit", "quit"])
+Path(out_cmd).write_text("\n".join(cmds) + "\n", encoding="utf-8")
+print(f"      Prepared hivex cert trust script for thumbprint {thumb}")
+PY
+    hivexsh -w -f "$work/runtime/trust-cert.hivex" "$software_hive"
+    cert_thumb=$(python3 -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha1(Path(sys.argv[1]).read_bytes()).hexdigest().upper())' "$test_cer")
+    for store in ROOT TrustedPublisher; do
+        rb=$(printf 'cd \\Microsoft\\SystemCertificates\\%s\\Certificates\\%s\nlsval Blob\nquit\n' "$store" "$cert_thumb" | hivexsh "$software_hive")
+        print -r -- "$rb" | grep -Fq '20,00,00,00,01,00,00,00' || {
+            print -u2 "ERROR: WinPE SOFTWARE cert readback failed for $store/$cert_thumb"
+            exit 3
+        }
+    done
+fi
+
+# 3. Update boot.wim index 2 with AicHal, patched SYSTEM/SOFTWARE, AppleNvme (+cat), certs, winpeshl.ini, and installer.
 print "[2/4] Updating boot.wim index 2 with AicHal, AppleNvme, and automated installer..."
-cp "$nvme_inf" "$nvme_sys" "$work/nvme/"
-[[ -f $nvme_cat ]] && cp "$nvme_cat" "$work/nvme/"
+cp "$nvme_inf" "$nvme_sys" "$nvme_cat" "$work/nvme/"
 mkdir -p "$work/certs"
-[[ -f $test_cer ]] && cp "$test_cer" "$work/certs/"
+for cer in "$drivers_dir/cert/"*.cer(N); do
+    cp -f "$cer" "$work/certs/"
+done
 certutil_bin=""
 if [[ -n $install_wim && -f $install_wim ]]; then
     mkdir -p "$work/tools-extract"
@@ -143,6 +208,7 @@ fi
 {
     print -r -- "add '$hal_dll' '\\Windows\\System32\\HalExtAppleInterruptController.dll'"
     print -r -- "add '$system_hive' '\\Windows\\System32\\config\\SYSTEM'"
+    [[ -n $software_hive && -f $software_hive ]] && print -r -- "add '$software_hive' '\\Windows\\System32\\config\\SOFTWARE'"
     print -r -- "add '$work/runtime/winpeshl.ini' '\\Windows\\System32\\winpeshl.ini'"
     print -r -- "add '$work/runtime/aurora-j316s-install.cmd' '\\Windows\\System32\\aurora-j316s-install.cmd'"
     print -r -- "add '$work/nvme' '\\aurora\\drivers\\AppleNvme'"
@@ -155,16 +221,22 @@ wimlib-imagex verify "$boot_wim" >/dev/null
 
 # Verify readback from updated WIM.
 mkdir -p "$work/readback"
-wimlib-imagex extract "$boot_wim" 2 \
-    Windows/System32/HalExtAppleInterruptController.dll \
-    Windows/System32/winpeshl.ini \
-    Windows/System32/aurora-j316s-install.cmd \
-    aurora/drivers/AppleNvme/AppleNvme.sys \
+readback_items=(
+    Windows/System32/HalExtAppleInterruptController.dll
+    Windows/System32/winpeshl.ini
+    Windows/System32/aurora-j316s-install.cmd
+    aurora/drivers/AppleNvme/AppleNvme.sys
+    aurora/drivers/AppleNvme/AppleNvme.cat
+)
+[[ -f $test_cer ]] && readback_items+=(aurora/certs/aurora-j316s-test.cer)
+wimlib-imagex extract "$boot_wim" 2 "${readback_items[@]}" \
     --preserve-dir-structure --dest-dir="$work/readback" >/dev/null
 cmp -s "$hal_dll" "$work/readback/Windows/System32/HalExtAppleInterruptController.dll"
 cmp -s "$nvme_sys" "$work/readback/aurora/drivers/AppleNvme/AppleNvme.sys"
+cmp -s "$nvme_cat" "$work/readback/aurora/drivers/AppleNvme/AppleNvme.cat"
 cmp -s "$work/runtime/winpeshl.ini" "$work/readback/Windows/System32/winpeshl.ini"
 cmp -s "$work/runtime/aurora-j316s-install.cmd" "$work/readback/Windows/System32/aurora-j316s-install.cmd"
+[[ -f $test_cer ]] && cmp -s "$test_cer" "$work/readback/aurora/certs/aurora-j316s-test.cer"
 
 # 4. Patch a copy of the WinPE BCD for testsigning=Yes (16000049) and
 #    nointegritychecks=Yes (16000048).

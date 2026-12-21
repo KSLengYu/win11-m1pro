@@ -398,10 +398,10 @@ if [[ -f "$target_dir/tools/stage-j316s-windows.ps1" ]]; then
     cp -f "$target_dir/tools/stage-j316s-windows.ps1" "$stage_root/post-boot/"
 fi
 
-# Certificates, unattend.xml, and SetupComplete.cmd.
-if [[ -f "$drivers_dir/cert/aurora-j316s-test.cer" ]]; then
-    cp -f "$drivers_dir/cert/aurora-j316s-test.cer" "$stage_root/certs/"
-fi
+# Certificates, offline cert registry file, unattend.xml, and SetupComplete.cmd.
+for f in "$drivers_dir/cert/"*.cer "$drivers_dir/cert/aurora-certs.reg"; do
+    [[ -f $f ]] && cp -f "$f" "$stage_root/certs/"
+done
 if [[ -f "$target_dir/winpe/unattend.xml" ]]; then
     cp -f "$target_dir/winpe/unattend.xml" "$stage_root/unattend.xml"
 fi

@@ -20,14 +20,17 @@ time /t
 echo.
 echo [1/4] Importing Aurora test-signing and WDK HAL certificates...
 if exist "%AURORA_DIR%\certs\aurora-j316s-test.cer" (
-    certutil.exe -addstore Root "%AURORA_DIR%\certs\aurora-j316s-test.cer"
-    certutil.exe -addstore TrustedPublisher "%AURORA_DIR%\certs\aurora-j316s-test.cer"
+    certutil.exe -addstore -f Root "%AURORA_DIR%\certs\aurora-j316s-test.cer"
+    certutil.exe -addstore -f TrustedPublisher "%AURORA_DIR%\certs\aurora-j316s-test.cer"
 )
 if exist "%AURORA_DIR%\certs\OEM_Root_CA_2017.cer" (
-    certutil.exe -addstore Root "%AURORA_DIR%\certs\OEM_Root_CA_2017.cer"
+    certutil.exe -addstore -f Root "%AURORA_DIR%\certs\OEM_Root_CA_2017.cer"
+)
+if exist "%AURORA_DIR%\certs\OEM_Intermediate_Cert_2017.cer" (
+    certutil.exe -addstore -f CA "%AURORA_DIR%\certs\OEM_Intermediate_Cert_2017.cer"
 )
 if exist "%AURORA_DIR%\certs\OEM_HAL_Extension_Test_Cert_2017.cer" (
-    certutil.exe -addstore TrustedPublisher "%AURORA_DIR%\certs\OEM_HAL_Extension_Test_Cert_2017.cer"
+    certutil.exe -addstore -f TrustedPublisher "%AURORA_DIR%\certs\OEM_HAL_Extension_Test_Cert_2017.cer"
 )
 
 echo.

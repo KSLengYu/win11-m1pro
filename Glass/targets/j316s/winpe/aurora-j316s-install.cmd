@@ -59,8 +59,10 @@ rem Import Aurora test-signing certificate into WinPE trust stores if certutil i
 if exist "X:\Windows\System32\certutil.exe" (
     if exist "X:\aurora\certs\aurora-j316s-test.cer" (
         call :log Importing aurora-j316s-test.cer into WinPE Root and TrustedPublisher...
-        X:\Windows\System32\certutil.exe -addstore Root "X:\aurora\certs\aurora-j316s-test.cer"
-        X:\Windows\System32\certutil.exe -addstore TrustedPublisher "X:\aurora\certs\aurora-j316s-test.cer"
+        X:\Windows\System32\certutil.exe -addstore -f Root "X:\aurora\certs\aurora-j316s-test.cer"
+        echo certutil Root exit=!ERRORLEVEL!
+        X:\Windows\System32\certutil.exe -addstore -f TrustedPublisher "X:\aurora\certs\aurora-j316s-test.cer"
+        echo certutil TrustedPublisher exit=!ERRORLEVEL!
     )
 )
 
@@ -328,6 +330,17 @@ reg.exe unload HKLM\OFFSYS
 if errorlevel 1 (
     call :log ERROR: reg unload OFFSYS failed
     exit /b 48
+)
+
+rem Step 8b: Pre-trust test-signing and WDK HAL certs in offline Windows SOFTWARE hive.
+if exist "!SRC!\aurora\certs\aurora-certs.reg" (
+    call :log Pre-importing test certificates into offline Windows SOFTWARE hive...
+    reg.exe load HKLM\OFFSW "!WIN_DRV!\Windows\System32\config\SOFTWARE"
+    if not errorlevel 1 (
+        reg.exe import "!SRC!\aurora\certs\aurora-certs.reg"
+        echo reg import aurora-certs.reg exit=!ERRORLEVEL!
+        reg.exe unload HKLM\OFFSW
+    )
 )
 
 rem Step 9: Stage unattend.xml, SetupComplete.cmd, and test certificates.

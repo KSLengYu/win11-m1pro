@@ -186,18 +186,12 @@ p.write_bytes(t.replace("\n", "\r\n").encode("utf-8"))
 PY
 
 cp "$makecat_exe" "$work_dir/stage/makecat.exe"
-if [[ -f "${makecat_exe}.manifest" ]]; then
-    cp "${makecat_exe}.manifest" "$work_dir/stage/makecat.exe.manifest"
-elif [[ -f "${makecat_exe:h}/makecat.exe.manifest" ]]; then
-    cp "${makecat_exe:h}/makecat.exe.manifest" "$work_dir/stage/makecat.exe.manifest"
-fi
 [[ -f $test_cer ]] && cp "$test_cer" "$work_dir/stage/aurora-j316s-test.cer"
 
 # 2. Build 64 MiB FAT32 work disk (GPT-wrapped).
 flat_work="$work_dir/work-flat.img"
 mkfs.fat -F 32 -S 512 -a -g 64/32 --mbr=n -n CATWORK -C "$flat_work" 65536 >/dev/null
 work_items=("$work_dir/stage/makecat.exe" "$work_dir/stage/run-makecat.cmd" "$work_dir/stage/pkgs")
-[[ -f "$work_dir/stage/makecat.exe.manifest" ]] && work_items+=("$work_dir/stage/makecat.exe.manifest")
 [[ -f "$work_dir/stage/aurora-j316s-test.cer" ]] && work_items+=("$work_dir/stage/aurora-j316s-test.cer")
 MTOOLS_SKIP_CHECK=1 mcopy -s -i "$flat_work" "${work_items[@]}" ::/
 python3 "$wrap_tool" --input "$flat_work" --output "$work_dir/work-gpt.img" --label CATWORK --partition-guid 4E544153-492D-4742-9414-000000000099 >/dev/null

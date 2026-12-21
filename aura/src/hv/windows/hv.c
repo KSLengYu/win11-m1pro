@@ -32,6 +32,7 @@
 #include "hv_power.h"
 #include "hv_scanout.h"
 #include "hv_secboot.h"
+#include "kboot_gpu_handoff.h"
 #include "windows_gpu_fw.h"
 #include "malloc.h"
 #include "mcc.h"
@@ -2160,6 +2161,67 @@ static bool hv_windows_j313_gpu_handoff(u64 mem_top, struct hv_j313_gpu_regions 
     return true;
 }
 
+/*
+ * Map T6000 iBoot /arm-io/sgx DRAM carveouts sitting above mem_top (below AGBP
+ * or above orig_top) into Stage-2 for standalone Mu boots so AppleAgxWddm can
+ * access uat_ttbs, uat_pagetables, uat_handoff, and related regions.
+ */
+static int hv_j316s_map_gpu_carveouts(u64 mem_top)
+{
+    static const char *const names[] = {
+        "gpu-region",
+        "gfx-shared-region",
+        "gfx-handoff",
+        "gfx-shared-l2-region",
+        "rtkit-private-vm-region",
+    };
+
+    int sgx = adt_path_offset(adt, "/arm-io/sgx");
+    if (sgx < 0 || !ram_base || !mem_size_actual || ram_base > UINT64_MAX - mem_size_actual)
+        return 0;
+    u64 dram_hi = ram_base + mem_size_actual;
+
+    for (size_t i = 0; i < ARRAY_SIZE(names); i++) {
+        bool required = (i < 3);
+        char prop[40];
+        u64 base = 0, size = 0;
+        snprintf(prop, sizeof(prop), "%s-base", names[i]);
+        int blen = ADT_GETPROP(adt, sgx, prop, &base);
+        snprintf(prop, sizeof(prop), "%s-size", names[i]);
+        int slen = ADT_GETPROP(adt, sgx, prop, &size);
+        if (blen != (int)sizeof(base) || slen != (int)sizeof(size) || !size) {
+            if (required) {
+                printf("HV: J316s GPU: required /arm-io/sgx/%s missing\n", names[i]);
+                return -1;
+            }
+            continue;
+        }
+        if (base > UINT64_MAX - size) {
+            printf("HV: J316s GPU: /arm-io/sgx/%s overflows\n", names[i]);
+            return -1;
+        }
+        u64 lo = ALIGN_DOWN(base, SZ_16K);
+        u64 hi = ALIGN_UP(base + size, SZ_16K);
+        if (hi < lo || lo < ram_base || hi > dram_hi || hv_j313_overlaps_mcc_carveout(lo, hi - lo)) {
+            printf("HV: J316s GPU: /arm-io/sgx/%s (0x%lx+0x%lx) rejected\n", names[i], base, size);
+            return -1;
+        }
+        if (hi > mem_top) {
+            u64 map_lo = (lo < mem_top) ? mem_top : lo;
+            if (hv_map_hw(map_lo, map_lo, hi - map_lo) < 0) {
+                printf("HV: J316s GPU: failed to map %s [0x%lx, 0x%lx)\n", names[i], map_lo, hi);
+                return -1;
+            }
+            printf("HV: J316s GPU: mapped %s [0x%lx, 0x%lx)\n", names[i], map_lo, hi);
+        } else {
+            printf("HV: J316s GPU: %s [0x%lx, 0x%lx) inside guest RAM\n", names[i], lo, hi);
+        }
+    }
+    return 0;
+}
+
+extern int kboot_gpu_windows_t6000(void);
+
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 {
     if (!mu_image || !mu_size) {
@@ -2264,6 +2326,21 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
     if (chip_id == T6000 && board_id == J316S_BOARD_ID)
         hv_j316s_prepare_board();
+
+    u64 t6000_gpu_orig_top = 0;
+    bool t6000_gpu_handoff = false;
+    if (chip_id == T6000 && board_id == J316S_BOARD_ID) {
+        u64 orig_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+        pmgr_adt_power_enable("/arm-io/sgx");
+        if (kboot_gpu_windows_t6000() == 0) {
+            t6000_gpu_orig_top = orig_top;
+            t6000_gpu_handoff = true;
+            printf("HV: J316s standalone: T6000 GPU AGBP+AGG1 handoff ready (0x%lx -> 0x%lx)\n",
+                   orig_top, cur_boot_args.phys_base + cur_boot_args.mem_size);
+        } else {
+            printf("HV: J316s standalone: T6000 GPU handoff unavailable; continuing without GPU\n");
+        }
+    }
 #ifdef WINDOWS_AUDIO
     /* J813 AOP audio (hv_audio_j813.c): DMA arena, dart-aop streams and handoff for AppleAopAudio. */
     if (hv_audio_j813_prepare() < 0)
@@ -2445,6 +2522,19 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
         standalone_mu_active = false;
         return -1;
+    }
+    if (t6000_gpu_handoff && t6000_gpu_orig_top > mem_top) {
+        if (hv_map_hw(mem_top, mem_top, t6000_gpu_orig_top - mem_top) < 0) {
+            printf("HV: failed to map J316s GPU AGBP+AGG1 [0x%lx, 0x%lx)\n", mem_top,
+                   t6000_gpu_orig_top);
+            standalone_mu_active = false;
+            return -1;
+        }
+        if (hv_j316s_map_gpu_carveouts(mem_top) < 0) {
+            printf("HV: failed to map J316s GPU carveouts\n");
+            standalone_mu_active = false;
+            return -1;
+        }
     }
     if (j313_gpu_handoff) {
         /* Map any validated iBoot GPU FW/UAT carveouts sitting outside [0x4000, phys_base)

@@ -47,6 +47,11 @@ typedef struct _MESA_J804_BACKEND {
     ULONG                   XartWritesRequested; /* Registry DWORD XartWrites (default 0) */
     ULONG                   XartGuardLevel;      /* Registry DWORD XartGuardLevel (1..2)  */
     BOOLEAN                 HwMapped;
+    BOOLEAN                 IsR3;
+    BOOLEAN                 IsColdSep;
+    BOOLEAN                 IsSepos13;
+    BOOLEAN                 SpiMode2;
+    BOOLEAN                 SensorHeld;
     BOOLEAN                 SepAttached;
     BOOLEAN                 XarmOolReady;
     BOOLEAN                 HasDeferredXarmQuery;
@@ -128,6 +133,18 @@ typedef struct _MESA_J804_BACKEND {
     uint32_t                DiagXartValid;
     uint32_t                DiagRxCount;
     uint32_t                DiagXarmServed;
+    uint32_t                DiagSensorIdent;
+    uint32_t                DiagPatchAck;
+    uint32_t                DiagLastSbioOp;
+    uint32_t                DiagLastSbioErr;
+    uint32_t                DiagPatchLen;
+    uint32_t                DiagPostPatchSt;
+    uint32_t                DiagModChalLen;
+    uint32_t                DiagPollLastSt;
+    uint32_t                DiagPollLastOff12;
+    uint32_t                DiagModCrc;
+    uint32_t                DiagBringupTries;
+    uint32_t                DiagFirstFail;
 } MESA_J804_BACKEND, *PMESA_J804_BACKEND;
 
 /*

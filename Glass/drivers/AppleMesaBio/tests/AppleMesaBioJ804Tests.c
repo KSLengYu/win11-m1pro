@@ -664,6 +664,48 @@ int main(void)
     test_xart_stage1_readonly_and_stage2_guard();
     test_sbio_sks_scrd_and_sensor();
 
+    /* Cold SEP boot & CNIP shmem validation */
+    {
+        uint8_t shmem[MESA_J804_ARENA_SHMEM_SIZE_M1];
+        uint8_t lpol[32];
+        uint8_t ibot[48];
+        mesa_j804_handoff_t ch;
+        mesa_j804_msg_t msg;
+
+        memset(lpol, 0x11, sizeof(lpol));
+        memset(ibot, 0x22, sizeof(ibot));
+        CHECK(mesa_j804_build_shmem_ex(shmem, sizeof(shmem), "CNIP",
+                                       lpol, sizeof(lpol), ibot, sizeof(ibot)) == MESA_BIO_OK);
+        CHECK(memcmp(shmem, "CNIP", 4U) == 0);
+
+        memset(&ch, 0, sizeof(ch));
+        ch.magic       = MESA_J804_HANDOFF_MAGIC;
+        ch.version     = MESA_J804_HANDOFF_VERSION;
+        ch.flags       = MESA_J804_FLAG_LPOL_VALID | MESA_J804_FLAG_IBOT_VALID |
+                         MESA_J804_FLAG_OS_UUID_VALID | MESA_J804_FLAG_DART_MAPPED |
+                         MESA_J804_FLAG_COLD_SEP | MESA_J804_FLAG_SENSOR_R3 |
+                         MESA_J804_FLAG_SEPOS13 | MESA_J804_FLAG_SPI_MODE2;
+        ch.arena_dva   = 0x4000ULL;
+        ch.arena_size  = MESA_J804_MIN_ARENA_SIZE;
+        ch.sepfw_size  = 0x578000ULL;
+        ch.sepfw_iova  = 0ULL;
+        ch.lpol_offset = (uint32_t)sizeof(ch);
+        ch.lpol_size   = 16U;
+        ch.ibot_offset = (uint32_t)sizeof(ch) + 16U;
+        ch.ibot_size   = 16U;
+        ch.win_os_uuid[0] = 0xAAU;
+        CHECK(mesa_j804_validate_handoff(&ch, sizeof(ch) + 64U) != MESA_BIO_OK);
+        ch.sepfw_iova = 0x404000ULL;
+        CHECK(mesa_j804_validate_handoff(&ch, sizeof(ch) + 64U) == MESA_BIO_OK);
+
+        msg = mesa_j804_encode_cold_tz0();
+        CHECK(msg.msg0 == (0xFFULL | (0x05ULL << 16)) && msg.msg1 == 0ULL);
+        CHECK(mesa_j804_encode_cold_img4(0x404000ULL, &msg) == MESA_BIO_OK);
+        CHECK(msg.msg0 == (0xFFULL | (0x06ULL << 16) | (0x404ULL << 32)) && msg.msg1 == 0ULL);
+        CHECK(mesa_j804_encode_cold_shmem(0x4000ULL, &msg) == MESA_BIO_OK);
+        CHECK(msg.msg0 == (0xFEULL | (0x18ULL << 16) | (0x4ULL << 32)) && msg.msg1 == 0ULL);
+    }
+
     if (g_failures != 0) {
         fprintf(stderr, "apple-mesa-bio-j804: %d test(s) FAILED\n", g_failures);
         return 1;

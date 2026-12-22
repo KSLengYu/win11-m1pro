@@ -33,6 +33,11 @@ extern "C" {
 #define MESA_J804_FLAG_DART_MAPPED      (1U << 3)
 #define MESA_J804_FLAG_XART_FOUND       (1U << 4)
 #define MESA_J804_FLAG_XART_WRITE_OK    (1U << 5)
+#define MESA_J804_FLAG_XART_NATIVE_WINDOW (1U << 6)
+#define MESA_J804_FLAG_SENSOR_R3        (1U << 7)
+#define MESA_J804_FLAG_COLD_SEP         (1U << 8)
+#define MESA_J804_FLAG_SEPOS13          (1U << 9)
+#define MESA_J804_FLAG_SPI_MODE2        (1U << 10)
 
 #define MESA_J804_HVC_CALL              0x4A38584152540000ULL /* "J8XART\0\0" */
 #define MESA_J804_HVC_ACK               0x4A3858414F4B0000ULL /* "J8XAOK\0\0" */
@@ -54,6 +59,7 @@ extern "C" {
 #define MESA_J804_DEFAULT_SPI_CLK_HZ    24000000U
 #define MESA_J804_SENSOR_SPI_HZ         8000000U
 #define MESA_J804_SENSOR_CS_NS          20U
+#define MESA_J804_SENSOR_ID_R3          0x3352U
 #define MESA_J804_SENSOR_ID_V3          0x3356U
 
 typedef struct mesa_j804_handoff {
@@ -84,7 +90,8 @@ typedef struct mesa_j804_handoff {
     uint32_t sid0_tcr_after;
     uint32_t sid0_ttbr_after;
     uint32_t dart_enable_after;
-    uint32_t board_tag; /* 4 lowercase ASCII bytes from EL2 ADT target-type (e.g. "j815"), 0 = j804 */
+    uint32_t board_tag; /* 4 lowercase ASCII bytes from EL2 ADT target-type (e.g. "j316", "j815"), 0 = j804 */
+    uint64_t sepfw_iova;
 } mesa_j804_handoff_t;
 
 /* ------------------------------------------------------------------ */
@@ -93,6 +100,7 @@ typedef struct mesa_j804_handoff {
 
 #define MESA_J804_ARENA_SHMEM_OFF       0x000000U
 #define MESA_J804_ARENA_SHMEM_SIZE      0x040000U /* 256 KiB */
+#define MESA_J804_ARENA_SHMEM_SIZE_M1   0x030000U /* 192 KiB */
 
 #define MESA_J804_ARENA_XARM_IN_OFF     0x040000U
 #define MESA_J804_ARENA_XARM_IN_SIZE    0x008000U /* 32 KiB */
@@ -131,6 +139,13 @@ typedef struct mesa_j804_handoff {
 #define MESA_SEP_EP_DISCOVER            0xFDU
 #define MESA_SEP_EP_SHMEM               0xFEU
 #define MESA_SEP_EP_BOOT                0xFFU
+
+#define MESA_SEP_BOOT_TZ0               0x05U
+#define MESA_SEP_BOOT_IMG4              0x06U
+#define MESA_SEP_BOOT_TZ0_ACK1          0x69U
+#define MESA_SEP_BOOT_TZ0_ACK2          0xD2U
+#define MESA_SEP_BOOT_IMG4_ACK          0x6AU
+#define MESA_SEP_SHMEM_COLD_TY          0x18U
 
 #define MESA_SEP_IOVA_SHIFT             12U
 
@@ -302,7 +317,9 @@ typedef struct mesa_j804_xarm_reply {
 #define MESA_SBIO_OP_SENSOR_NONCE       0x81U
 #define MESA_SBIO_OP_SENSOR_ROOT_KEY    0x86U
 
+#define MESA_SBIO_INIT_COMM_SEPOS13     1U
 #define MESA_SBIO_INIT_COMM_NONCE_V3    6U
+#define MESA_SBIO_CALIB_SOURCE_R3       3U
 #define MESA_SBIO_CALIB_SOURCE_V3       6U
 #define MESA_SBIO_SESSION_MODE_V3       1U
 #define MESA_SBIO_PATCH_SUBTYPE_V3      2U
@@ -505,6 +522,10 @@ void     mesa_sha256_two(const uint8_t *a, size_t alen,
 
 /* Handoff & warm-attach shmem */
 int mesa_j804_validate_handoff(const mesa_j804_handoff_t *h, size_t region_size);
+int mesa_j804_build_shmem_ex(uint8_t *buf, size_t capacity,
+                             const char first_fourcc[4],
+                             const uint8_t *lpol, size_t lpol_len,
+                             const uint8_t *ibot, size_t ibot_len);
 int mesa_j804_build_shmem(uint8_t *buf, size_t capacity,
                           const uint8_t *lpol, size_t lpol_len,
                           const uint8_t *ibot, size_t ibot_len);
@@ -512,6 +533,9 @@ int mesa_j804_build_shmem(uint8_t *buf, size_t capacity,
 /* Mailbox codecs */
 mesa_j804_msg_fields_t mesa_j804_msg_decode(mesa_j804_msg_t msg);
 int mesa_j804_encode_shmem_reg(uint64_t dva, size_t size, mesa_j804_msg_t *out);
+mesa_j804_msg_t mesa_j804_encode_cold_tz0(void);
+int mesa_j804_encode_cold_img4(uint64_t sepfw_iova, mesa_j804_msg_t *out);
+int mesa_j804_encode_cold_shmem(uint64_t dva, mesa_j804_msg_t *out);
 mesa_j804_msg_t mesa_j804_encode_control(uint8_t tag, uint8_t ty,
                                          uint8_t param, uint32_t data);
 int mesa_j804_encode_ool_in_size(uint8_t tag, uint8_t ep, uint32_t len,

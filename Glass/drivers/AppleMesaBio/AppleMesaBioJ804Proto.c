@@ -19,7 +19,7 @@
 #define MESA_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
 #endif
 
-MESA_STATIC_ASSERT(sizeof(mesa_j804_handoff_t) == 152U,
+MESA_STATIC_ASSERT(sizeof(mesa_j804_handoff_t) == 160U,
                    "mesa_j804_handoff_t size must match EL2 struct");
 MESA_STATIC_ASSERT(MESA_J804_ARENA_USED_END <= MESA_J804_MIN_ARENA_SIZE,
                    "DMA arena layout must fit within 4 MiB");
@@ -367,6 +367,15 @@ int mesa_j804_validate_handoff(const mesa_j804_handoff_t *h, size_t region_size)
     if (lpol_end > (uint64_t)region_size || ibot_end > (uint64_t)region_size)
         return MESA_BIO_EINVAL;
 
+    if ((h->flags & MESA_J804_FLAG_COLD_SEP) != 0U) {
+        if (h->sepfw_iova == 0ULL || h->sepfw_size == 0ULL)
+            return MESA_BIO_EINVAL;
+        if ((h->sepfw_iova & ((1ULL << MESA_SEP_IOVA_SHIFT) - 1ULL)) != 0ULL)
+            return MESA_BIO_EINVAL;
+        if ((h->sepfw_iova >> MESA_SEP_IOVA_SHIFT) > 0xFFFFFFFFULL)
+            return MESA_BIO_EINVAL;
+    }
+
     return MESA_BIO_OK;
 }
 
@@ -385,9 +394,10 @@ static void write_shmem_entry(uint8_t *buf, size_t idx, const char fourcc[4],
     mesa_le64_write(e + 8U, (uint64_t)offset);
 }
 
-int mesa_j804_build_shmem(uint8_t *buf, size_t capacity,
-                          const uint8_t *lpol, size_t lpol_len,
-                          const uint8_t *ibot, size_t ibot_len)
+int mesa_j804_build_shmem_ex(uint8_t *buf, size_t capacity,
+                             const char first_fourcc[4],
+                             const uint8_t *lpol, size_t lpol_len,
+                             const uint8_t *ibot, size_t ibot_len)
 {
     static const size_t kPayloadBase = 0x4000U;
     static const size_t kPayloadAlign = 0x4000U;
@@ -397,7 +407,7 @@ int mesa_j804_build_shmem(uint8_t *buf, size_t capacity,
     size_t ipis_off, ipis_size;
     size_t total_end;
 
-    if (buf == NULL || lpol == NULL || ibot == NULL)
+    if (buf == NULL || first_fourcc == NULL || lpol == NULL || ibot == NULL)
         return MESA_BIO_EINVAL;
     if (lpol_len == 0U || ibot_len == 0U || capacity < kPayloadBase)
         return MESA_BIO_EINVAL;
@@ -437,12 +447,19 @@ int mesa_j804_build_shmem(uint8_t *buf, size_t capacity,
     mesa_le32_write(buf + ipis_off, (uint32_t)ibot_len);
     memcpy(buf + ipis_off + 4U, ibot, ibot_len);
 
-    write_shmem_entry(buf, 0U, "CINP", cinp_size, cinp_off);
+    write_shmem_entry(buf, 0U, first_fourcc, cinp_size, cinp_off);
     write_shmem_entry(buf, 1U, "OPLA", opla_size, opla_off);
     write_shmem_entry(buf, 2U, "IPIS", ipis_size, ipis_off);
     write_shmem_entry(buf, 3U, "llun", 0U, 0U);
 
     return MESA_BIO_OK;
+}
+
+int mesa_j804_build_shmem(uint8_t *buf, size_t capacity,
+                          const uint8_t *lpol, size_t lpol_len,
+                          const uint8_t *ibot, size_t ibot_len)
+{
+    return mesa_j804_build_shmem_ex(buf, capacity, "CINP", lpol, lpol_len, ibot, ibot_len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -485,6 +502,49 @@ int mesa_j804_encode_shmem_reg(uint64_t dva, size_t size, mesa_j804_msg_t *out)
 
     out->msg0 = (uint64_t)MESA_SEP_EP_SHMEM |
                 (size_pages << 16) |
+                (iova_pages << 32);
+    out->msg1 = 0ULL;
+    return MESA_BIO_OK;
+}
+
+mesa_j804_msg_t mesa_j804_encode_cold_tz0(void)
+{
+    mesa_j804_msg_t m;
+
+    m.msg0 = (uint64_t)MESA_SEP_EP_BOOT | ((uint64_t)MESA_SEP_BOOT_TZ0 << 16);
+    m.msg1 = 0ULL;
+    return m;
+}
+
+int mesa_j804_encode_cold_img4(uint64_t sepfw_iova, mesa_j804_msg_t *out)
+{
+    const uint64_t unit = 1ULL << MESA_SEP_IOVA_SHIFT;
+    uint64_t iova_pages;
+
+    if (out == NULL || sepfw_iova == 0ULL || (sepfw_iova & (unit - 1ULL)) != 0ULL)
+        return MESA_BIO_EINVAL;
+    iova_pages = sepfw_iova >> MESA_SEP_IOVA_SHIFT;
+    if (iova_pages > 0xFFFFFFFFULL)
+        return MESA_BIO_EINVAL;
+    out->msg0 = (uint64_t)MESA_SEP_EP_BOOT |
+                ((uint64_t)MESA_SEP_BOOT_IMG4 << 16) |
+                (iova_pages << 32);
+    out->msg1 = 0ULL;
+    return MESA_BIO_OK;
+}
+
+int mesa_j804_encode_cold_shmem(uint64_t dva, mesa_j804_msg_t *out)
+{
+    const uint64_t unit = 1ULL << MESA_SEP_IOVA_SHIFT;
+    uint64_t iova_pages;
+
+    if (out == NULL || dva == 0ULL || (dva & (unit - 1ULL)) != 0ULL)
+        return MESA_BIO_EINVAL;
+    iova_pages = dva >> MESA_SEP_IOVA_SHIFT;
+    if (iova_pages > 0xFFFFFFFFULL)
+        return MESA_BIO_EINVAL;
+    out->msg0 = (uint64_t)MESA_SEP_EP_SHMEM |
+                ((uint64_t)MESA_SEP_SHMEM_COLD_TY << 16) |
                 (iova_pages << 32);
     out->msg1 = 0ULL;
     return MESA_BIO_OK;

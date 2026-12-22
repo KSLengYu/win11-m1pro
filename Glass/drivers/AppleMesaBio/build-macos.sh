@@ -61,6 +61,8 @@ km_flags=(
     /clang:-Wno-deprecated-declarations /clang:-Wno-microsoft-anon-tag
     /clang:-Wno-unused-but-set-variable /clang:-Wno-switch
     /clang:-Wno-extra-tokens /clang:-Wno-static-in-inline
+    /clang:-Wno-void-pointer-to-int-cast /clang:-Wno-int-to-void-pointer-cast
+    /clang:-Wno-microsoft-static-assert
     /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
     /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00

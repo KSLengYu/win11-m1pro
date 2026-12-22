@@ -1466,7 +1466,35 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
                             (unsigned)desc.Format, (unsigned)native_allocation,
                             (unsigned long long)allocation_size,
                             bridge_flags_set);
-            resource->pResource = (ID3D11Resource *)scanout_texture;
+            if (!primary && tritonBridgeRuntimeDeviceRequested()) {
+                ID3D11Resource *borrowed_resource = NULL;
+                HRESULT wrap_hr = tritonOpenLocalAllocationTexture(
+                    pD, &desc, native_allocation, &borrowed_resource);
+                if (SUCCEEDED(wrap_hr) && borrowed_resource != NULL) {
+                    ID3D11Texture2D_Release(scanout_texture);
+                    scanout_texture = NULL;
+                    resource->pResource = borrowed_resource;
+                    TR_LOG("external: NATIVE resource re-wrapped allocation=%u "
+                           "kmResource=%u size=%llu",
+                           (unsigned)native_allocation,
+                           (unsigned)native_km_resource,
+                           (unsigned long long)allocation_size);
+                } else {
+                    static volatile LONG s_rewrap_fail = 0;
+                    if (borrowed_resource != NULL)
+                        ID3D11Resource_Release(borrowed_resource);
+                    resource->pResource = (ID3D11Resource *)scanout_texture;
+                    if (InterlockedIncrement(&s_rewrap_fail) <= 8)
+                        tritonFdLog("external: re-wrap failed hr=0x%08lx alloc=%u "
+                                    "%ux%u fmt=%u bind=0x%x misc=0x%x",
+                                    (unsigned long)wrap_hr, (unsigned)native_allocation,
+                                    (unsigned)desc.Width, (unsigned)desc.Height,
+                                    (unsigned)desc.Format, (unsigned)desc.BindFlags,
+                                    (unsigned)desc.MiscFlags);
+                }
+            } else {
+                resource->pResource = (ID3D11Resource *)scanout_texture;
+            }
             resource->hKMResource = native_km_resource;
             resource->hKMAllocation = native_allocation;
             resource->hAllocationRTResource = hRTResource;

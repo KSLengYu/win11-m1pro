@@ -1087,9 +1087,13 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *args)
     if (args == NULL || args->SurfacesToPresent == 0 ||
         args->phSurfacesToPresent == NULL)
         return E_INVALIDARG;
+    const UINT present_idx =
+        (args->hDstResource == 0 && args->SurfacesToPresent > 1u)
+            ? (args->SurfacesToPresent - 1u)
+            : 0u;
     return tritonSubmitPresent(
         (PTRITON_DEVICE)(uintptr_t)args->hDevice,
-        (PTRITON_RESOURCE)(uintptr_t)args->phSurfacesToPresent[0].hSurface,
+        (PTRITON_RESOURCE)(uintptr_t)args->phSurfacesToPresent[present_idx].hSurface,
         (PTRITON_RESOURCE)(uintptr_t)args->hDstResource,
         args->pDXGIContext, "Present1", args->Flags.Value);
 }

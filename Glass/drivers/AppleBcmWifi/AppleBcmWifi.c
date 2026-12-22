@@ -1837,6 +1837,21 @@ AppleBcmWifiDisplayStateCallback(
                         sizeof(GUID)))
         return STATUS_SUCCESS;
 
+    /*
+     * On BCM4387 (DartBypass=1) and any polled device without active MSI
+     * delivery, cancelling the completion-ring poll timer on display-off halts
+     * all D2H RX/TX/event draining and triggers AP disconnect + Event 5002 PnP
+     * restarts. Issuing pm2_sleep_ret / PM_OFF here also conflicts with
+     * BCM4387 AppleBcmWifiHwConfigureDongle and can stall Windows display-wake
+     * notification by up to 2 s. Keep DisplayOff clear; the adaptive
+     * HighResPollTimer already backs off to 32 ms idle automatically.
+     */
+    if ((context->ChipCommonId & 0xffffu) == APPLE_BCM_WIFI_CHIP_ID_4387 ||
+        !context->Hardware.InterruptSeen) {
+        (VOID)InterlockedExchange(&context->DisplayOff, 0);
+        return STATUS_SUCCESS;
+    }
+
     off = (*(const ULONG *)Value == 0u) ? 1 : 0;
     prev = InterlockedExchange(&context->DisplayOff, off);
 

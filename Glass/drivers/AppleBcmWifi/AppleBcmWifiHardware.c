@@ -10129,7 +10129,8 @@ AppleBcmWifiHwIoctlHeld(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                "command %u (transaction %u) abandoned after %lu ms: the "
                "device is leaving D0\n",
                Command, hw->NextTransactionId, waited);
-        return STATUS_POWER_STATE_INVALID;
+        status = STATUS_POWER_STATE_INVALID;
+        goto Exit;
     }
 
     if (InterlockedCompareExchange(&hw->IoctlPending, 0, 0) != 0) {

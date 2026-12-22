@@ -25,6 +25,7 @@
   KBL.asl
   PBTN.asl
   SENS.asl
+  MESA.asl
 
 [Packages]
   ArmPkg/ArmPkg.dec

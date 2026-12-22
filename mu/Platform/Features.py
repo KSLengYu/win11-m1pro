@@ -233,6 +233,14 @@ DEVICES = {
         "fd": "MACBOOKPRO16LATE2021_EFI.fd",
         "on": ("gpu", "gpu-acpi"),
     },
+    # Full J316s desktop profile with MCA0 (NTAS0080) audio ACPI publication.
+    # Includes xhc2 so USB3 PIPE mask stays 0x4 (matches running desktop build).
+    "j316s-full-audio": {
+        "platform": "MacBookPro16Late2021",
+        "description": "MacBook Pro (16-inch, M1 Pro, 2021), Full + MCA Audio ACPI",
+        "fd": "MACBOOKPRO16LATE2021_EFI.fd",
+        "on": ("storage", "gpu", "gpu-acpi", "wireless", "xhc2", "battery", "mca"),
+    },
     "j314c": {
         "platform": "MacBookPro14MaxLate2021",
         "description": "MacBook Pro (14-inch, M1 Max, 2021)",

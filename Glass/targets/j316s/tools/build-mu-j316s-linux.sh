@@ -11,6 +11,7 @@ Options:
   --mu-dir PATH      Path to patched mu checkout (default: <Aurora-M1Pro>/mu)
   --out-dir PATH     Output directory for FD + SHA256 (default: <Aurora-M1Pro>/dist/mu)
   --gpu              Build j316s-gpu profile (enables NTAS0024 WDDM GPU/DCP ACPI from mu#53)
+  --full-audio       Build j316s-full-audio profile (outputs MACBOOKPRO16LATE2021_EFI_full_audio.fd)
   --target MODE      Build target: RELEASE (default) or DEBUG
   --skip-submodules  Skip Tools/setup-build.sh and stuart --setup/--update
   -h, --help         Show this help
@@ -22,6 +23,7 @@ kit_dir=$(cd -- "$script_dir/../../../.." && pwd)
 mu_dir="$kit_dir/mu"
 out_dir="$kit_dir/dist/mu"
 device="j316s"
+out_name="MACBOOKPRO16LATE2021_EFI.fd"
 target="RELEASE"
 skip_submodules=0
 
@@ -30,6 +32,7 @@ while (($# > 0)); do
         --mu-dir)          mu_dir="$2"; shift 2 ;;
         --out-dir)         out_dir="$2"; shift 2 ;;
         --gpu)             device="j316s-gpu"; shift ;;
+        --full-audio)      device="j316s-full-audio"; out_name="MACBOOKPRO16LATE2021_EFI_full_audio.fd"; shift ;;
         --target)          target="$2"; shift 2 ;;
         --skip-submodules) skip_submodules=1; shift ;;
         -h|--help)         usage; exit 0 ;;
@@ -81,6 +84,6 @@ if [[ -z $fd_src || ! -f $fd_src ]]; then
 fi
 
 mkdir -p "$out_dir"
-cp "$fd_src" "$out_dir/MACBOOKPRO16LATE2021_EFI.fd"
-sha256sum "$out_dir/MACBOOKPRO16LATE2021_EFI.fd" | tee "$out_dir/MACBOOKPRO16LATE2021_EFI.fd.sha256"
-echo "Done: $out_dir/MACBOOKPRO16LATE2021_EFI.fd"
+cp "$fd_src" "$out_dir/$out_name"
+sha256sum "$out_dir/$out_name" | tee "$out_dir/${out_name}.sha256"
+echo "Done: $out_dir/$out_name"

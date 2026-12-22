@@ -41,12 +41,11 @@ static const APPLE_SPI3_BOARD_PROFILE AppleSpi3BoardProfiles[] = {
     },
 };
 /*
- * Bound each deferred interrupt service pass to one complete HID report.
- * AppleSpiHidReadInputReport can consume multiple physical packets when a
- * fragmented message is in progress; exact packet-level parity is separate
- * follow-up work.
+ * Drain up to 8 ready HID reports per deferred interrupt service pass so fast
+ * trackpad sliding avoids a GPIO re-arm / work-item round-trip between every
+ * single report while remaining bounded.
  */
-#define APPLE_SPI_MAX_REPORTS_PER_INTERRUPT 1U
+#define APPLE_SPI_MAX_REPORTS_PER_INTERRUPT 8U
 #define APPLE_SPI_MAX_CONSECUTIVE_READ_ERRORS 3U
 
 typedef enum _APPLE_SPI3_VHF_OPERATION_TYPE {

@@ -34,7 +34,13 @@ if [[ $arch == "x86_64" ]]; then
 fi
 
 python_bin=""
-for cand in "${brew_prefix:+$brew_prefix/bin/python3}" "$(command -v python3 || true)"; do
+typeset -a py_candidates
+py_candidates=(
+    "${brew_prefix:+$brew_prefix/bin/python3}"
+    "$HOME"/.local/share/uv/python/cpython-3.*/bin/python3(N)
+    "$(command -v python3 || true)"
+)
+for cand in "${py_candidates[@]}"; do
     if [[ -n $cand && -x $cand ]]; then
         if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
             python_bin=$cand

@@ -51,6 +51,39 @@ TestSubsystemControlSetsBit16NotBit19(void)
     assert(AppleBcmBt4388ApplySubsystemControl(1u << 19) ==
           ((1u << 19) | (1u << 16)));
     assert(AppleBcmBt4388ApplySubsystemControl(0xffffffffu) == 0xffffffffu);
+    assert(AppleBcmBtApplySubsystemControl(1u << 19, 0) ==
+           ((1u << 19) | (1u << 16)));
+    /* BCM4387 erratum: set bit 16 AND clear bit 19. */
+    assert(AppleBcmBtApplySubsystemControl(0, 1) == (1u << 16));
+    assert(AppleBcmBtApplySubsystemControl(1u << 19, 1) == (1u << 16));
+    assert(AppleBcmBtApplySubsystemControl(0xffffffffu, 1) ==
+           (0xffffffffu & ~(1u << 19)));
+}
+
+static void
+TestBcm4387CalibrationAndStepping(void)
+{
+    char letter = 0;
+
+    /* BCM4388 always uses beamforming; BCM4387 only on stepping "c2". */
+    assert(AppleBcmBtUseBeamformingCalibration(0x4388u, "c0") == 1);
+    assert(AppleBcmBtUseBeamformingCalibration(0x4388u, "b0") == 1);
+    assert(AppleBcmBtUseBeamformingCalibration(0x4388u, NULL) == 1);
+    assert(AppleBcmBtUseBeamformingCalibration(0x4387u, "c2") == 1);
+    assert(AppleBcmBtUseBeamformingCalibration(0x4387u, "C2") == 1);
+    assert(AppleBcmBtUseBeamformingCalibration(0x4387u, "c0") == 0);
+    assert(AppleBcmBtUseBeamformingCalibration(0x4387u, "b0") == 0);
+    assert(AppleBcmBtUseBeamformingCalibration(0x4387u, "c20") == 0);
+    assert(AppleBcmBtUseBeamformingCalibration(0x4387u, NULL) == 0);
+    assert(AppleBcmBtUseBeamformingCalibration(0x4378u, "c2") == 0);
+
+    assert(AppleBcmBtSteppingFromChipId(0x00074387u, &letter) == 1 &&
+           letter == 'C');
+    letter = 0;
+    assert(AppleBcmBtSteppingFromChipId(0x10044388u, &letter) == 1 &&
+           letter == 'C');
+    letter = 0;
+    assert(AppleBcmBtSteppingFromChipId(0x00004378u, &letter) == 0);
 }
 
 static void
@@ -347,6 +380,7 @@ main(void)
     TestClassifyPhysicalBars();
     TestConfigWindowsMatchHciBcm4377();
     TestSubsystemControlSetsBit16NotBit19();
+    TestBcm4387CalibrationAndStepping();
     TestTransferRingTableMatchesDocumentedTopology();
     TestCompletionRingTableMatchesDocumentedTopology();
     TestRingOffsetsDoNotOverlapAndFitDmaSize();

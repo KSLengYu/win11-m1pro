@@ -2518,7 +2518,10 @@ AppleBcmBtProgramConfigWindows(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     status = AppleBcmBtConfigRead32(Context, 0x88, &subsystemControl);
     if (!NT_SUCCESS(status))
         return status;
-    subsystemControl = AppleBcmBt4388ApplySubsystemControl(subsystemControl);
+    subsystemControl = AppleBcmBtApplySubsystemControl(
+        subsystemControl,
+        Context->Variant != NULL &&
+            Context->Variant->ClearSubsystemCtrlBit19 != 0);
     status = AppleBcmBtConfigWrite32(Context, 0x88, subsystemControl);
     if (!NT_SUCCESS(status))
         return status;
@@ -2677,6 +2680,57 @@ AppleBcmBtEnsureMemoryDecodeEnabled(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
 }
 
 static NTSTATUS
+AppleBcmBtEnsureIntxDisabled(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
+                             PCSTR Where)
+{
+    ULONG command = 0;
+    ULONG repaired;
+    NTSTATUS status;
+
+    if (!Context->BusInterfaceAcquired)
+        return STATUS_SUCCESS;
+
+    status = AppleBcmBtConfigRead32(Context, APPLE_BCM_BT_CFG_COMMAND,
+                                    &command);
+    if (!NT_SUCCESS(status) || AppleBcmBtConfigReadIsAllOnes(command)) {
+        BT_LOG(DPFLTR_ERROR_LEVEL,
+               "stage=%hs cannot read COMMAND (0x%08lx val=0x%08lx) to "
+               "enforce INTX_DISABLE\n",
+               Where, status, command);
+        return NT_SUCCESS(status) ? STATUS_DEVICE_NOT_READY : status;
+    }
+
+    if (AppleBcmBtCommandEnablesMemoryDecode(command) &&
+        (command & APPLE_BCM_BT_CMD_INTX_DISABLE) != 0u &&
+        (command & APPLE_BCM_BT_CMD_BUS_MASTER) != 0u)
+        return STATUS_SUCCESS;
+
+    repaired = (ULONG)AppleBcmBtCommandWithMemoryDecode((uint32_t)command);
+    status = AppleBcmBtConfigWrite32(Context, APPLE_BCM_BT_CFG_COMMAND,
+                                     repaired);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = AppleBcmBtConfigRead32(Context, APPLE_BCM_BT_CFG_COMMAND,
+                                    &command);
+    if (!NT_SUCCESS(status) ||
+        (command & APPLE_BCM_BT_CMD_INTX_DISABLE) == 0u ||
+        !AppleBcmBtCommandEnablesMemoryDecode(command)) {
+        BT_LOG(DPFLTR_ERROR_LEVEL,
+               "stage=%hs INTX_DISABLE readback failed (COMMAND=0x%04lx "
+               "status=0x%08lx)\n",
+               Where, command & 0xffffu, status);
+        return NT_SUCCESS(status) ? STATUS_DEVICE_NOT_READY : status;
+    }
+
+    BT_LOG(DPFLTR_INFO_LEVEL,
+           "stage=%hs COMMAND=0x%04lx (MEMORY_SPACE|BUS_MASTER|INTX_DISABLE "
+           "verified for polled mode)\n",
+           Where, command & 0xffffu);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 AppleBcmBtReadOtp(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 {
     UCHAR raw[APPLE_BCM_BT_OTP_SIZE];
@@ -2723,12 +2777,11 @@ AppleBcmBtReadOtp(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
      */
     if (!AppleBcmBtSteppingAgreesWithSilicon(Context->Otp.Stepping, 'C')) {
         BT_LOG(DPFLTR_ERROR_LEVEL,
-              "OTP reports stepping '%s' but J414s silicon identifies as "
-              "BCM4388 C0 (ChipCommon chipid 0x10044388, revision 4). These "
-              "disagree. If firmware resolution now fails naming a missing "
-              "'.ptb', this disagreement is why -- B0 has no Tokara PTB in "
-              "this machine's macOS store. Do not 'fix' this by trusting OTP\n",
-              Context->Otp.Stepping);
+              "OTP reports stepping '%s' but silicon (chip 0x%04x) is expected "
+              "to be revision class 'C'. These disagree; check the staged "
+              "wireless package and OTP provenance\n",
+              Context->Otp.Stepping,
+              Context->Variant != NULL ? (ULONG)Context->Variant->ChipId : 0u);
     }
     return STATUS_SUCCESS;
 }
@@ -3183,6 +3236,23 @@ AppleBcmBtResolveFirmwareManifest(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
     ExFreePoolWithTag(manifestData, APPLE_BCM_BT_POOL_TAG);
+
+    if (Context->Variant == NULL ||
+        !AppleBcmBtManifestMatchesPciDeviceId(&Context->Manifest,
+                                              Context->Variant->PciDeviceId)) {
+        BT_LOG(DPFLTR_ERROR_LEVEL,
+              "manifest.json pci.bluetooth '%hs' does not match live PCI "
+              "device id 0x%04x; refusing a manifest for a different chip\n",
+              Context->Manifest.PciBluetooth,
+              Context->Variant != NULL ? (ULONG)Context->Variant->PciDeviceId
+                                       : 0u);
+        AppleBcmBtTelemetrySetManifestFailure(
+            &Context->Telemetry,
+            (uint8_t)AppleBcmBtManifestFailureSchemaRejected, 0,
+            (uint8_t)AppleBcmBtManifestRejectPciBluetooth,
+            (uint32_t)STATUS_OBJECT_TYPE_MISMATCH);
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
 
     if (!Context->OtpValid ||
         !AppleBcmBtManifestMatchesOtp(&Context->Manifest, Context->Otp.Stepping,
@@ -4899,10 +4969,26 @@ AppleBcmBtSendCalibrationAndPtb(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         return status;
     }
 
-    /* BCM4388 always uses the beamforming blob (hci_bcm4377.c:1204-1210). */
-    status = AppleBcmBtSendChunkedBlob(
-        Context, &directory, &Context->Manifest.BeamformingCalibration,
-        "bluetooth_taurus_bf_calibration", FALSE);
+    /* BCM4388 always uses beamforming; BCM4387 uses beamforming only on C2
+     * (hci_bcm4377.c bcm4387_send_calibration / bcm4388_send_calibration). */
+    {
+        uint16_t chipId = Context->Variant != NULL ? Context->Variant->ChipId
+                                                   : APPLE_BCM_BT_CHIP_ID;
+        int useBeamforming =
+            AppleBcmBtUseBeamformingCalibration(chipId, Context->Otp.Stepping);
+        const APPLE_BCM_BT_MANIFEST_ENTRY *calEntry =
+            useBeamforming ? &Context->Manifest.BeamformingCalibration
+                           : &Context->Manifest.Calibration;
+        const char *calRole = useBeamforming
+                                  ? "bluetooth_taurus_bf_calibration"
+                                  : "bluetooth_taurus_calibration";
+
+        BT_LOG(DPFLTR_INFO_LEVEL,
+               "stage=hci-calibration chip=0x%04x stepping=%hs selecting %hs\n",
+               (ULONG)chipId, Context->Otp.Stepping, calRole);
+        status = AppleBcmBtSendChunkedBlob(Context, &directory, calEntry,
+                                           calRole, FALSE);
+    }
     if (!NT_SUCCESS(status)) {
         BT_LOG(DPFLTR_ERROR_LEVEL,
               "stage=hci-calibration status=0x%x the controller rejected its "
@@ -5297,6 +5383,81 @@ AppleBcmBtCleanupPhysicalFailure(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     AppleBcmBtReleaseMappedResources(Context);
 }
 
+/*
+ * On T6000 (J316s) with DartBypass=1, Wi-Fi (01:00.0) owns dart-apcie0 SID 1.
+ * Isolate Bluetooth (01:00.1) onto SID 2 without touching RID2SID[0] (0x828) or
+ * Wi-Fi's stream state. Fails closed if the initial mapping is unexpected.
+ */
+static NTSTATUS
+AppleBcmBtRouteT6000RidToSid2(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    PHYSICAL_ADDRESS portPa;
+    PUCHAR portMmio;
+    ULONG rid0;
+    ULONG rid1;
+    ULONG readback;
+
+    UNREFERENCED_PARAMETER(Context);
+
+    portPa.QuadPart = (LONGLONG)APPLE_T6000_APCIE0_PORT0_PA;
+    portMmio = (PUCHAR)MmMapIoSpaceEx(portPa, APPLE_T6000_APCIE0_PORT0_SIZE,
+                                      PAGE_READWRITE | PAGE_NOCACHE);
+    if (portMmio == NULL) {
+        BT_LOG(DPFLTR_ERROR_LEVEL,
+               "stage=rid2sid MmMapIoSpaceEx(0x%llx) failed\n",
+               (unsigned long long)APPLE_T6000_APCIE0_PORT0_PA);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    rid0 = READ_REGISTER_ULONG(
+        (PULONG)(portMmio + APPLE_T6000_APCIE0_PORT0_RID2SID0_OFF));
+    if (rid0 != APPLE_T6000_RID2SID_WIFI_SID1) {
+        BT_LOG(DPFLTR_ERROR_LEVEL,
+               "stage=rid2sid unexpected RID2SID[0]=0x%08lx (expected 0x%08lx "
+               "for Wi-Fi SID 1); refusing to alter BT routing\n",
+               rid0, (ULONG)APPLE_T6000_RID2SID_WIFI_SID1);
+        MmUnmapIoSpace(portMmio, APPLE_T6000_APCIE0_PORT0_SIZE);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    rid1 = READ_REGISTER_ULONG(
+        (PULONG)(portMmio + APPLE_T6000_APCIE0_PORT0_RID2SID1_OFF));
+    if (rid1 != APPLE_T6000_RID2SID_BT_SID1 &&
+        rid1 != APPLE_T6000_RID2SID_BT_SID2) {
+        BT_LOG(DPFLTR_ERROR_LEVEL,
+               "stage=rid2sid unexpected RID2SID[1]=0x%08lx (expected 0x%08lx "
+               "or 0x%08lx); refusing to overwrite\n",
+               rid1, (ULONG)APPLE_T6000_RID2SID_BT_SID1,
+               (ULONG)APPLE_T6000_RID2SID_BT_SID2);
+        MmUnmapIoSpace(portMmio, APPLE_T6000_APCIE0_PORT0_SIZE);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    if (rid1 == APPLE_T6000_RID2SID_BT_SID1) {
+        WRITE_REGISTER_ULONG(
+            (PULONG)(portMmio + APPLE_T6000_APCIE0_PORT0_RID2SID1_OFF),
+            APPLE_T6000_RID2SID_BT_SID2);
+        KeMemoryBarrier();
+        readback = READ_REGISTER_ULONG(
+            (PULONG)(portMmio + APPLE_T6000_APCIE0_PORT0_RID2SID1_OFF));
+        if (readback != APPLE_T6000_RID2SID_BT_SID2) {
+            BT_LOG(DPFLTR_ERROR_LEVEL,
+                   "stage=rid2sid readback mismatch: got 0x%08lx, expected "
+                   "0x%08lx\n",
+                   readback, (ULONG)APPLE_T6000_RID2SID_BT_SID2);
+            MmUnmapIoSpace(portMmio, APPLE_T6000_APCIE0_PORT0_SIZE);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    }
+
+    MmUnmapIoSpace(portMmio, APPLE_T6000_APCIE0_PORT0_SIZE);
+    BT_LOG(DPFLTR_INFO_LEVEL,
+           "stage=rid2sid isolated BCM4387 BT (01:00.1) to dart-apcie0 SID 2 "
+           "(RID2SID[0]=0x%08lx untouched)\n",
+           rid0);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                                   WDFCMRESLIST ResourcesRaw,
@@ -5322,7 +5483,7 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                                 AppleBcmBtStageTransportGateChecked,
                                 STATUS_SUCCESS, 0);
     BT_LOG(DPFLTR_INFO_LEVEL, "%s",
-          "stage=transport-gate-checked physical BCM4388 Bluetooth ID "
+          "stage=transport-gate-checked physical Broadcom Bluetooth ID "
           "matched; entering physical bring-up\n");
     AppleBcmBtPersistTelemetry(Context);
 
@@ -5675,79 +5836,102 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
      * behaviour, and it is strictly better than the previous code, which merely
      * logged whether the resource happened to be message-signaled.
      */
-    if (translatedInterrupt == NULL) {
-        BT_LOG(DPFLTR_ERROR_LEVEL, "%s",
-              "stage=interrupt no interrupt resource was assigned. This "
-              "function needs exactly one MSI message; without it there is no "
-              "completion signal at all. Check the INF's "
-              "[Device_InterruptPolicy] MSISupported=1 block and whether the "
-              "platform is delivering MSI on this port\n");
-        AppleBcmBtCleanupPhysicalFailure(Context);
-        AppleBcmBtTelemetrySetTerminalGate(
-            &Context->Telemetry,
-            (uint8_t)AppleBcmBtTerminalGateNoInterruptResource);
-        AppleBcmBtTelemetrySetStage(&Context->Telemetry, AppleBcmBtStageFailed,
-                                    STATUS_DEVICE_NOT_READY, 0);
-        AppleBcmBtPersistTelemetry(Context);
-        return STATUS_DEVICE_NOT_READY;
-    }
-    if ((translatedInterrupt->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) == 0) {
-        BT_LOG(DPFLTR_ERROR_LEVEL, "%s",
-              "stage=interrupt the assigned interrupt is LINE-BASED, not "
-              "message-signaled. Refusing to connect: this chip family has no "
-              "known interrupt status or mask register, so a level-triggered "
-              "line can never be acknowledged and would storm the machine "
-              "(hci_bcm4377.c:2353-2357). Fix MSI assignment for this "
-              "function rather than relaxing this check\n");
-        AppleBcmBtCleanupPhysicalFailure(Context);
-        AppleBcmBtTelemetrySetTerminalGate(
-            &Context->Telemetry,
-            (uint8_t)AppleBcmBtTerminalGateLineBasedResource);
-        AppleBcmBtTelemetrySetStage(&Context->Telemetry, AppleBcmBtStageFailed,
-                                    STATUS_DEVICE_NOT_READY, 0);
-        AppleBcmBtPersistTelemetry(Context);
-        return STATUS_DEVICE_NOT_READY;
-    }
-    Context->MessageSignaledInterrupt = TRUE;
-
     {
-        WDF_INTERRUPT_CONFIG interruptConfig;
+        BOOLEAN is4387PolledFallback = (BOOLEAN)(
+            Context->Variant != NULL && Context->Variant->ChipId == 0x4387u &&
+            (translatedInterrupt == NULL ||
+             (translatedInterrupt->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) ==
+                 0));
 
-        WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, AppleBcmBtEvtInterruptIsr,
-                                  AppleBcmBtEvtInterruptDpc);
-        interruptConfig.InterruptRaw = rawInterrupt;
-        interruptConfig.InterruptTranslated = translatedInterrupt;
-        status = WdfInterruptCreate(Context->Device, &interruptConfig,
-                                    WDF_NO_OBJECT_ATTRIBUTES,
-                                    &Context->Interrupt);
-        if (!NT_SUCCESS(status)) {
-            BT_LOG(DPFLTR_ERROR_LEVEL,
-                  "stage=interrupt status=0x%x WdfInterruptCreate failed\n",
-                  status);
-            AppleBcmBtCleanupPhysicalFailure(Context);
+        if (is4387PolledFallback) {
+            Context->Interrupt = NULL;
+            Context->MessageSignaledInterrupt = FALSE;
+            status = AppleBcmBtEnsureIntxDisabled(Context,
+                                                  "interrupt-polled-mode");
+            if (!NT_SUCCESS(status)) {
+                AppleBcmBtCleanupPhysicalFailure(Context);
+                AppleBcmBtTelemetrySetStage(&Context->Telemetry,
+                                            AppleBcmBtStageFailed, status, 0);
+                AppleBcmBtPersistTelemetry(Context);
+                return status;
+            }
+            BT_LOG(DPFLTR_WARNING_LEVEL, "%s",
+                   "stage=interrupt BCM4387 assigned non-MSI/absent interrupt; "
+                   "INTX_DISABLE enforced and running in bounded polled mode "
+                   "(no line ISR connected)\n");
             AppleBcmBtTelemetrySetStage(&Context->Telemetry,
-                                        AppleBcmBtStageFailed, status, 0);
-            AppleBcmBtPersistTelemetry(Context);
-            return status;
+                                        AppleBcmBtStageInterruptConnected,
+                                        STATUS_SUCCESS, 0);
+        } else {
+            if (translatedInterrupt == NULL) {
+                BT_LOG(DPFLTR_ERROR_LEVEL, "%s",
+                      "stage=interrupt no interrupt resource was assigned. This "
+                      "function needs exactly one MSI message; without it there is no "
+                      "completion signal at all. Check the INF's "
+                      "[Device_InterruptPolicy] MSISupported=1 block and whether the "
+                      "platform is delivering MSI on this port\n");
+                AppleBcmBtCleanupPhysicalFailure(Context);
+                AppleBcmBtTelemetrySetTerminalGate(
+                    &Context->Telemetry,
+                    (uint8_t)AppleBcmBtTerminalGateNoInterruptResource);
+                AppleBcmBtTelemetrySetStage(&Context->Telemetry,
+                                            AppleBcmBtStageFailed,
+                                            STATUS_DEVICE_NOT_READY, 0);
+                AppleBcmBtPersistTelemetry(Context);
+                return STATUS_DEVICE_NOT_READY;
+            }
+            if ((translatedInterrupt->Flags &
+                 CM_RESOURCE_INTERRUPT_MESSAGE) == 0) {
+                BT_LOG(DPFLTR_ERROR_LEVEL, "%s",
+                      "stage=interrupt the assigned interrupt is LINE-BASED, not "
+                      "message-signaled. Refusing to connect: this chip family has no "
+                      "known interrupt status or mask register, so a level-triggered "
+                      "line can never be acknowledged and would storm the machine "
+                      "(hci_bcm4377.c:2353-2357). Fix MSI assignment for this "
+                      "function rather than relaxing this check\n");
+                AppleBcmBtCleanupPhysicalFailure(Context);
+                AppleBcmBtTelemetrySetTerminalGate(
+                    &Context->Telemetry,
+                    (uint8_t)AppleBcmBtTerminalGateLineBasedResource);
+                AppleBcmBtTelemetrySetStage(&Context->Telemetry,
+                                            AppleBcmBtStageFailed,
+                                            STATUS_DEVICE_NOT_READY, 0);
+                AppleBcmBtPersistTelemetry(Context);
+                return STATUS_DEVICE_NOT_READY;
+            }
+            Context->MessageSignaledInterrupt = TRUE;
+
+            {
+                WDF_INTERRUPT_CONFIG interruptConfig;
+
+                WDF_INTERRUPT_CONFIG_INIT(&interruptConfig,
+                                          AppleBcmBtEvtInterruptIsr,
+                                          AppleBcmBtEvtInterruptDpc);
+                interruptConfig.InterruptRaw = rawInterrupt;
+                interruptConfig.InterruptTranslated = translatedInterrupt;
+                status = WdfInterruptCreate(Context->Device, &interruptConfig,
+                                            WDF_NO_OBJECT_ATTRIBUTES,
+                                            &Context->Interrupt);
+                if (!NT_SUCCESS(status)) {
+                    BT_LOG(DPFLTR_ERROR_LEVEL,
+                          "stage=interrupt status=0x%x WdfInterruptCreate failed\n",
+                          status);
+                    AppleBcmBtCleanupPhysicalFailure(Context);
+                    AppleBcmBtTelemetrySetStage(&Context->Telemetry,
+                                                AppleBcmBtStageFailed, status,
+                                                0);
+                    AppleBcmBtPersistTelemetry(Context);
+                    return status;
+                }
+                BT_LOG(DPFLTR_INFO_LEVEL, "%s",
+                      "stage=interrupt-created a message-signaled interrupt resource "
+                      "was accepted and a WDFINTERRUPT built for it; the framework "
+                      "connects it after D0Entry and the outcome is reported then\n");
+                AppleBcmBtTelemetrySetStage(&Context->Telemetry,
+                                            AppleBcmBtStageInterruptConnected,
+                                            STATUS_SUCCESS, 0);
+            }
         }
-        /*
-         * Deliberately does NOT claim that a message interrupt is connected.
-         * The framework has not connected anything yet -- it does that after
-         * EvtDeviceD0Entry -- and
-         * even once it has, IoConnectInterruptEx may have silently fallen back
-         * to a line interrupt behind KMDF's FallBackServiceRoutine. The claim
-         * that a message interrupt exists is only made in
-         * AppleBcmBtStartInterruptDependentPhase(), from
-         * WDF_INTERRUPT_INFO.MessageSignaled, which reflects the connect's
-         * outcome rather than the resource's intent.
-         */
-        BT_LOG(DPFLTR_INFO_LEVEL, "%s",
-              "stage=interrupt-created a message-signaled interrupt resource "
-              "was accepted and a WDFINTERRUPT built for it; the framework "
-              "connects it after D0Entry and the outcome is reported then\n");
-        AppleBcmBtTelemetrySetStage(&Context->Telemetry,
-                                    AppleBcmBtStageInterruptConnected,
-                                    STATUS_SUCCESS, 0);
     }
     AppleBcmBtPersistTelemetry(Context);
 
@@ -5810,14 +5994,30 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                          ? STATUS_SUCCESS
                          : STATUS_INVALID_DEVICE_STATE;
         } else {
+            uint32_t requestedSid = APPLE_BCM_BT_DART_SID;
+
             openStatus = AppleBcmDartClientOpen(Context->Device,
                                                 &Context->DartClient,
                                                 "AppleBcmBluetooth");
             status = openStatus;
+            if (NT_SUCCESS(status) && Context->DartClient.BypassMode &&
+                Context->Variant != NULL &&
+                Context->Variant->ChipId == 0x4387u) {
+                status = AppleBcmBtRouteT6000RidToSid2(Context);
+                if (NT_SUCCESS(status)) {
+                    AppleBcmDartClientSetBypassTarget(
+                        &Context->DartClient, APPLE_BCM_DART_T6000_APCIE0_PA,
+                        APPLE_T6000_DART_BT_SID,
+                        (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T6000);
+                    requestedSid = APPLE_T6000_DART_BT_SID;
+                } else {
+                    acquireStatus = status;
+                }
+            }
             if (NT_SUCCESS(status)) {
                 acquireStatus = AppleBcmDartClientAcquire(
                     &Context->DartClient, APPLE_BCM_BT_DART_RID,
-                    APPLE_BCM_BT_DART_SID, "AppleBcmBluetooth");
+                    requestedSid, "AppleBcmBluetooth");
                 status = acquireStatus;
             }
         }
@@ -5862,7 +6062,7 @@ AppleBcmBtPrepareHardwarePhysical(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                       Context->DartClient.LastStep),
                   (ULONG)(Context->DartClient.ReplyReceived ? 1 : 0),
                   Context->DartClient.LastCoreStatus, APPLE_BCM_BT_DART_RID,
-                  APPLE_BCM_BT_DART_SID,
+                  Context->DartClient.RequestedSid,
                   (ULONG)Context->DartClient.IoControlCode);
             AppleBcmBtCleanupPhysicalFailure(Context);
             AppleBcmBtTelemetrySetTransportReady(&Context->Telemetry, FALSE);
@@ -6082,12 +6282,24 @@ AppleBcmBtStartInterruptDependentPhase(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         return status;
 
     /* Gate 3: what the connect actually produced, not what was asked for. */
-    AppleBcmInterruptDiagDescribeConnected(Context->Interrupt,
-                                           "AppleBcmBluetooth",
-                                           &Context->InterruptFacts);
-    Context->MessageSignaledInterrupt =
-        Context->InterruptFacts.ConnectedInfoValid &&
-        Context->InterruptFacts.ConnectedMessageSignaled;
+    if (Context->Interrupt != NULL) {
+        AppleBcmInterruptDiagDescribeConnected(Context->Interrupt,
+                                               "AppleBcmBluetooth",
+                                               &Context->InterruptFacts);
+        Context->MessageSignaledInterrupt =
+            Context->InterruptFacts.ConnectedInfoValid &&
+            Context->InterruptFacts.ConnectedMessageSignaled;
+    } else {
+        Context->MessageSignaledInterrupt = FALSE;
+        status = AppleBcmBtEnsureIntxDisabled(Context,
+                                              "pre-firmware-boot-polled");
+        if (!NT_SUCCESS(status))
+            return status;
+        Context->PolledFallbackUsed = TRUE;
+        BT_LOG(DPFLTR_INFO_LEVEL, "%s",
+               "stage=interrupt-polled no WDFINTERRUPT created; INTX_DISABLE "
+               "re-verified before firmware boot\n");
+    }
 
     /*
      * Gate 4: what pci.sys actually programmed into this function, compared
@@ -6106,7 +6318,8 @@ AppleBcmBtStartInterruptDependentPhase(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
      * against a connect that silently became line-based anyway. Continuing
      * would arm a device whose interrupt cannot be masked or acknowledged.
      */
-    if (Context->InterruptFacts.ConnectedInfoValid &&
+    if (Context->Interrupt != NULL &&
+        Context->InterruptFacts.ConnectedInfoValid &&
         !Context->InterruptFacts.ConnectedMessageSignaled) {
         BT_LOG(DPFLTR_ERROR_LEVEL, "%s",
               "stage=interrupt-connected status=STATUS_DEVICE_NOT_READY the "
@@ -6259,16 +6472,19 @@ AppleBcmBtStartInterruptDependentPhase(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
                   "Bluetooth radio at all\n",
                   childStatus);
         } else {
-            BT_LOG(DPFLTR_INFO_LEVEL, "%s",
-                  "stage=hci-child APPLEBCM\\BCM4388_HCI published; the "
-                  "Windows Bluetooth stack can now bind this controller\n");
+            BT_LOG(DPFLTR_INFO_LEVEL,
+                  "stage=hci-child chip=0x%04x HCI child published; the "
+                  "Windows Bluetooth stack can now bind this controller\n",
+                  Context->Variant != NULL ? (ULONG)Context->Variant->ChipId
+                                           : 0u);
         }
     }
 
     BT_LOG(DPFLTR_INFO_LEVEL,
-          "stage=complete physical BCM4388 Bluetooth transport is up: "
+          "stage=complete physical Bluetooth (chip=0x%04x) transport is up: "
           "firmware booted, RTI in state 2, HCI answering. Interrupts "
           "delivered: %ld (polled fallback used: %d)\n",
+          Context->Variant != NULL ? (ULONG)Context->Variant->ChipId : 0u,
           Context->InterruptCount, Context->PolledFallbackUsed);
     AppleBcmBtTelemetrySetStage(&Context->Telemetry,
                                 AppleBcmBtStageTransportReady, STATUS_SUCCESS,
@@ -6758,11 +6974,19 @@ AppleBcmBtEvtChildD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 static NTSTATUS
 AppleBcmBtCreateChild(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 {
-    DECLARE_CONST_UNICODE_STRING(deviceId, L"APPLEBCM\\BCM4388_HCI");
+    DECLARE_CONST_UNICODE_STRING(deviceId4388, L"APPLEBCM\\BCM4388_HCI");
+    DECLARE_CONST_UNICODE_STRING(deviceId4387, L"APPLEBCM\\BCM4387_HCI");
     DECLARE_CONST_UNICODE_STRING(compatibleId, L"MS_BTHX_BTHMINI");
     DECLARE_CONST_UNICODE_STRING(instanceId, L"0");
-    DECLARE_CONST_UNICODE_STRING(description, L"Apple BCM4388 Bluetooth HCI");
+    DECLARE_CONST_UNICODE_STRING(description4388,
+                                 L"Apple BCM4388 Bluetooth HCI");
+    DECLARE_CONST_UNICODE_STRING(description4387,
+                                 L"Apple BCM4387 Bluetooth HCI");
     DECLARE_CONST_UNICODE_STRING(location, L"Internal PCIe wireless module");
+    BOOLEAN is4387 = (BOOLEAN)(Context->Variant != NULL &&
+                               Context->Variant->ChipId == 0x4387u);
+    PCUNICODE_STRING deviceId = is4387 ? &deviceId4387 : &deviceId4388;
+    PCUNICODE_STRING description = is4387 ? &description4387 : &description4388;
     PWDFDEVICE_INIT childInit;
     WDF_IO_QUEUE_CONFIG queueConfig;
     WDF_PNPPOWER_EVENT_CALLBACKS childCallbacks;
@@ -6778,11 +7002,11 @@ AppleBcmBtCreateChild(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     }
     WdfDeviceInitSetDeviceType(childInit, FILE_DEVICE_BUS_EXTENDER);
     step = AppleBcmBtChildStepDeviceId;
-    status = WdfPdoInitAssignDeviceID(childInit, &deviceId);
+    status = WdfPdoInitAssignDeviceID(childInit, deviceId);
     if (!NT_SUCCESS(status))
         goto Fail;
     step = AppleBcmBtChildStepHardwareId;
-    status = WdfPdoInitAddHardwareID(childInit, &deviceId);
+    status = WdfPdoInitAddHardwareID(childInit, deviceId);
     if (!NT_SUCCESS(status))
         goto Fail;
     /*
@@ -6808,7 +7032,7 @@ AppleBcmBtCreateChild(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     if (!NT_SUCCESS(status))
         goto Fail;
     step = AppleBcmBtChildStepDeviceText;
-    status = WdfPdoInitAddDeviceText(childInit, &description, &location, 0x409);
+    status = WdfPdoInitAddDeviceText(childInit, description, &location, 0x409);
     if (!NT_SUCCESS(status))
         goto Fail;
     WdfPdoInitSetDefaultLocale(childInit, 0x409);

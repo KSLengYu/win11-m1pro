@@ -57,6 +57,7 @@ static const GUID AppleBcmDartClientInterfaceGuid =
 #define APPLE_BCM_DART_MSI_L1_INDEX          127u
 #define APPLE_BCM_DART_MSI_L2_INDEX          2047u
 
+#define DART_T8020_PARAMS1                   0x00u
 #define DART_T8020_STREAM_COMMAND            0x20u
 #define DART_T8020_STREAM_COMMAND_BUSY       (1u << 2)
 #define DART_T8020_STREAM_COMMAND_INVALIDATE (1u << 20)
@@ -80,6 +81,20 @@ static BOOLEAN
 AppleBcmDartT8020InvalidateTlb(PUCHAR DartMmio, ULONG Sid, PCSTR LogPrefix)
 {
     ULONG iter;
+
+    for (iter = 0; iter < 1000u; iter++) {
+        if ((READ_REGISTER_ULONG((PULONG)(DartMmio + DART_T8020_STREAM_COMMAND)) &
+             DART_T8020_STREAM_COMMAND_BUSY) == 0)
+            break;
+        KeStallExecutionProcessor(1);
+    }
+    if (iter == 1000u) {
+        DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
+                  "direct dart,t8020 STREAM_COMMAND busy before sid=%lu "
+                  "invalidate\n",
+                  Sid);
+        return FALSE;
+    }
 
     WRITE_REGISTER_ULONG((PULONG)(DartMmio + DART_T8020_STREAM_SELECT),
                          1u << Sid);
@@ -208,6 +223,18 @@ AppleBcmDartDirectMapArena(PAPPLE_BCM_DART_CLIENT Client,
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
+    if (pteFormat == (uint32_t)APPLE_BCM_DART_BYPASS_PTE_T6000) {
+        ULONG params1 =
+            READ_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_PARAMS1));
+        if (sid >= 16u || ((params1 >> 24) & 0xfu) != 14u) {
+            DARTC_LOG(LogPrefix, DPFLTR_ERROR_LEVEL,
+                      "direct dart,t6000 rejected (sid=%lu params1=0x%08lx)\n",
+                      sid, params1);
+            MmUnmapIoSpace(dartMmio, APPLE_DART_APCIE0_SIZE);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    }
+
     lowest.QuadPart = 0;
     highest.QuadPart = (LONGLONG)(paLimit - 1u);
     boundary.QuadPart = 0;
@@ -255,8 +282,16 @@ AppleBcmDartDirectMapArena(PAPPLE_BCM_DART_CLIENT Client,
     KeMemoryBarrier();
 
     err = READ_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_ERROR));
-    if (err != 0)
-        WRITE_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_ERROR), err);
+    if (err != 0) {
+        if (sid == 1u) {
+            WRITE_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_ERROR), err);
+        } else {
+            DARTC_LOG(LogPrefix, DPFLTR_WARNING_LEVEL,
+                      "direct dart-apcie0 error register non-zero before "
+                      "sid=%lu map (error=0x%08lx); leaving intact\n",
+                      sid, err);
+        }
+    }
 
     WRITE_REGISTER_ULONG((PULONG)(dartMmio + DART_T8020_TCR_OFF + 4u * sid), 0);
     ttbr0 = DART_T8020_TTBR_VALID |

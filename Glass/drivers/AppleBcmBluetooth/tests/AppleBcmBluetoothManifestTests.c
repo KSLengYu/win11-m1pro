@@ -604,6 +604,34 @@ TestNormalizeNullSafety(void)
     assert(AppleBcmBtNormalizePackageDirectory(NULL, 0, NULL) == 0);
 }
 
+static void
+TestParseManifestAcceptsBcm4387AndMatchesPciId(void)
+{
+    static char buffer[4096];
+    char *marker;
+    APPLE_BCM_BT_MANIFEST manifest4388;
+    APPLE_BCM_BT_MANIFEST manifest4387;
+
+    assert(AppleBcmBtParseManifest(SampleManifestJson(),
+                                   strlen(SampleManifestJson()),
+                                   &manifest4388));
+    assert(strcmp(manifest4388.PciBluetooth, "14e4:5f72") == 0);
+    assert(AppleBcmBtManifestMatchesPciDeviceId(&manifest4388, 0x5f72u));
+    assert(!AppleBcmBtManifestMatchesPciDeviceId(&manifest4388, 0x5f71u));
+    assert(!AppleBcmBtManifestMatchesPciDeviceId(&manifest4388, 0x0000u));
+
+    strncpy(buffer, SampleManifestJson(), sizeof(buffer) - 1);
+    buffer[sizeof(buffer) - 1] = '\0';
+    marker = strstr(buffer, "14e4:5f72");
+    assert(marker != NULL);
+    memcpy(marker, "14e4:5f71", 9);
+    assert(AppleBcmBtParseManifest(buffer, strlen(buffer), &manifest4387));
+    assert(strcmp(manifest4387.PciBluetooth, "14e4:5f71") == 0);
+    assert(AppleBcmBtManifestMatchesPciDeviceId(&manifest4387, 0x5f71u));
+    assert(!AppleBcmBtManifestMatchesPciDeviceId(&manifest4387, 0x5f72u));
+    assert(!AppleBcmBtManifestMatchesPciDeviceId(NULL, 0x5f71u));
+}
+
 int
 main(void)
 {
@@ -613,6 +641,7 @@ main(void)
     TestSha256HexEqualRejectsBadInput();
     TestVerifyBlobSha256();
     TestParseManifestValid();
+    TestParseManifestAcceptsBcm4387AndMatchesPciId();
     TestParseManifestRejectsWrongSchemaVersion();
     TestParseManifestRejectsWrongPci();
     TestParseManifestRejectsMissingRole();

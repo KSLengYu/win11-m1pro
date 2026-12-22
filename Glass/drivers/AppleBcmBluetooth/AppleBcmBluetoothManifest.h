@@ -49,6 +49,7 @@
 #define APPLE_BCM_BT_MANIFEST_OTP_MAX 16u
 
 #define APPLE_BCM_BT_MANIFEST_EXPECTED_PCI "14e4:5f72"
+#define APPLE_BCM_BT_MANIFEST_EXPECTED_PCI_4387 "14e4:5f71"
 
 void AppleBcmBtSha256(const uint8_t *Data, size_t Length,
                       uint8_t Digest[APPLE_BCM_BT_SHA256_DIGEST_SIZE]);
@@ -68,6 +69,7 @@ typedef struct _APPLE_BCM_BT_MANIFEST {
     APPLE_BCM_BT_MANIFEST_ENTRY Ptb;
     APPLE_BCM_BT_MANIFEST_ENTRY BeamformingCalibration;
     APPLE_BCM_BT_MANIFEST_ENTRY Calibration;
+    char PciBluetooth[16];
     char OtpStepping[APPLE_BCM_BT_MANIFEST_OTP_MAX];
     char OtpVendor[APPLE_BCM_BT_MANIFEST_OTP_MAX];
 } APPLE_BCM_BT_MANIFEST;
@@ -221,5 +223,12 @@ size_t AppleBcmBtNormalizePackageDirectory(uint16_t *Path, size_t Length,
 int AppleBcmBtManifestMatchesOtp(const APPLE_BCM_BT_MANIFEST *Manifest,
                                  const char *LiveStepping,
                                  const char *LiveVendor);
+
+/*
+ * Returns 1 iff Manifest->PciBluetooth matches PciDeviceId (0x5f72 <->
+ * "14e4:5f72", 0x5f71 <-> "14e4:5f71"). Fails closed for anything else.
+ */
+int AppleBcmBtManifestMatchesPciDeviceId(const APPLE_BCM_BT_MANIFEST *Manifest,
+                                         uint16_t PciDeviceId);
 
 #endif

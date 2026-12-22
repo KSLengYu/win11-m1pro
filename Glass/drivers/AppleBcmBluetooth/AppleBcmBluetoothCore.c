@@ -278,13 +278,16 @@ AppleBcmBtPlanBar2Access(uint32_t MappedLength, uint32_t Bar2Offset,
 }
 
 /*
- * hci_bcm4377.c bcm4377_hw_variants[BCM4388] (:2503-2516) and
- * bcm4377_devid_table (:2525-2531). Only the fields this driver actually uses
- * are carried; see the header for why BCM4387 has no entry.
+ * hci_bcm4377.c bcm4377_hw_variants[BCM4387/BCM4388] and bcm4377_devid_table.
+ * Only the fields this driver actually uses are carried.
  */
 static const APPLE_BCM_BT_VARIANT AppleBcmBtVariantTable[] = {
     { APPLE_BCM4388_BT_DEVICE_ID, /* ChipId */ 0x4388u,
-      /* OtpOffset */ 0x415cu, /* Bar2Offset */ 0x200000u },
+      /* OtpOffset */ 0x415cu, /* Bar2Offset */ 0x200000u,
+      /* ClearSubsystemCtrlBit19 */ 0u },
+    { APPLE_BCM4387_BT_DEVICE_ID, /* ChipId */ 0x4387u,
+      /* OtpOffset */ 0x413cu, /* Bar2Offset */ 0u,
+      /* ClearSubsystemCtrlBit19 */ 1u },
 };
 
 const APPLE_BCM_BT_VARIANT *
@@ -314,9 +317,9 @@ AppleBcmBtSteppingFromChipId(uint32_t ChipCommonId, char *SteppingLetter)
     uint32_t chip = ChipCommonId & 0x0000ffffu;
     uint32_t revision = (ChipCommonId & 0x000f0000u) >> 16;
 
-    if (SteppingLetter == NULL || chip != 0x4388u)
+    if (SteppingLetter == NULL || (chip != 0x4388u && chip != 0x4387u))
         return 0;
-    *SteppingLetter = revision >= 4u ? 'C' : 'B';
+    *SteppingLetter = (chip == 0x4387u || revision >= 4u) ? 'C' : 'B';
     return 1;
 }
 
@@ -353,12 +356,41 @@ AppleBcmBt4388GetConfigWindows(APPLE_BCM_BT_CONFIG_WINDOWS *Windows)
 }
 
 uint32_t
+AppleBcmBtApplySubsystemControl(uint32_t CurrentValue, int ClearBit19)
+{
+    uint32_t value = CurrentValue | (1u << 16);
+
+    if (ClearBit19 != 0)
+        value &= ~(1u << 19);
+    return value;
+}
+
+uint32_t
 AppleBcmBt4388ApplySubsystemControl(uint32_t CurrentValue)
 {
     /* bcm4377_init_cfg(): BCM4388's hw->clear_pciecfg_subsystem_ctrl_bit19
      * is false (only BCM4387 sets it), so bit 19 must be left untouched
      * here; only bit 16 is unconditionally set for every variant. */
-    return CurrentValue | (1u << 16);
+    return AppleBcmBtApplySubsystemControl(CurrentValue, 0);
+}
+
+int
+AppleBcmBtUseBeamformingCalibration(uint16_t ChipId, const char *Stepping)
+{
+    char c0;
+    char c1;
+
+    if (ChipId == 0x4388u)
+        return 1;
+    if (ChipId == 0x4387u) {
+        if (Stepping == NULL || Stepping[0] == '\0' || Stepping[1] == '\0' ||
+            Stepping[2] != '\0')
+            return 0;
+        c0 = (char)(Stepping[0] & ~0x20);
+        c1 = Stepping[1];
+        return (c0 == 'C' && c1 == '2') ? 1 : 0;
+    }
+    return 0;
 }
 
 int

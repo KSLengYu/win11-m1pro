@@ -57,6 +57,8 @@ flags=(
     /clang:-Wno-microsoft-anon-tag
     /clang:-Wno-unused-but-set-variable
     /clang:-Wno-switch
+    /clang:-Wno-void-pointer-to-int-cast
+    /clang:-Wno-int-to-void-pointer-cast
     /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
     /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33
     /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00

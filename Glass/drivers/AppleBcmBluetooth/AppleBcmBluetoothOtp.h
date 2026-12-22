@@ -25,7 +25,8 @@
 #define APPLE_BCM_BT_OTP_VENDOR_HEADER    0x00000008u
 #define APPLE_BCM_BT_OTP_MAX_PARAM_LEN    16u
 
-/* BCM4388 offset within BAR0; see hci_bcm4377.c bcm4377_hw_variants[BCM4388]. */
+/* BCM4387/BCM4388 offsets within BAR0; see hci_bcm4377.c bcm4377_hw_variants. */
+#define APPLE_BCM_BT_4387_OTP_OFFSET      0x413cu
 #define APPLE_BCM_BT_4388_OTP_OFFSET      0x415cu
 
 #define APPLE_BCM_BT_BOARD_TYPE           "apple,tokara"

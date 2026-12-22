@@ -407,10 +407,11 @@ int AppleBcmBtPlanBar2Access(uint32_t MappedLength, uint32_t Bar2Offset,
  * NULL makes the driver stop with a named telemetry code instead.
  * ------------------------------------------------------------------ */
 typedef struct _APPLE_BCM_BT_VARIANT {
-    uint16_t PciDeviceId;   /* PCI device id, from bcm4377_devid_table */
-    uint16_t ChipId;        /* bcm4377_hw.id -- NOT the PCI device id */
-    uint32_t OtpOffset;     /* bcm4377_hw.otp_offset, an offset within BAR0 */
-    uint32_t Bar2Offset;    /* bcm4377_hw.bar2_offset */
+    uint16_t PciDeviceId;            /* PCI device id, from bcm4377_devid_table */
+    uint16_t ChipId;                 /* bcm4377_hw.id -- NOT the PCI device id */
+    uint32_t OtpOffset;              /* bcm4377_hw.otp_offset, offset within BAR0 */
+    uint32_t Bar2Offset;             /* bcm4377_hw.bar2_offset */
+    uint8_t ClearSubsystemCtrlBit19; /* BCM4387 erratum workaround */
 } APPLE_BCM_BT_VARIANT;
 
 /* Returns NULL for any device id this driver has no measured constants for. */
@@ -504,9 +505,16 @@ uint8_t AppleBcmBtClassifyStartPath(uint32_t WindowMask, uint32_t Bootstage,
                                     uint32_t RtiStatus);
 /* A stable, decoder-free name for a start path. Never NULL. */
 const char *AppleBcmBtStartPathName(uint8_t Path);
+/* Applies the read-modify-write rule to the raw offset-0x88
+ * subsystem-control dword: set bit 16, and clear bit 19 when ClearBit19 is
+ * nonzero (BCM4387 erratum). */
+uint32_t AppleBcmBtApplySubsystemControl(uint32_t CurrentValue, int ClearBit19);
 /* Applies BCM4388's read-modify-write rule to the raw offset-0x88
  * subsystem-control dword: set bit 16, leave bit 19 untouched. */
 uint32_t AppleBcmBt4388ApplySubsystemControl(uint32_t CurrentValue);
+/* Returns 1 if the chip/stepping uses bluetooth_taurus_bf_calibration
+ * (BCM4388 always; BCM4387 only on stepping "c2", case-insensitive). */
+int AppleBcmBtUseBeamformingCalibration(uint16_t ChipId, const char *Stepping);
 
 /* Type-0 header fields this module reads. */
 #define APPLE_BCM_BT_CFG_VENDOR_DEVICE       0x00u

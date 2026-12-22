@@ -216,6 +216,7 @@ TestBcm4388VariantCarriesTheMeasuredConstants(void)
     assert(variant->ChipId == 0x4388u);
     assert(variant->OtpOffset == 0x415cu);
     assert(variant->Bar2Offset == 0x200000u);
+    assert(variant->ClearSubsystemCtrlBit19 == 0u);
 
     /* The chip id is what the BD_ADDR placeholder test needs -- NOT the PCI
      * device id. bcm4377_is_valid_bdaddr() compares against hw->id, so a
@@ -239,50 +240,55 @@ TestBcm4388VariantCarriesTheMeasuredConstants(void)
                                     TEST_BAR2_RTI_WINDOW_SIZE, 4u, NULL));
 }
 
-/*
- * BCM4387 is bound by the INF and must be REFUSED, not silently given
- * BCM4388's numbers.
- *
- * The test also proves why: 4387's own constants (hci_bcm4377.c
- * bcm4377_hw_variants[BCM4387], .otp_offset = 0x413c, no .bar2_offset) differ
- * from 4388's in exactly the two places that decide where an MMIO access
- * lands.
- */
+static void
+TestBcm4387VariantCarriesTheMeasuredConstants(void)
+{
+    const APPLE_BCM_BT_VARIANT *variant =
+        AppleBcmBtGetVariant(APPLE_BCM4387_BT_DEVICE_ID);
+    uint32_t effective = 0;
+
+    assert(variant != NULL);
+    /* hci_bcm4377.c bcm4377_hw_variants[BCM4387]: .id = 0x4387,
+     * .otp_offset = 0x413c, no .bar2_offset,
+     * .clear_pciecfg_subsystem_ctrl_bit19 = true. */
+    assert(variant->ChipId == 0x4387u);
+    assert(variant->OtpOffset == APPLE_BCM_BT_4387_OTP_OFFSET);
+    assert(variant->OtpOffset == 0x413cu);
+    assert(variant->Bar2Offset == 0u);
+    assert(variant->ClearSubsystemCtrlBit19 == 1u);
+
+    /* Placeholder BD_ADDR keys off hw->id (0x4387), not PCI id (0x5f71). */
+    {
+        const uint8_t placeholder[6] = { 0x93, 0x76, 0x00, 0x11, 0x87, 0x43 };
+
+        assert(AppleBcmBtIsPlaceholderBdAddr(placeholder, variant->ChipId));
+        assert(!AppleBcmBtIsPlaceholderBdAddr(placeholder,
+                                              APPLE_BCM4387_BT_DEVICE_ID));
+    }
+
+    assert(AppleBcmBtPlanBarAccess(TEST_BAR0_LEN_PCIBUSDXE, variant->OtpOffset,
+                                   APPLE_BCM_BT_OTP_SIZE));
+    assert(AppleBcmBtPlanBar2Access(TEST_BAR2_LEN_REAL, variant->Bar2Offset,
+                                    TEST_BAR2_BOOTSTAGE, 4u, &effective));
+    assert(effective == 0x200454u);
+    assert(AppleBcmBtValidateBarCoverage(0x423cu,
+                                         variant->Bar2Offset + 0x2004a0u,
+                                         variant->Bar2Offset));
+    assert(AppleBcmBtPlanBar2Access(0x201000u, variant->Bar2Offset,
+                                    TEST_BAR2_BOOTSTAGE, 4u, NULL));
+    assert(!AppleBcmBtPlanBar2Access(0x201000u, 0x200000u,
+                                     TEST_BAR2_BOOTSTAGE, 4u, NULL));
+}
+
 static void
 TestUnsupportedVariantsFailClosed(void)
 {
-    const uint32_t bcm4387OtpOffset = 0x413cu; /* hci_bcm4377.c:2494 */
-    const uint32_t bcm4387Bar2Offset = 0u;     /* absent from the 4387 entry */
-
-    assert(AppleBcmBtGetVariant(APPLE_BCM4387_BT_DEVICE_ID) == NULL);
     assert(AppleBcmBtGetVariant(0x0000u) == NULL);
     assert(AppleBcmBtGetVariant(0xffffu) == NULL);
-    /* Wi-Fi function ids are not Bluetooth variants either. */
+    /* Wi-Fi function ids and other BT parts are not supported here. */
+    assert(AppleBcmBtGetVariant(0x4433u) == NULL);
     assert(AppleBcmBtGetVariant(0x4434u) == NULL);
-
-    /* The two constants really do differ, so "close enough" was never true. */
-    assert(bcm4387OtpOffset != APPLE_BCM_BT_4388_OTP_OFFSET);
-    assert(bcm4387Bar2Offset != 0x200000u);
-    /* Running BCM4388's BAR2 offset on a 4387 addresses 0x400454 where the
-     * register is at 0x200454 -- 2 MiB of wrong, and outside the aperture
-     * entirely if 4387's BAR2 is the same 4 MiB the offsets suggest. */
-    {
-        uint32_t wrong = 0;
-        uint32_t right = 0;
-
-        assert(AppleBcmBtPlanBar2Access(0x1000000u, 0x200000u,
-                                        TEST_BAR2_BOOTSTAGE, 4u, &wrong));
-        assert(AppleBcmBtPlanBar2Access(0x1000000u, bcm4387Bar2Offset,
-                                        TEST_BAR2_BOOTSTAGE, 4u, &right));
-        assert(wrong != right);
-        assert(wrong - right == 0x200000u);
-        /* And on an aperture sized for the 4387 layout, the 4388 sum is
-         * refused rather than issued -- fail closed, exactly as intended. */
-        assert(!AppleBcmBtPlanBar2Access(0x201000u, 0x200000u,
-                                         TEST_BAR2_BOOTSTAGE, 4u, NULL));
-        assert(AppleBcmBtPlanBar2Access(0x201000u, bcm4387Bar2Offset,
-                                        TEST_BAR2_BOOTSTAGE, 4u, NULL));
-    }
+    assert(AppleBcmBtGetVariant(0x5f69u) == NULL);
 }
 
 /*
@@ -335,6 +341,7 @@ main(void)
     TestBar2SumMatchesTheReferenceDriver();
     TestVariantIsIdentifiedFromConfigurationSpace();
     TestBcm4388VariantCarriesTheMeasuredConstants();
+    TestBcm4387VariantCarriesTheMeasuredConstants();
     TestUnsupportedVariantsFailClosed();
     TestCoverageGateAndPerAccessPlannerAgree();
     printf("AppleBcmBluetoothBarAccessTests: all tests passed\n");

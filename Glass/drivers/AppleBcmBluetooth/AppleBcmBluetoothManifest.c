@@ -639,8 +639,12 @@ AppleBcmBtParseManifestEx(const char *Json, size_t Length,
     if (keyEnd == (size_t)-1 ||
         !AppleBcmBtExtractStringValue(Json, Length, keyEnd, pciBluetooth,
                                       sizeof(pciBluetooth)) ||
-        strcmp(pciBluetooth, APPLE_BCM_BT_MANIFEST_EXPECTED_PCI) != 0)
+        (strcmp(pciBluetooth, APPLE_BCM_BT_MANIFEST_EXPECTED_PCI) != 0 &&
+         strcmp(pciBluetooth, APPLE_BCM_BT_MANIFEST_EXPECTED_PCI_4387) != 0))
         return 0;
+    if (strlen(pciBluetooth) >= sizeof(Manifest->PciBluetooth))
+        return 0;
+    memcpy(Manifest->PciBluetooth, pciBluetooth, strlen(pciBluetooth) + 1u);
 
     Reject->Reason = (uint8_t)AppleBcmBtManifestRejectOtpStepping;
     keyEnd = AppleBcmBtFindKey(Json, Length, 0, "bluetooth_stepping");
@@ -717,4 +721,23 @@ AppleBcmBtManifestMatchesOtp(const APPLE_BCM_BT_MANIFEST *Manifest,
     if (!AppleBcmBtAsciiEqualCaseInsensitive(Manifest->OtpVendor, LiveVendor))
         return 0;
     return 1;
+}
+
+int
+AppleBcmBtManifestMatchesPciDeviceId(const APPLE_BCM_BT_MANIFEST *Manifest,
+                                     uint16_t PciDeviceId)
+{
+    if (Manifest == NULL)
+        return 0;
+    if (PciDeviceId == 0x5f72u)
+        return strcmp(Manifest->PciBluetooth,
+                      APPLE_BCM_BT_MANIFEST_EXPECTED_PCI) == 0
+                   ? 1
+                   : 0;
+    if (PciDeviceId == 0x5f71u)
+        return strcmp(Manifest->PciBluetooth,
+                      APPLE_BCM_BT_MANIFEST_EXPECTED_PCI_4387) == 0
+                   ? 1
+                   : 0;
+    return 0;
 }

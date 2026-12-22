@@ -163,8 +163,9 @@ TestSteppingFromChipId(void)
     assert(AppleBcmBtSteppingFromChipId(0x10004388u, &letter) && letter == 'B');
     assert(AppleBcmBtSteppingFromChipId(0x100f4388u, &letter) && letter == 'C');
 
-    /* A different chip must not be decoded as a 4388 stepping. */
-    assert(!AppleBcmBtSteppingFromChipId(0x10044387u, &letter));
+    /* BCM4387 also decodes as stepping class 'C'; unrelated chips fail closed. */
+    assert(AppleBcmBtSteppingFromChipId(0x10044387u, &letter) && letter == 'C');
+    assert(!AppleBcmBtSteppingFromChipId(0x10044378u, &letter));
     assert(!AppleBcmBtSteppingFromChipId(0x00000000u, &letter));
     assert(!AppleBcmBtSteppingFromChipId(0x10044388u, NULL));
 }

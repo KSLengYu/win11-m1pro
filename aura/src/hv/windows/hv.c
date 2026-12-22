@@ -2166,6 +2166,44 @@ static bool hv_windows_j313_gpu_handoff(u64 mem_top, struct hv_j313_gpu_regions 
  * or above orig_top) into Stage-2 for standalone Mu boots so AppleAgxWddm can
  * access uat_ttbs, uat_pagetables, uat_handoff, and related regions.
  */
+static int hv_j316s_map_non_tz_ram(u64 start, u64 end)
+{
+    u64 cur = ALIGN_DOWN(start, SZ_16K);
+    u64 lim = ALIGN_UP(end, SZ_16K);
+    while (cur < lim) {
+        u64 next_cut = lim;
+        u64 skip_to = lim;
+        bool skipped = false;
+        for (size_t i = 0; i < mcc_carveout_count; i++) {
+            u64 cb = ALIGN_DOWN(mcc_carveouts[i].base, SZ_16K);
+            u64 ce = ALIGN_UP(mcc_carveouts[i].base + mcc_carveouts[i].size, SZ_16K);
+            if (!mcc_carveouts[i].size || ce <= cur || cb >= lim)
+                continue;
+            if (cb <= cur) {
+                if (ce > cur)
+                    cur = ce;
+                skipped = true;
+                break;
+            }
+            if (cb < next_cut) {
+                next_cut = cb;
+                skip_to = ce;
+            }
+        }
+        if (skipped)
+            continue;
+        if (next_cut > cur) {
+            if (hv_map_hw(cur, cur, next_cut - cur) < 0) {
+                printf("HV: J316s fullram: failed to map [0x%lx, 0x%lx)\n", cur, next_cut);
+                return -1;
+            }
+            printf("HV: J316s fullram: mapped [0x%lx, 0x%lx)\n", cur, next_cut);
+            cur = skip_to;
+        }
+    }
+    return 0;
+}
+
 static int hv_j316s_map_gpu_carveouts(u64 mem_top)
 {
     static const char *const names[] = {
@@ -2522,7 +2560,30 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         standalone_mu_active = false;
         return -1;
     }
-    if (t6000_gpu_handoff && t6000_gpu_orig_top > mem_top) {
+    if (chip_id == T6000 && board_id == J316S_BOARD_ID) {
+        /* Match tethered hv/__init__.py: map RAM-LOW and all non-TZ RAM-HIGH above
+         * mem_top RW (including video.base, DCP/IOMFB buffers, and display DART tables),
+         * while keeping Aura's [cur_boot_args.phys_base, guest_phys_base) and all TZ
+         * carveouts strictly unmapped. */
+        if (ram_base && cur_boot_args.phys_base > ram_base) {
+            if (hv_j316s_map_non_tz_ram(ram_base, cur_boot_args.phys_base) < 0) {
+                printf("HV: J316s fullram: failed to map RAM-LOW\n");
+                standalone_mu_active = false;
+                return -1;
+            }
+        }
+        if (ram_base && mem_size_actual && ram_base <= UINT64_MAX - mem_size_actual &&
+            ram_base + mem_size_actual > mem_top) {
+            if (hv_j316s_map_non_tz_ram(mem_top, ram_base + mem_size_actual) < 0) {
+                printf("HV: J316s fullram: failed to map RAM-HIGH\n");
+                standalone_mu_active = false;
+                return -1;
+            }
+        }
+        (void)hv_j316s_map_gpu_carveouts;
+        (void)t6000_gpu_handoff;
+        (void)t6000_gpu_orig_top;
+    } else if (t6000_gpu_handoff && t6000_gpu_orig_top > mem_top) {
         if (hv_map_hw(mem_top, mem_top, t6000_gpu_orig_top - mem_top) < 0) {
             printf("HV: failed to map J316s GPU AGBP+AGG1 [0x%lx, 0x%lx)\n", mem_top,
                    t6000_gpu_orig_top);

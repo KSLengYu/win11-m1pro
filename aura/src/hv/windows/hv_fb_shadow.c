@@ -362,6 +362,9 @@ static u64 hv_fb_hidden_rows(const struct boot_args *gba)
  * the roots. Validate the whole set before creating any stage-2 mappings. */
 static bool hv_fb_map_display_tables(const struct boot_args *gba)
 {
+    if (chip_id == T6000 && board_id == 0x0a)
+        return true;
+
     struct {
         const char *path;
         u32 sid;

@@ -37,6 +37,15 @@ static PVOID AppleMcaJackBus(PNTASI_MCA_ADAPTER Adapter)
     return Adapter->Mapped[NTASI_MCA_RES_I2C2];
 }
 
+static ULONG AppleMcaJackResetPin(PNTASI_MCA_ADAPTER Adapter)
+{
+    if (Adapter->IsT6000) {
+        return NTASI_MCA_T6000_GPIO_NUB_JACK_RESET;
+    }
+    return Adapter->IsT6030 ? NTASI_MCA_T6030_GPIO_NUB_JACK_RESET
+                            : NTASI_MCA_GPIO_NUB_JACK_RESET;
+}
+
 static NTSTATUS AppleMcaJackRunScript(PNTASI_MCA_ADAPTER Adapter,
                                       const struct ntasi_cs42l84_write *writes,
                                       size_t count)
@@ -95,9 +104,22 @@ static NTSTATUS AppleMcaJackReadDeviceId(PNTASI_MCA_ADAPTER Adapter, ULONG *OutI
     }
 
     for (attempt = 0; attempt < NTASI_MCA_JACK_I2C_RETRIES; attempt++) {
-        status = AppleMcaI2cReadReg16(bus, NTASI_CS42L84_I2C_ADDRESS,
-                                      NTASI_CS42L84_REG_DEVID, bytes,
-                                      RTL_NUMBER_OF(bytes));
+        if (Adapter->IsT6000) {
+            ULONG i;
+
+            for (i = 0; i < RTL_NUMBER_OF(bytes); i++) {
+                status = AppleMcaI2cReadReg16(bus, NTASI_CS42L84_I2C_ADDRESS,
+                                              (USHORT)(NTASI_CS42L84_REG_DEVID + i),
+                                              &bytes[i], 1u);
+                if (!NT_SUCCESS(status)) {
+                    break;
+                }
+            }
+        } else {
+            status = AppleMcaI2cReadReg16(bus, NTASI_CS42L84_I2C_ADDRESS,
+                                          NTASI_CS42L84_REG_DEVID, bytes,
+                                          RTL_NUMBER_OF(bytes));
+        }
         if (NT_SUCCESS(status)) {
             break;
         }
@@ -284,6 +306,7 @@ NTSTATUS AppleMcaJackStart(PNTASI_MCA_ADAPTER Adapter)
      * speaker path raises. */
     status = AppleMcaPmgrRaise(
         Adapter,
+        Adapter->IsT6000 ? NTASI_MCA_T6000_PS_I2C2 :
         Adapter->IsT6030 ? NTASI_MCA_T6030_PS_I2C2 : NTASI_MCA_PS_I2C2);
     if (!NT_SUCCESS(status)) {
         Adapter->Telemetry.JackStatus = status;
@@ -295,6 +318,9 @@ NTSTATUS AppleMcaJackStart(PNTASI_MCA_ADAPTER Adapter)
         Adapter->Telemetry.JackStatus = STATUS_DEVICE_NOT_READY;
         return STATUS_DEVICE_NOT_READY;
     }
+    if (Adapter->IsT6000) {
+        AppleMcaI2cInitializeBus(bus);
+    }
 
     /*
      * Release reset.  The line is active-low in the sense that the driver holds
@@ -302,8 +328,7 @@ NTSTATUS AppleMcaJackStart(PNTASI_MCA_ADAPTER Adapter)
      * then waits CS42L84_BOOT_TIME_US before the first transfer.
      */
     {
-        ULONG jack_reset_pin = Adapter->IsT6030 ? NTASI_MCA_T6030_GPIO_NUB_JACK_RESET
-                                                : NTASI_MCA_GPIO_NUB_JACK_RESET;
+        ULONG jack_reset_pin = AppleMcaJackResetPin(Adapter);
 
         status = AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
                                          jack_reset_pin, FALSE);
@@ -391,11 +416,8 @@ VOID AppleMcaJackStop(PNTASI_MCA_ADAPTER Adapter)
     }
 
     /* Hold the codec in reset again. */
-    (VOID)AppleMcaGpioSetOutputOn(
-        Adapter, NTASI_MCA_RES_GPIO_NUB,
-        Adapter->IsT6030 ? NTASI_MCA_T6030_GPIO_NUB_JACK_RESET
-                         : NTASI_MCA_GPIO_NUB_JACK_RESET,
-        FALSE);
+    (VOID)AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_NUB,
+                                  AppleMcaJackResetPin(Adapter), FALSE);
 
     Adapter->JackReady = FALSE;
     Adapter->JackHeadsetType = NTASI_CS42L84_HS_NONE;

@@ -187,6 +187,35 @@ static VOID AppleMcaFillCaptureReport(PNTASI_MCA_ADAPTER Adapter,
 
 /* --------------------------------------------------------- resource setup */
 
+/* J316s (T6000) _CRS carries the nine exclusive windows only; PMGR and both
+ * GPIO words are shared with KBL0/SPI3 and mapped privately after validating
+ * the ACPI _DSD SoC identifier. */
+static const struct {
+    ULONGLONG Base;
+    ULONG Length;
+    ULONG Slot;
+} AppleMcaT6000Resources[] = {
+    { 0x39B600000ULL, 0x10000u, NTASI_MCA_RES_MCA_CLUSTERS },
+    { 0x39B500000ULL, 0x20000u, NTASI_MCA_RES_MCA_SWITCH },
+    { 0x39B400000ULL, 0x34000u, NTASI_MCA_RES_ADMAC },
+    { 0x28E03C000ULL, 0x14000u, NTASI_MCA_RES_NCO },
+    { 0x39B044000ULL, 0x4000u,  NTASI_MCA_RES_I2C1 },
+    { 0x39B04C000ULL, 0x4000u,  NTASI_MCA_RES_I2C3 },
+    { 0x28E038098ULL, 0x18u,    NTASI_MCA_RES_CLK_MUX },
+    { 0x39B048000ULL, 0x4000u,  NTASI_MCA_RES_I2C2 },
+    { 0x39B004000ULL, NTASI_MCA_T6000_DART_BANKS * NTASI_MCA_T6000_DART_STRIDE,
+      NTASI_MCA_RES_SIO_DART },
+};
+
+static const struct {
+    ULONGLONG Base;
+    ULONG Pin;
+    ULONG Slot;
+} AppleMcaT6000SharedPins[] = {
+    { NTASI_MCA_T6000_AP_GPIO_BASE,  NTASI_MCA_T6000_GPIO_SPEAKER_SDZ,    NTASI_MCA_RES_GPIO_AP },
+    { NTASI_MCA_T6000_NUB_GPIO_BASE, NTASI_MCA_T6000_GPIO_NUB_JACK_RESET, NTASI_MCA_RES_GPIO_NUB },
+};
+
 static NTSTATUS AppleMcaMapResources(PNTASI_MCA_ADAPTER Adapter,
                                      WDFCMRESLIST ResourcesTranslated)
 {
@@ -197,36 +226,87 @@ static NTSTATUS AppleMcaMapResources(PNTASI_MCA_ADAPTER Adapter,
     Adapter->HardwareResourcesReady = FALSE;
     Adapter->PmgrResourceShared = FALSE;
     Adapter->GpioResourceShared = FALSE;
+    Adapter->IsT6000 = (Adapter->AcpiSocId == NTASI_MCA_T6000_SOC) ? TRUE : FALSE;
 
     for (i = 0; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
             WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        ULONG logicalIndex = memIndex;
 
         if (desc == NULL)
             continue;
         if (desc->Type != CmResourceTypeMemory && desc->Type != CmResourceTypeMemoryLarge)
             continue;
-        if (memIndex >= NTASI_MCA_RES_MAX)
-            break;
+        if (Adapter->IsT6000) {
+            if (desc->Type != CmResourceTypeMemory ||
+                memIndex >= RTL_NUMBER_OF(AppleMcaT6000Resources) ||
+                (ULONGLONG)desc->u.Memory.Start.QuadPart != AppleMcaT6000Resources[memIndex].Base ||
+                desc->u.Memory.Length != AppleMcaT6000Resources[memIndex].Length) {
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            logicalIndex = AppleMcaT6000Resources[memIndex].Slot;
+        } else {
+            if (memIndex >= NTASI_MCA_RES_MAX)
+                break;
+            if (memIndex == NTASI_MCA_RES_PMGR_EAST &&
+                (ULONGLONG)desc->u.Memory.Start.QuadPart == AppleMcaT6000Resources[4].Base) {
+                /* A missing _DSD must never reinterpret J316s I2C1 as J414s PMGR. */
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+        }
 
-        Adapter->Mapped[memIndex] =
+        Adapter->Mapped[logicalIndex] =
             MmMapIoSpaceEx(desc->u.Memory.Start, desc->u.Memory.Length,
                            PAGE_NOCACHE | PAGE_READWRITE);
-        if (Adapter->Mapped[memIndex] == NULL)
+        if (Adapter->Mapped[logicalIndex] == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
 
         if (desc->Type == CmResourceTypeMemory &&
             desc->ShareDisposition == CmResourceShareShared) {
-            if (memIndex == NTASI_MCA_RES_PMGR_EAST)
+            if (logicalIndex == NTASI_MCA_RES_PMGR_EAST)
                 Adapter->PmgrResourceShared = TRUE;
-            else if (memIndex == NTASI_MCA_RES_GPIO_AP)
+            else if (logicalIndex == NTASI_MCA_RES_GPIO_AP)
                 Adapter->GpioResourceShared = TRUE;
         }
-        Adapter->MappedLength[memIndex] = desc->u.Memory.Length;
+        Adapter->MappedLength[logicalIndex] = desc->u.Memory.Length;
         memIndex++;
     }
 
     Adapter->ResourceCount = memIndex;
+
+    if (Adapter->IsT6000) {
+        PHYSICAL_ADDRESS address;
+
+        if (memIndex != RTL_NUMBER_OF(AppleMcaT6000Resources))
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+        for (i = 0; i < RTL_NUMBER_OF(AppleMcaT6000SharedPins); i++) {
+            ULONG slot = AppleMcaT6000SharedPins[i].Slot;
+
+            address.QuadPart = (LONGLONG)(AppleMcaT6000SharedPins[i].Base +
+                (ULONGLONG)AppleMcaT6000SharedPins[i].Pin * NTASI_MCA_GPIO_REG_STRIDE);
+            Adapter->Mapped[slot] = MmMapIoSpaceEx(
+                address, sizeof(ULONG), PAGE_NOCACHE | PAGE_READWRITE);
+            if (Adapter->Mapped[slot] == NULL)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            Adapter->MappedLength[slot] = sizeof(ULONG);
+        }
+        Adapter->GpioResourceShared = TRUE;
+
+        address.QuadPart = (LONGLONG)NTASI_MCA_T6000_PMGR_BASE;
+        Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST] =
+            MmMapIoSpaceEx(address, NTASI_MCA_T6000_PMGR_LENGTH,
+                           PAGE_NOCACHE | PAGE_READWRITE);
+        if (Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST] == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        Adapter->MappedLength[NTASI_MCA_RES_PMGR_EAST] = NTASI_MCA_T6000_PMGR_LENGTH;
+        Adapter->PmgrResourceShared = TRUE;
+        Adapter->PmgrWindowBaseOffset = 0u;
+
+        Adapter->CaptureResourcesPresent = TRUE;
+        Adapter->Telemetry.CaptureResourcesPresent = TRUE;
+        return STATUS_SUCCESS;
+    }
 
     if (memIndex < NTASI_MCA_RES_REQUIRED) {
         /*
@@ -389,11 +469,13 @@ static VOID AppleMcaReadRegistryRenderOptIn(PNTASI_MCA_ADAPTER Adapter)
     DECLARE_CONST_UNICODE_STRING(name, L"AllowSpeakerRender");
     DECLARE_CONST_UNICODE_STRING(audibleName, L"SpeakerAudible");
     DECLARE_CONST_UNICODE_STRING(sgRequiredName, L"SpeakerguardRequired");
+    DECLARE_CONST_UNICODE_STRING(senseUseRxbName, L"SenseUseRxb");
     NTSTATUS status;
 
     Adapter->RegistryRenderOptIn = FALSE;
     Adapter->SpeakerAudibleOptIn = FALSE;
     Adapter->SpeakerguardRequired = TRUE;
+    Adapter->SenseMode = 0u;
 
     status = WdfDeviceOpenRegistryKey(Adapter->Device, PLUGPLAY_REGKEY_DEVICE,
                                       KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
@@ -411,6 +493,10 @@ static VOID AppleMcaReadRegistryRenderOptIn(PNTASI_MCA_ADAPTER Adapter)
     value = 1;
     if (NT_SUCCESS(WdfRegistryQueryULong(key, &sgRequiredName, &value)))
         Adapter->SpeakerguardRequired = (value != 0u) ? TRUE : FALSE;
+
+    value = 0;
+    if (NT_SUCCESS(WdfRegistryQueryULong(key, &senseUseRxbName, &value)))
+        Adapter->SenseMode = (value <= 2u) ? value : 0u;
 
     WdfRegistryClose(key);
 }
@@ -457,6 +543,25 @@ static int AppleMcaAdtIdentityCallback(const char *const *path,
                                  ((ULONG)propVal[2] << 8) | (ULONG)propVal[3];
             adapter->SpeakerIdValid = TRUE;
         }
+    } else if (depth == 3u &&
+               AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+               AppleAdtStrEq(path[2], pathLen[2], "mca0") &&
+               AppleAdtStrEq(propName, 32u, "dma-channels")) {
+        ULONG *dst = NULL;
+        ULONG k;
+
+        if (AppleAdtStrEq(path[3], pathLen[3], "mca0a"))
+            dst = adapter->AdtMca0aDma;
+        else if (AppleAdtStrEq(path[3], pathLen[3], "mca0b"))
+            dst = adapter->AdtMca0bDma;
+
+        if (dst != NULL) {
+            for (k = 0; k < 4u && (k * 32u + 4u) <= propSize; k++) {
+                ULONG off = k * 32u;
+                dst[k] = (ULONG)propVal[off] | ((ULONG)propVal[off + 1u] << 8) |
+                         ((ULONG)propVal[off + 2u] << 16) | ((ULONG)propVal[off + 3u] << 24);
+            }
+        }
     }
     return 1;
 }
@@ -497,6 +602,22 @@ static VOID AppleMcaReadAdtIdentity(PNTASI_MCA_ADAPTER Adapter)
     (VOID)AppleAdtWalkProps((const uint8_t *)fullMap, fullSize,
                             AppleMcaAdtIdentityCallback, &ictx);
     MmUnmapIoSpace(fullMap, fullSize);
+
+    if (chipId == NTASI_MCA_T6000_SOC) {
+        PHYSICAL_ADDRESS gpioPa;
+        PVOID gpioMap;
+        ULONG g;
+
+        gpioPa.QuadPart = (LONGLONG)NTASI_MCA_T6000_AP_GPIO_BASE;
+        gpioMap = MmMapIoSpaceEx(gpioPa, sizeof(Adapter->GpioApSnapshot),
+                                 PAGE_READONLY | PAGE_NOCACHE);
+        if (gpioMap != NULL) {
+            for (g = 0; g < RTL_NUMBER_OF(Adapter->GpioApSnapshot); g++) {
+                Adapter->GpioApSnapshot[g] = AppleMcaRead32(gpioMap, g * 4u);
+            }
+            MmUnmapIoSpace(gpioMap, sizeof(Adapter->GpioApSnapshot));
+        }
+    }
 }
 
 /*
@@ -831,14 +952,23 @@ static NTSTATUS AppleMcaIdentifyResources(PNTASI_MCA_ADAPTER Adapter)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     AppleMcaReadAdtIdentity(Adapter);
-    Adapter->IsT8103 = (Adapter->AcpiSocId == 0x8103u ||
-                         Adapter->AdtChipId == 0x8103u || Adapter->ClusterCount == 6u)
+    if (!Adapter->IsT6000 && Adapter->AdtChipId == NTASI_MCA_T6000_SOC)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    Adapter->IsT8103 = (!Adapter->IsT6000 &&
+                        (Adapter->AcpiSocId == 0x8103u ||
+                         Adapter->AdtChipId == 0x8103u || Adapter->ClusterCount == 6u))
                            ? TRUE : FALSE;
-    Adapter->IsT6030 = (!Adapter->IsT8103 &&
+    Adapter->IsT6030 = (!Adapter->IsT6000 && !Adapter->IsT8103 &&
                          (Adapter->AcpiSocId == 0x6030u ||
                           Adapter->AdtChipId == 0x6030u))
                            ? TRUE : FALSE;
-    if (Adapter->IsT6030) {
+    if (Adapter->IsT6000) {
+        Adapter->PmgrWindowBaseOffset = 0u;
+        if (Adapter->NcoRefHz == 0u) {
+            Adapter->NcoRefHz = NTASI_MCA_NCO_REF_HZ;
+        }
+    } else if (Adapter->IsT6030) {
         if (!Adapter->PmgrWindowBaseFromAcpi)
             Adapter->PmgrWindowBaseOffset = NTASI_MCA_T6030_PMGR_WINDOW_OFFSET;
         /* Guard against older J514s SSDTs carrying the J414s 1068 MHz value;
@@ -886,6 +1016,7 @@ NTSTATUS AppleMcaEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
         status = AppleMcaIdentifyResources(adapter);
     if (!NT_SUCCESS(status)) {
         adapter->Telemetry.LastError = status;
+        AppleMcaUnmapResources(adapter);
         return status;
     }
 
@@ -990,6 +1121,12 @@ static NTSTATUS AppleMcaBringUpHardware(PNTASI_MCA_ADAPTER adapter)
     if (!NT_SUCCESS(status)) {
         adapter->Telemetry.LastError = status;
         goto fail;
+    }
+
+    if (adapter->IsT6000) {
+        AppleMcaI2cInitializeBus(adapter->Mapped[NTASI_MCA_RES_I2C1]);
+        AppleMcaI2cInitializeBus(adapter->Mapped[NTASI_MCA_RES_I2C2]);
+        AppleMcaI2cInitializeBus(adapter->Mapped[NTASI_MCA_RES_I2C3]);
     }
 
     /* Step 4: ADMAC identity proves the block is powered and mapped. */
@@ -1421,6 +1558,214 @@ VOID AppleMcaEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
 
         AppleMcaFillSafetyPosture(adapter, posture);
         written = sizeof(*posture);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_NTASI_MCA_GET_SAFETY_REPORT: {
+        PNTASI_MCA_SAFETY_IOCTL_REPORT rep = NULL;
+        ULONG i;
+
+        if (OutputLength < sizeof(*rep)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*rep),
+                                                (PVOID *)&rep, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+
+        RtlZeroMemory(rep, sizeof(*rep));
+        WdfSpinLockAcquire(adapter->HwLock);
+        rep->Version = NTASI_MCA_SAFETY_IOCTL_VERSION;
+        rep->Size = sizeof(*rep);
+        rep->Verdict = (ULONG)ntasi_spksafe_supervisor_verdict(&adapter->Safety);
+        rep->TripMask = adapter->Safety.trip_mask;
+        rep->TripSpeaker = adapter->Safety.trip_speaker;
+        rep->BaseDvc = adapter->Safety.base_dvc;
+        rep->Armed = adapter->Safety.armed ? 1u : 0u;
+        rep->Tripped = adapter->Safety.tripped ? 1u : 0u;
+        rep->OutputActive = adapter->Safety.output_active ? 1u : 0u;
+        rep->SenseProven = ntasi_spksafe_sense_proven(&adapter->Safety) ? 1u : 0u;
+        rep->BlocksSeen = adapter->Safety.blocks_seen;
+        for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT && i < NTASI_MCA_AMP_COUNT; i++) {
+            const struct ntasi_spksafe_speaker_state *s = &adapter->Safety.speakers[i];
+
+            if (s->sense_ever_live) {
+                rep->SenseEverLiveMask |= (1u << i);
+            }
+            rep->Dvc[i] = ntasi_spksafe_supervisor_dvc(&adapter->Safety, i);
+            rep->CoilMilliDegC[i] = (LONG)ntasi_fx_to_milli(s->t_coil);
+            rep->MagnetMilliDegC[i] = (LONG)ntasi_fx_to_milli(s->t_magnet);
+            rep->GainMilliDb[i] = (LONG)ntasi_fx_to_milli(s->gain_db);
+            rep->PowerMilliW[i] = (LONG)ntasi_fx_to_milli(s->last_power_w);
+            rep->MeanAbsCurrentMa[i] = (LONG)ntasi_fx_to_milli(s->last_abs_i_a);
+            rep->MeanAbsVoltageMv[i] = (LONG)ntasi_fx_to_milli(s->last_abs_v_v);
+            rep->QuietBlocks[i] = s->quiet_blocks;
+        }
+        WdfSpinLockRelease(adapter->HwLock);
+        written = sizeof(*rep);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_NTASI_MCA_GET_DIAG_REPORT: {
+        PNTASI_MCA_DIAG_REPORT diag = NULL;
+        PVOID clusters = adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+        PVOID sw = adapter->Mapped[NTASI_MCA_RES_MCA_SWITCH];
+        PVOID admac = adapter->Mapped[NTASI_MCA_RES_ADMAC];
+        PVOID dart = adapter->Mapped[NTASI_MCA_RES_SIO_DART];
+        ULONG rxOff = NTASI_MCA_CLUSTER_RXA_OFF;
+        ULONG senseCl = 0u;
+        ULONG txCh = 0u;
+        ULONG rxCh = 1u;
+        ULONG i;
+
+        if (OutputLength < sizeof(*diag)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*diag),
+                                                (PVOID *)&diag, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+
+        RtlZeroMemory(diag, sizeof(*diag));
+        diag->Version = NTASI_MCA_DIAG_VERSION;
+        diag->Size = sizeof(*diag);
+        diag->SenseUseRxb = adapter->SenseMode;
+
+        if (adapter->IsT6000 && dart != NULL &&
+            adapter->MappedLength[NTASI_MCA_RES_SIO_DART] >=
+                NTASI_MCA_T6000_DART_BANKS * NTASI_MCA_T6000_DART_STRIDE) {
+            for (i = 0; i < NTASI_MCA_T6000_DART_BANKS; i++) {
+                PVOID bankBase = (PUCHAR)dart + i * NTASI_MCA_T6000_DART_STRIDE;
+                diag->DartError[i] = AppleMcaRead32(bankBase, NTASI_MCA_T6000_DART_ERROR);
+                diag->DartTcr[i] = AppleMcaRead32(
+                    bankBase,
+                    NTASI_MCA_T6000_DART_TCR_BASE + 4u * NTASI_MCA_DART_SID_ADMAC);
+                diag->DartTtbr0[i] = AppleMcaRead32(
+                    bankBase,
+                    NTASI_MCA_T6000_DART_TTBR_BASE + 16u * NTASI_MCA_DART_SID_ADMAC);
+                diag->DartStren[i] = AppleMcaRead32(bankBase, NTASI_MCA_T6000_DART_STRENON);
+            }
+        }
+
+        WdfSpinLockAcquire(adapter->CaptureLock);
+        if (adapter->Sense.Desc != NULL) {
+            senseCl = adapter->Sense.Desc->cluster;
+            rxOff = ntasi_mca_capture_serdes_offset(adapter->Sense.Desc);
+            rxCh = adapter->Sense.Desc->admac_channel;
+        }
+        if (adapter->Render.Desc != NULL) {
+            txCh = adapter->Render.Desc->admac_channel;
+        }
+        if (adapter->SenseBlock != NULL && adapter->SenseBlockFrames > 0u) {
+            ULONG samples = adapter->SenseBlockFrames * 12u;
+            ULONG nonZero = 0u;
+            ULONG peak = 0u;
+            for (i = 0; i < samples; i++) {
+                SHORT s = adapter->SenseBlock[i];
+                if (s != 0) {
+                    ULONG mag = (s < 0) ? (ULONG)(-(LONG)s) : (ULONG)s;
+                    nonZero++;
+                    if (mag > peak)
+                        peak = mag;
+                }
+            }
+            diag->SenseNonZeroCount = nonZero;
+            diag->SensePeakAbs = peak;
+            for (i = 0; i < NTASI_MCA_DIAG_SENSE_PREVIEW && i < samples; i++) {
+                diag->SensePreview[i] = (LONG)adapter->SenseBlock[i];
+            }
+        }
+        WdfSpinLockRelease(adapter->CaptureLock);
+
+        diag->SenseCluster = senseCl;
+        diag->RxSerdesOffset = rxOff;
+        diag->AdmacTxChan = txCh;
+        diag->AdmacRxChan = rxCh;
+
+        if (clusters != NULL && adapter->ClusterCount >= 1u) {
+            ULONG senseClOff = (senseCl < adapter->ClusterCount)
+                                   ? ntasi_mca_cluster_offset(senseCl)
+                                   : 0u;
+            diag->Mca0Status = AppleMcaRead32(clusters, NTASI_MCA_REG_STATUS);
+            diag->Mca0SyncgenStatus = AppleMcaRead32(clusters, NTASI_MCA_REG_SYNCGEN_STATUS);
+            diag->Mca0SyncgenMclkSel = AppleMcaRead32(clusters, NTASI_MCA_REG_SYNCGEN_MCLK_SEL);
+            diag->Mca0PortEnables = AppleMcaRead32(clusters, NTASI_MCA_REG_PORT_ENABLES);
+            diag->Mca0PortClockSel = AppleMcaRead32(clusters, NTASI_MCA_REG_PORT_CLOCK_SEL);
+            diag->Mca0PortDataSel = AppleMcaRead32(clusters, NTASI_MCA_REG_PORT_DATA_SEL);
+            diag->SenseSyncgenStatus =
+                AppleMcaRead32(clusters, senseClOff + NTASI_MCA_REG_SYNCGEN_STATUS);
+            diag->SenseSyncgenMclkSel =
+                AppleMcaRead32(clusters, senseClOff + NTASI_MCA_REG_SYNCGEN_MCLK_SEL);
+            diag->TxSerdesStatus = AppleMcaRead32(
+                clusters, NTASI_MCA_CLUSTER_TXA_OFF + NTASI_MCA_REG_SERDES_STATUS);
+            diag->TxSerdesConf = AppleMcaRead32(
+                clusters, NTASI_MCA_CLUSTER_TXA_OFF + NTASI_MCA_REG_TX_SERDES_CONF);
+            diag->RxSerdesStatus = AppleMcaRead32(
+                clusters, senseClOff + rxOff + NTASI_MCA_REG_SERDES_STATUS);
+            diag->RxSerdesPort = AppleMcaRead32(
+                clusters, senseClOff + rxOff + NTASI_MCA_REG_RX_SERDES_PORT);
+            diag->RxSerdesConf = AppleMcaRead32(
+                clusters, senseClOff + rxOff + NTASI_MCA_REG_RX_SERDES_CONF);
+            if (adapter->ClusterCount >= 2u) {
+                ULONG c1 = ntasi_mca_cluster_offset(1u);
+                diag->Mca1PortEnables = AppleMcaRead32(clusters, c1 + NTASI_MCA_REG_PORT_ENABLES);
+                diag->Mca1PortClockSel = AppleMcaRead32(clusters, c1 + NTASI_MCA_REG_PORT_CLOCK_SEL);
+                diag->Mca1PortDataSel = AppleMcaRead32(clusters, c1 + NTASI_MCA_REG_PORT_DATA_SEL);
+            }
+        }
+        if (sw != NULL) {
+            diag->SwitchAdapterA0 = AppleMcaRead32(sw, ntasi_mca_dma_adapter_a_offset(0u));
+            diag->SwitchAdapterB0 = AppleMcaRead32(sw, ntasi_mca_dma_adapter_b_offset(senseCl));
+        }
+        if (adapter->HardwareReady && !adapter->IsT8103) {
+            WdfSpinLockAcquire(adapter->HwLock);
+            for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT && i < NTASI_MCA_AMP_COUNT; i++) {
+                const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+                PVOID bus = (amp->bus_index == 1u)
+                                ? adapter->Mapped[NTASI_MCA_RES_I2C1]
+                                : ((amp->bus_index == 3u)
+                                       ? adapter->Mapped[NTASI_MCA_RES_I2C3]
+                                       : NULL);
+                UCHAR page0[2] = { NTASI_TAS2764_PAGE_SELECT_REG, 0u };
+
+                if (bus == NULL || ((adapter->Telemetry.AmpProbeMask >> i) & 1u) == 0u)
+                    continue;
+                if (!NT_SUCCESS(AppleMcaI2cWrite(bus, amp->i2c_addr, page0, 2)))
+                    continue;
+                (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                         NTASI_TAS2764_REG_PWR_CTRL,
+                                         &diag->AmpPwrCtrl[i]);
+                (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                         NTASI_TAS2764_REG_TDM_CFG4,
+                                         &diag->AmpTdmCfg4[i]);
+                (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                         NTASI_TAS2764_REG_TDM_CFG5,
+                                         &diag->AmpTdmCfg5[i]);
+                (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                         NTASI_TAS2764_REG_TDM_CFG6,
+                                         &diag->AmpTdmCfg6[i]);
+            }
+            WdfSpinLockRelease(adapter->HwLock);
+        }
+        if (admac != NULL) {
+            diag->AdmacTxDescRing = AppleMcaRead32(admac, ntasi_admac_reg_desc_ring(txCh));
+            diag->AdmacTxReportRing = AppleMcaRead32(admac, ntasi_admac_reg_report_ring(txCh));
+            diag->AdmacTxIntStatus = AppleMcaRead32(
+                admac, ntasi_admac_reg_chan_intstatus(txCh, NTASI_ADMAC_T6020_AUDIO_IRQ_IDX));
+            diag->AdmacRxDescRing = AppleMcaRead32(admac, ntasi_admac_reg_desc_ring(rxCh));
+            diag->AdmacRxReportRing = AppleMcaRead32(admac, ntasi_admac_reg_report_ring(rxCh));
+            diag->AdmacRxResidue = AppleMcaRead32(admac, ntasi_admac_reg_residue(rxCh));
+            diag->AdmacRxIntStatus = AppleMcaRead32(
+                admac, ntasi_admac_reg_chan_intstatus(rxCh, NTASI_ADMAC_T6020_AUDIO_IRQ_IDX));
+        }
+        RtlCopyMemory(diag->AdtMca0aDma, adapter->AdtMca0aDma, sizeof(diag->AdtMca0aDma));
+        RtlCopyMemory(diag->AdtMca0bDma, adapter->AdtMca0bDma, sizeof(diag->AdtMca0bDma));
+        RtlCopyMemory(diag->GpioApSnapshot, adapter->GpioApSnapshot, sizeof(diag->GpioApSnapshot));
+        written = sizeof(*diag);
         status = STATUS_SUCCESS;
         break;
     }

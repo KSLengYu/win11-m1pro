@@ -41,10 +41,44 @@
 #include "AppleMcaAudio.h"
 #include "AppleMcaSpeakerSafety.h"
 
+static const struct ntasi_mca_capture_desc
+    ntasi_mca_t6000_rxb_sense_capture = {
+        /* .name */ "sense-rxb",
+        /* .cluster */ 0u,
+        /* .unit_b */ true,
+        /* .admac_channel */ 3u,
+        /* .channels */ 12u,
+        /* .slot_mask */ 0xFFFu,
+        /* .sample_bits */ 16u,
+        /* .slot_width */ 16u,
+        /* .bclk_ratio */ NTASI_MCA_J414S_BCLK_RATIO_SECONDARY,
+        /* .default_rate */ 48000u,
+        /* .internal_bclk_loopback */ true,
+    };
+
+static const struct ntasi_mca_capture_desc
+    ntasi_mca_t6000_cl1_rxb_sense_capture = {
+        /* .name */ "sense-cl1-rxb",
+        /* .cluster */ 1u,
+        /* .unit_b */ true,
+        /* .admac_channel */ 7u,
+        /* .channels */ 12u,
+        /* .slot_mask */ 0xFFFu,
+        /* .sample_bits */ 16u,
+        /* .slot_width */ 16u,
+        /* .bclk_ratio */ NTASI_MCA_J414S_BCLK_RATIO_SECONDARY,
+        /* .default_rate */ 48000u,
+        /* .internal_bclk_loopback */ true,
+    };
+
 NTSTATUS AppleMcaSenseStart(PNTASI_MCA_ADAPTER Adapter)
 {
     const struct ntasi_mca_capture_desc *desc =
-        &ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE];
+        (Adapter->IsT6000 && Adapter->SenseMode == 2u)
+            ? &ntasi_mca_t6000_cl1_rxb_sense_capture
+            : ((Adapter->IsT6000 && Adapter->SenseMode == 1u)
+                   ? &ntasi_mca_t6000_rxb_sense_capture
+                   : &ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE]);
     uint8_t imon[NTASI_TAS2764_J414S_AMP_COUNT];
     uint8_t vmon[NTASI_TAS2764_J414S_AMP_COUNT];
     ULONG block_bytes;

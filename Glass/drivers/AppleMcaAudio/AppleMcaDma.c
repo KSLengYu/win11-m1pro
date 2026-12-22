@@ -103,6 +103,37 @@ static NTSTATUS AppleMcaDartFlush(PNTASI_MCA_ADAPTER Adapter)
         return STATUS_DEVICE_NOT_READY;
     }
 
+    if (Adapter->IsT6000) {
+        ULONG bank;
+
+        for (bank = 0u; bank < NTASI_MCA_T6000_DART_BANKS; bank++) {
+            PVOID bankBase = (PUCHAR)dart + bank * NTASI_MCA_T6000_DART_STRIDE;
+            ULONG waited;
+
+            for (waited = 0u; waited < 1000u; waited++) {
+                if ((AppleMcaRead32(bankBase, 0x20u) & (1u << 2)) == 0u) {
+                    break;
+                }
+                KeStallExecutionProcessor(1);
+            }
+            if (waited == 1000u) {
+                return STATUS_IO_TIMEOUT;
+            }
+            AppleMcaWrite32(bankBase, 0x34u, 1u << NTASI_MCA_DART_SID_ADMAC);
+            AppleMcaWrite32(bankBase, 0x20u, 1u << 20);
+            for (waited = 0u; waited < 1000u; waited++) {
+                if ((AppleMcaRead32(bankBase, 0x20u) & (1u << 2)) == 0u) {
+                    break;
+                }
+                KeStallExecutionProcessor(1);
+            }
+            if (waited == 1000u) {
+                return STATUS_IO_TIMEOUT;
+            }
+        }
+        return STATUS_SUCCESS;
+    }
+
     if (Adapter->IsT8103) {
         AppleMcaWrite32(dart, NTASI_DART_T8020_TLB_OP_SIDMASK,
                         1u << NTASI_MCA_DART_SID_ADMAC);
@@ -191,12 +222,17 @@ static ULONG AppleMcaArenaBytes(ULONG SensePeriods)
                    AppleMcaArenaRenderBytes());
 }
 
+static MEMORY_CACHING_TYPE AppleMcaArenaCacheType(PNTASI_MCA_ADAPTER Adapter)
+{
+    return (Adapter->IsT8103 || Adapter->IsT6000) ? MmNonCached : MmCached;
+}
+
 static VOID AppleMcaDmaFreeArena(PNTASI_MCA_ADAPTER Adapter)
 {
     if (Adapter->DmaArenaRaw != NULL) {
         MmFreeContiguousMemorySpecifyCache(
             Adapter->DmaArenaRaw, Adapter->DmaArenaRawLength,
-            Adapter->IsT8103 ? MmNonCached : MmCached);
+            AppleMcaArenaCacheType(Adapter));
         Adapter->DmaArenaRaw = NULL;
         Adapter->DmaArenaRawLength = 0;
     }
@@ -218,12 +254,13 @@ static NTSTATUS AppleMcaDmaAllocArena(PNTASI_MCA_ADAPTER Adapter, ULONG Bytes)
     PUCHAR aligned;
 
     low.QuadPart = 0;
-    high.QuadPart = (LONGLONG)NTASI_MCA_DMA_MAX_PHYSICAL;
+    high.QuadPart = (LONGLONG)(Adapter->IsT6000 ? NTASI_MCA_T6000_DMA_MAX_PHYSICAL
+                                                : NTASI_MCA_DMA_MAX_PHYSICAL);
     boundary.QuadPart = 0;
 
     Adapter->DmaArenaRaw = MmAllocateContiguousMemorySpecifyCache(
         raw_length, low, high, boundary,
-        Adapter->IsT8103 ? MmNonCached : MmCached);
+        AppleMcaArenaCacheType(Adapter));
     if (Adapter->DmaArenaRaw == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -257,6 +294,178 @@ static NTSTATUS AppleMcaDmaAllocArena(PNTASI_MCA_ADAPTER Adapter, ULONG Bytes)
 }
 
 /* ------------------------------------------------------ the SID-2 domain -- */
+
+#define MCA_T6000_DART_TCR          (NTASI_MCA_T6000_DART_TCR_BASE + 4u * NTASI_MCA_DART_SID_ADMAC)
+#define MCA_T6000_DART_TTBR0        (NTASI_MCA_T6000_DART_TTBR_BASE + 16u * NTASI_MCA_DART_SID_ADMAC)
+#define MCA_T6000_DART_TLBCMD       0x20u
+#define MCA_T6000_DART_TLBSEL       0x34u
+#define MCA_T6000_DART_TLBBUSY      (1u << 2)
+#define MCA_T6000_DART_TLBFLUSH     (1u << 20)
+#define MCA_T6000_DART_SID_MASK     (1u << NTASI_MCA_DART_SID_ADMAC)
+
+C_ASSERT(NTASI_MCA_DMA_IOVA_BASE == UINT64_C(0x40000000));
+C_ASSERT((NTASI_MCA_DMA_IOVA_BASE >> 36) == 0u);
+C_ASSERT(((NTASI_MCA_DMA_IOVA_BASE >> 25) & 0x7FFu) == 32u);
+
+static PVOID AppleMcaT6000DartBank(PNTASI_MCA_ADAPTER Adapter, ULONG Bank)
+{
+    return (PUCHAR)Adapter->Mapped[NTASI_MCA_RES_SIO_DART] +
+           Bank * NTASI_MCA_T6000_DART_STRIDE;
+}
+
+static NTSTATUS AppleMcaT6000DartFlush(PVOID Dart)
+{
+    ULONG waited;
+
+    for (waited = 0u; waited < 1000u; waited++) {
+        if ((AppleMcaRead32(Dart, MCA_T6000_DART_TLBCMD) &
+             MCA_T6000_DART_TLBBUSY) == 0u) {
+            break;
+        }
+        KeStallExecutionProcessor(1);
+    }
+    if (waited == 1000u) {
+        return STATUS_IO_TIMEOUT;
+    }
+
+    AppleMcaWrite32(Dart, MCA_T6000_DART_TLBSEL, MCA_T6000_DART_SID_MASK);
+    AppleMcaWrite32(Dart, MCA_T6000_DART_TLBCMD, MCA_T6000_DART_TLBFLUSH);
+    for (waited = 0u; waited < 1000u; waited++) {
+        if ((AppleMcaRead32(Dart, MCA_T6000_DART_TLBCMD) &
+             MCA_T6000_DART_TLBBUSY) == 0u) {
+            return STATUS_SUCCESS;
+        }
+        KeStallExecutionProcessor(1);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS AppleMcaT6000DartValidate(PNTASI_MCA_ADAPTER Adapter)
+{
+    ULONG bank;
+
+    if (Adapter->MappedLength[NTASI_MCA_RES_SIO_DART] <
+        NTASI_MCA_T6000_DART_BANKS * NTASI_MCA_T6000_DART_STRIDE) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    for (bank = 0u; bank < NTASI_MCA_T6000_DART_BANKS; bank++) {
+        PVOID dart = AppleMcaT6000DartBank(Adapter, bank);
+        ULONG params = AppleMcaRead32(dart, NTASI_MCA_DART_PARAMS1_OFFSET);
+        ULONG lock = AppleMcaRead32(dart, NTASI_MCA_T6000_DART_LOCK);
+        ULONG tcr = AppleMcaRead32(dart, MCA_T6000_DART_TCR);
+        uint32_t ttbr[NTASI_MCA_T6000_DART_TTBR_COUNT];
+        uint32_t first_ttbr = 0u;
+        ULONG j;
+        int verdict;
+
+        for (j = 0u; j < NTASI_MCA_T6000_DART_TTBR_COUNT; j++) {
+            ttbr[j] = AppleMcaRead32(dart, MCA_T6000_DART_TTBR0 + j * 4u);
+        }
+
+        Adapter->Telemetry.DartParams[bank] = params;
+        Adapter->Telemetry.DartProtect = lock;
+        Adapter->Telemetry.DartTcrBefore = tcr;
+        verdict = ntasi_mca_t6000_dart_validate_bank(params, lock, tcr, ttbr,
+                                                     &first_ttbr);
+        if (first_ttbr != 0u) {
+            Adapter->Telemetry.DartTtbrBefore = first_ttbr;
+        }
+        if (verdict == NTASI_MCA_T6000_DART_ERR_PAGE_SIZE) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (verdict == NTASI_MCA_T6000_DART_ERR_LOCKED) {
+            return STATUS_ACCESS_DENIED;
+        }
+        if (verdict != NTASI_MCA_T6000_DART_OK) {
+            return STATUS_DEVICE_BUSY;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID AppleMcaT6000DartUninstall(PNTASI_MCA_ADAPTER Adapter, ULONG Installed)
+{
+    ULONG bank;
+
+    for (bank = 0u; bank < Installed; bank++) {
+        PVOID dart = AppleMcaT6000DartBank(Adapter, bank);
+        ULONG j;
+
+        AppleMcaModify32(dart, NTASI_MCA_T6000_DART_STRENON, MCA_T6000_DART_SID_MASK, 0u);
+        AppleMcaWrite32(dart, MCA_T6000_DART_TCR, 0u);
+        for (j = 0u; j < NTASI_MCA_T6000_DART_TTBR_COUNT; j++) {
+            AppleMcaWrite32(dart, MCA_T6000_DART_TTBR0 + j * 4u, 0u);
+        }
+        KeMemoryBarrier();
+        (VOID)AppleMcaT6000DartFlush(dart);
+    }
+}
+
+static NTSTATUS AppleMcaT6000DartInstall(PNTASI_MCA_ADAPTER Adapter, ULONG Ttbr)
+{
+    ULONG bank;
+
+    for (bank = 0u; bank < NTASI_MCA_T6000_DART_BANKS; bank++) {
+        PVOID dart = AppleMcaT6000DartBank(Adapter, bank);
+        ULONG err;
+        ULONG j;
+        NTSTATUS status;
+
+        AppleMcaModify32(dart, NTASI_MCA_T6000_DART_STRENON, MCA_T6000_DART_SID_MASK, 0u);
+        AppleMcaWrite32(dart, MCA_T6000_DART_TCR, 0u);
+        err = AppleMcaRead32(dart, NTASI_MCA_T6000_DART_ERROR);
+        if (err != 0u) {
+            AppleMcaWrite32(dart, NTASI_MCA_T6000_DART_ERROR, err);
+        }
+        AppleMcaWrite32(dart, MCA_T6000_DART_TTBR0, Ttbr);
+        for (j = 1u; j < NTASI_MCA_T6000_DART_TTBR_COUNT; j++) {
+            AppleMcaWrite32(dart, MCA_T6000_DART_TTBR0 + j * 4u, 0u);
+        }
+        KeMemoryBarrier();
+        AppleMcaWrite32(dart, MCA_T6000_DART_TCR, NTASI_MCA_T6000_DART_TRANSLATE);
+        status = AppleMcaT6000DartFlush(dart);
+        if (NT_SUCCESS(status)) {
+            AppleMcaModify32(dart, NTASI_MCA_T6000_DART_STRENON,
+                             MCA_T6000_DART_SID_MASK, MCA_T6000_DART_SID_MASK);
+            Adapter->Telemetry.DartTcrAfter = AppleMcaRead32(dart, MCA_T6000_DART_TCR);
+            Adapter->Telemetry.DartTtbrAfter = AppleMcaRead32(dart, MCA_T6000_DART_TTBR0);
+            if (Adapter->Telemetry.DartTcrAfter != NTASI_MCA_T6000_DART_TRANSLATE ||
+                Adapter->Telemetry.DartTtbrAfter != Ttbr ||
+                (AppleMcaRead32(dart, NTASI_MCA_T6000_DART_STRENON) &
+                 MCA_T6000_DART_SID_MASK) == 0u) {
+                status = STATUS_DEVICE_HARDWARE_ERROR;
+            }
+        }
+        if (!NT_SUCCESS(status)) {
+            AppleMcaT6000DartUninstall(Adapter, bank + 1u);
+            return status;
+        }
+    }
+
+    Adapter->DartInstalled = TRUE;
+    Adapter->Telemetry.DartInstalled = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AppleMcaDartSyncMappings(PNTASI_MCA_ADAPTER Adapter)
+{
+    ULONG bank;
+
+    KeMemoryBarrier();
+    if (!Adapter->IsT6000) {
+        return STATUS_SUCCESS;
+    }
+
+    for (bank = 0u; bank < NTASI_MCA_T6000_DART_BANKS; bank++) {
+        NTSTATUS status = AppleMcaT6000DartFlush(AppleMcaT6000DartBank(Adapter, bank));
+
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+    return STATUS_SUCCESS;
+}
 
 /*
  * Everything that must be true before this driver writes a single DART
@@ -294,6 +503,9 @@ static NTSTATUS AppleMcaDartValidate(PNTASI_MCA_ADAPTER Adapter)
             return STATUS_DEVICE_BUSY;
         }
         return STATUS_SUCCESS;
+    }
+    if (Adapter->IsT6000) {
+        return AppleMcaT6000DartValidate(Adapter);
     }
     if (Adapter->MappedLength[NTASI_MCA_RES_SIO_DART] <
         ntasi_mca_dart_ttbr_offset(NTASI_MCA_DART_SID_ADMAC) + sizeof(ULONG)) {
@@ -409,6 +621,15 @@ static NTSTATUS AppleMcaDartInstall(PNTASI_MCA_ADAPTER Adapter)
         return STATUS_INVALID_PARAMETER;
     }
 
+    if (Adapter->IsT6000) {
+        if (ntasi_mca_t6000_dart_encode_ttbr(l1_physical, &ttbr) !=
+            NTASI_MCA_DMA_OK) {
+            return STATUS_INVALID_ADDRESS;
+        }
+        KeMemoryBarrier();
+        return AppleMcaT6000DartInstall(Adapter, ttbr);
+    }
+
     if (ntasi_mca_dart_encode_ttbr(l1_physical, &ttbr) != NTASI_MCA_DMA_OK) {
         return STATUS_INVALID_ADDRESS;
     }
@@ -470,6 +691,12 @@ static VOID AppleMcaDartUninstall(PNTASI_MCA_ADAPTER Adapter)
                          1u << NTASI_MCA_DART_SID_ADMAC, 0);
         KeMemoryBarrier();
         (VOID)AppleMcaDartFlush(Adapter);
+        Adapter->DartInstalled = FALSE;
+        Adapter->Telemetry.DartInstalled = FALSE;
+        return;
+    }
+    if (Adapter->IsT6000) {
+        AppleMcaT6000DartUninstall(Adapter, NTASI_MCA_T6000_DART_BANKS);
         Adapter->DartInstalled = FALSE;
         Adapter->Telemetry.DartInstalled = FALSE;
         return;
@@ -594,6 +821,10 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
                                mapped_bytes, &iova) != NTASI_DART_RUNTIME_OK) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    if (!NT_SUCCESS(AppleMcaDartSyncMappings(Adapter))) {
+        (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+        return STATUS_IO_TIMEOUT;
+    }
 
     RtlZeroMemory(&cfg, sizeof(cfg));
     cfg.channel = Desc->admac_channel;
@@ -662,6 +893,13 @@ NTSTATUS AppleMcaDmaConfigureHardware(PNTASI_MCA_ADAPTER Adapter,
         AppleMcaModify32(clusters, cl_off + plan[i].offset, plan[i].mask,
                          plan[i].value);
     }
+    /* Match mca_fe_set_fmt(I2S | IB_IF): clear BCLK_POL and LSB_FIRST. */
+    AppleMcaModify32(clusters,
+                     cl_off + ntasi_mca_capture_serdes_offset(Cap->Desc) +
+                         NTASI_MCA_REG_RX_SERDES_CONF,
+                     NTASI_MCA_SERDES_CONF_BCLK_POL |
+                         NTASI_MCA_SERDES_CONF_LSB_FIRST,
+                     0u);
 
     /*
      * On MacBook Pro 14" (J314/J414/J514), the six amplifiers are split across
@@ -678,6 +916,24 @@ NTSTATUS AppleMcaDmaConfigureHardware(PNTASI_MCA_ADAPTER Adapter,
                         cl_off + ntasi_mca_capture_serdes_offset(Cap->Desc) +
                             NTASI_MCA_REG_RX_SERDES_PORT,
                         port_mask);
+    }
+
+    if (Adapter->IsT6000 && Cap == &Adapter->Sense &&
+        Cap->Desc->cluster != NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT) {
+        uint32_t consumer_sel = 0u;
+
+        if (ntasi_mca_syncgen_mclk_sel_consumer(
+                NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT, &consumer_sel) !=
+            NTASI_MCA_OK) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS,
+                         NTASI_MCA_SYNCGEN_STATUS_EN, 0u);
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_MCLK_SEL,
+                         NTASI_MCA_SYNCGEN_MCLK_SEL_MASK, consumer_sel);
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS,
+                         NTASI_MCA_SYNCGEN_STATUS_EN,
+                         NTASI_MCA_SYNCGEN_STATUS_EN);
     }
 
     if (ntasi_mca_capture_dma_adapter(Cap->Desc, &adapter_offset, &adapter_value) !=
@@ -959,9 +1215,15 @@ NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
 
     if (Adapter->IsT8103) {
         iova = NTASI_MCA_DMA_IOVA_BASE + (offset - NTASI_MCA_ARENA_TABLE_BYTES);
-    } else if (ntasi_dart_runtime_map(&Adapter->Dart, Adapter->DmaArenaPhysical + offset,
-                                      mapped_bytes, &iova) != NTASI_DART_RUNTIME_OK) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+        if (ntasi_dart_runtime_map(&Adapter->Dart, Adapter->DmaArenaPhysical + offset,
+                                   mapped_bytes, &iova) != NTASI_DART_RUNTIME_OK) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if (!NT_SUCCESS(AppleMcaDartSyncMappings(Adapter))) {
+            (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+            return STATUS_IO_TIMEOUT;
+        }
     }
 
     RtlZeroMemory(&cfg, sizeof(cfg));
@@ -1096,9 +1358,18 @@ NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
                          NTASI_MCA_SERDES_CONF_LSB_FIRST,
                      0u);
 
-    if (ntasi_mca_render_dma_adapter_duplex(
-            ren->Desc, &ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE],
-            &adapter_offset, &adapter_value) != NTASI_MCA_RENDER_OK) {
+    if (Adapter->Sense.Desc != NULL &&
+        (Adapter->Sense.Desc->unit_b ||
+         Adapter->Sense.Desc->cluster != ren->Desc->cluster)) {
+        if (ntasi_mca_dma_adapter_value(ren->Desc->channels,
+                                        ren->Desc->sample_bits,
+                                        &adapter_value) != NTASI_MCA_OK) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        adapter_offset = ntasi_mca_dma_adapter_a_offset(ren->Desc->cluster);
+    } else if (ntasi_mca_render_dma_adapter_duplex(
+                   ren->Desc, &ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE],
+                   &adapter_offset, &adapter_value) != NTASI_MCA_RENDER_OK) {
         return STATUS_INVALID_DEVICE_STATE;
     }
     AppleMcaWrite32(sw, adapter_offset, adapter_value);
@@ -1510,8 +1781,10 @@ VOID AppleMcaDmaReleaseRender(PNTASI_MCA_ADAPTER Adapter)
     WdfSpinLockRelease(Adapter->CaptureLock);
 
     if (length != 0u) {
-        if (!Adapter->IsT8103)
+        if (!Adapter->IsT8103) {
             (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, length);
+            (VOID)AppleMcaDartSyncMappings(Adapter);
+        }
         ntasi_admac_free_carveout(carveout, &Adapter->AdmacTxCarveoutBitmap);
     }
     Adapter->Telemetry.RenderIova = 0;
@@ -1607,6 +1880,8 @@ NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter)
         NTASI_MCA_DMA_OK) {
         return STATUS_DEVICE_BUSY;
     }
+
+    AppleMcaRenderFillPeriodLocked(Adapter, addr - ren->Ring.cfg.iova_base);
 
     KeMemoryBarrier();
     for (w = 0; w < 4u; w++) {

@@ -64,6 +64,9 @@ static ULONG AppleMcaSafetyResetPin(PNTASI_MCA_ADAPTER Adapter)
     if (Adapter->IsT8103) {
         return NTASI_MCA_T8103_GPIO_SPEAKER_RESET;
     }
+    if (Adapter->IsT6000) {
+        return NTASI_MCA_T6000_GPIO_SPEAKER_SDZ;
+    }
     return Adapter->IsT6030 ? NTASI_MCA_T6030_GPIO_SPEAKER_SDZ
                             : NTASI_MCA_GPIO_SPEAKER_SDZ;
 }
@@ -206,7 +209,11 @@ static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
     }
 
     for (i = 0; i < count; i++) {
-        UCHAR want = ntasi_spksafe_supervisor_dvc(&Adapter->Safety, i);
+        UCHAR want = (!Adapter->Safety.tripped &&
+                      (!Adapter->Telemetry.AmpsOutputActive ||
+                       !Adapter->Safety.output_active))
+                         ? NTASI_TAS2764_DVC_LOCKED
+                         : ntasi_spksafe_supervisor_dvc(&Adapter->Safety, i);
 
         if (((Adapter->Telemetry.AmpProbeMask >> i) & 1u) == 0u) {
             continue;
@@ -216,6 +223,7 @@ static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
         }
         if (NT_SUCCESS(AppleMcaSafetyWriteDvc(Adapter, i, want))) {
             Adapter->SafetyProgrammedDvc[i] = want;
+            Adapter->Telemetry.AmpDvcReadback[i] = want;
         } else {
             /*
              * We could not make the amplifier quieter.  That is the one failure
@@ -278,6 +286,7 @@ VOID AppleMcaSafetyPollAmps(PNTASI_MCA_ADAPTER Adapter)
         PVOID bus = AppleMcaSafetyBusFor(Adapter, amp->bus_index);
         UCHAR latched = 0;
         UCHAR temp = 0;
+        UCHAR dvc = 0;
 
         if (bus == NULL) {
             continue;
@@ -294,6 +303,10 @@ VOID AppleMcaSafetyPollAmps(PNTASI_MCA_ADAPTER Adapter)
                                           NTASI_TAS2764_REG_TEMP, &temp))) {
             Adapter->Telemetry.AmpTemp[i] = temp;
             ntasi_spksafe_supervisor_on_die_temp(&Adapter->Safety, i, temp);
+        }
+        if (NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                          NTASI_TAS2764_REG_DVC, &dvc))) {
+            Adapter->Telemetry.AmpDvcReadback[i] = dvc;
         }
     }
 }
@@ -406,9 +419,12 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
      * macOS session that was playing loudly.
      */
     ntasi_spksafe_supervisor_init(&Adapter->Safety, &ntasi_spksafe_j414s_globals,
-                                  ntasi_spksafe_j414s_speakers,
-                                  NTASI_TAS2764_DVC_LOCKED, TRUE,
-                                  AppleMcaSafetyNow());
+                                  Adapter->IsT6000 ? ntasi_spksafe_j316s_speakers
+                                                   : ntasi_spksafe_j414s_speakers,
+                                  (uint8_t)(Adapter->SpeakerAudibleOptIn
+                                                ? NTASI_TAS2764_DVC_FLOOR
+                                                : NTASI_TAS2764_DVC_LOCKED),
+                                  TRUE, AppleMcaSafetyNow());
     for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
         Adapter->SafetyProgrammedDvc[i] = 0xFF; /* unknown: force a write */
     }

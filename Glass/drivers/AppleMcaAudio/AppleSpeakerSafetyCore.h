@@ -172,6 +172,9 @@ struct ntasi_spksafe_speaker_cfg {
 extern const struct ntasi_spksafe_speaker_cfg
     ntasi_spksafe_j414s_speakers[NTASI_SPKSAFE_SPEAKER_COUNT];
 
+extern const struct ntasi_spksafe_speaker_cfg
+    ntasi_spksafe_j316s_speakers[NTASI_SPKSAFE_SPEAKER_COUNT];
+
 /*
  * The analog gain the amplifiers are pinned to.  This is macaudio_j314_cfg's
  * .amp_gain == 15, i.e. +18.5 dBV, and it is the ceiling

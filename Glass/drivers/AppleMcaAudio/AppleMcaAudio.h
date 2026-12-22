@@ -80,6 +80,29 @@
 #define NTASI_MCA_RES_CAPTURE_SET  12u
 #define NTASI_MCA_RES_MAX          12u
 
+/* T6000 (J316s) PMGR, shared GPIO, and 2-bank SIO DART constants. */
+#define NTASI_MCA_T6000_SOC                  0x6000u
+#define NTASI_MCA_T6000_PMGR_BASE            UINT64_C(0x28E580000)
+#define NTASI_MCA_T6000_PMGR_LENGTH          0x1000u
+#define NTASI_MCA_T6000_PS_SIO               0x180u
+#define NTASI_MCA_T6000_PS_SIO_CPU           0x188u
+#define NTASI_MCA_T6000_PS_I2C1              0x1B0u
+#define NTASI_MCA_T6000_PS_I2C2              0x1B8u
+#define NTASI_MCA_T6000_PS_I2C3              0x1C0u
+#define NTASI_MCA_T6000_PS_SPI_P             0x1E8u
+#define NTASI_MCA_T6000_PS_UART_P            0x230u
+#define NTASI_MCA_T6000_PS_AUDIO_P           0x278u
+#define NTASI_MCA_T6000_PS_SIO_ADMA          0x280u
+#define NTASI_MCA_T6000_PS_MCA0              0x288u
+#define NTASI_MCA_T6000_PS_MCA1              0x290u
+#define NTASI_MCA_T6000_PS_MCA2              0x298u
+#define NTASI_MCA_T6000_AP_GPIO_BASE         UINT64_C(0x39B028000)
+#define NTASI_MCA_T6000_NUB_GPIO_BASE        UINT64_C(0x2921F0000)
+#define NTASI_MCA_T6000_GPIO_SPEAKER_SDZ     178u
+#define NTASI_MCA_T6000_GPIO_NUB_JACK_RESET  4u
+#define NTASI_MCA_T6000_DART_BANKS           2u
+#define NTASI_MCA_T6000_DART_STRIDE          0x4000u
+
 /* pmgr_east power-state register offsets (docs section 2). */
 #define NTASI_MCA_PS_SIO             0x1C0u
 #define NTASI_MCA_PS_I2C1            0x208u
@@ -244,7 +267,7 @@ C_ASSERT(NTASI_MCA_RENDER_SNAPSHOT_CHANNELS == NTASI_SPKSAFE_SPEAKER_COUNT);
  * truncated, and a truncated properties package would parse as malformed and
  * fail the read closed anyway.
  */
-#define NTASI_MCA_ACPI_REPLY_BYTES        2048u
+#define NTASI_MCA_ACPI_REPLY_BYTES        4096u
 #define NTASI_MCA_ACPI_EVAL_TIMEOUT_SECONDS 5u
 
 /* Highest physical address a T8110 DART TTBR can express: 28-bit page frame
@@ -252,6 +275,8 @@ C_ASSERT(NTASI_MCA_RENDER_SNAPSHOT_CHANNELS == NTASI_SPKSAFE_SPEAKER_COUNT);
  * DRAM starts at 0x100_0000_0000 (above 40 bits), so a 40-bit cap would fail
  * every contiguous allocation on real hardware. */
 #define NTASI_MCA_DMA_MAX_PHYSICAL 0x3FFFFFFFFFFull
+/* T6000 uses a 31-bit frame number shifted by 12. */
+#define NTASI_MCA_T6000_DMA_MAX_PHYSICAL 0x7FFFFFFFFFFull
 
 /* Per-boot telemetry.  Every field is filled during StartDevice and is the
  * evidence the hardware test order in docs section 12 asks for. */
@@ -411,6 +436,7 @@ typedef struct _NTASI_MCA_ADAPTER {
     ULONG64             NcoRefHz;
     BOOLEAN             IsT8103;
     BOOLEAN             IsT6030;
+    BOOLEAN             IsT6000;
     ULONG               AcpiSocId;
     ULONG               AdtChipId;
     CHAR                Board[NTASI_SGV2_BOARD_MAX];
@@ -427,7 +453,12 @@ typedef struct _NTASI_MCA_ADAPTER {
     struct ntasi_sgv2_interlock Sgv2;
     BOOLEAN             SpeakerAudibleOptIn;
     BOOLEAN             SpeakerguardRequired;
+    BOOLEAN             SenseUseRxb_Unused;
+    ULONG               SenseMode;
     BOOLEAN             AmpGroupOff;
+    ULONG               AdtMca0aDma[4];
+    ULONG               AdtMca0bDma[4];
+    ULONG               GpioApSnapshot[224];
     ULONG64             LastAtspIdle100ns;
 
     /*
@@ -564,6 +595,8 @@ NTSTATUS AppleMcaGpioSetOutput(PNTASI_MCA_ADAPTER Adapter, ULONG Pin, BOOLEAN Hi
 NTSTATUS AppleMcaGpioSetOutputOn(PNTASI_MCA_ADAPTER Adapter, ULONG ResourceIndex,
                                  ULONG Pin, BOOLEAN High);
 
+VOID     AppleMcaI2cInitializeBus(PVOID Bus);
+
 NTSTATUS AppleMcaI2cWrite(PVOID I2cBase, UCHAR Address, const UCHAR *Bytes, ULONG Count);
 NTSTATUS AppleMcaI2cReadReg(PVOID I2cBase, UCHAR Address, UCHAR Reg, UCHAR *Value);
 /* Flat 16-bit register index (the CS42L84), big-endian on the wire. */
@@ -677,6 +710,8 @@ VOID     AppleMcaWakeCaptureTimer(PNTASI_MCA_ADAPTER Adapter);
 /* Sync T8103 hardware pin/amp audible state with the speakerguardd v2 lease (PASSIVE_LEVEL). */
 NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter);
 /* Called from the capture timer with CaptureLock held, after the sense drain. */
+VOID     AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
+                                        ULONG64 Offset);
 VOID     AppleMcaRenderRefillLocked(PNTASI_MCA_ADAPTER Adapter);
 
 /* ---- render (AppleMcaAcxRender.c) --------------------------------------- */

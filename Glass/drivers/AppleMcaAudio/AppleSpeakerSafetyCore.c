@@ -264,6 +264,65 @@ const struct ntasi_spksafe_speaker_cfg
     },
 };
 
+/* J316s (MacBook Pro 16-inch, M1 Pro, T6000) thermal constants. */
+const struct ntasi_spksafe_speaker_cfg
+    ntasi_spksafe_j316s_speakers[NTASI_SPKSAFE_SPEAKER_COUNT] = {
+    [NTASI_SPKSAFE_LEFT_WOOFER_1] = {
+        .name = "Left Woofer 1", .group = 1u,
+        .tr_coil_mdeg_per_w = 23000, .tr_magnet_mdeg_per_w = 40000,
+        .tau_coil_ms = 5600, .tau_magnet_ms = 197250,
+        .t_limit_mdeg = 140000, .t_headroom_mdeg = 10000,
+        .z_nominal_mohm = 3600,
+        .is_scale_milli = 3750, .vs_scale_milli = 14000,
+        .is_chan = 0u, .vs_chan = 1u,
+    },
+    [NTASI_SPKSAFE_RIGHT_WOOFER_1] = {
+        .name = "Right Woofer 1", .group = 1u,
+        .tr_coil_mdeg_per_w = 23000, .tr_magnet_mdeg_per_w = 40000,
+        .tau_coil_ms = 5600, .tau_magnet_ms = 197250,
+        .t_limit_mdeg = 140000, .t_headroom_mdeg = 10000,
+        .z_nominal_mohm = 3600,
+        .is_scale_milli = 3750, .vs_scale_milli = 14000,
+        .is_chan = 2u, .vs_chan = 3u,
+    },
+    [NTASI_SPKSAFE_LEFT_TWEETER] = {
+        .name = "Left Tweeter", .group = 0u,
+        .tr_coil_mdeg_per_w = 45000, .tr_magnet_mdeg_per_w = 50000,
+        .tau_coil_ms = 1300, .tau_magnet_ms = 73260,
+        .t_limit_mdeg = 140000, .t_headroom_mdeg = 10000,
+        .z_nominal_mohm = 3600,
+        .is_scale_milli = 3750, .vs_scale_milli = 14000,
+        .is_chan = 4u, .vs_chan = 5u,
+    },
+    [NTASI_SPKSAFE_RIGHT_TWEETER] = {
+        .name = "Right Tweeter", .group = 0u,
+        .tr_coil_mdeg_per_w = 45000, .tr_magnet_mdeg_per_w = 50000,
+        .tau_coil_ms = 1300, .tau_magnet_ms = 73260,
+        .t_limit_mdeg = 140000, .t_headroom_mdeg = 10000,
+        .z_nominal_mohm = 3600,
+        .is_scale_milli = 3750, .vs_scale_milli = 14000,
+        .is_chan = 6u, .vs_chan = 7u,
+    },
+    [NTASI_SPKSAFE_LEFT_WOOFER_2] = {
+        .name = "Left Woofer 2", .group = 1u,
+        .tr_coil_mdeg_per_w = 23000, .tr_magnet_mdeg_per_w = 40000,
+        .tau_coil_ms = 5600, .tau_magnet_ms = 197250,
+        .t_limit_mdeg = 140000, .t_headroom_mdeg = 10000,
+        .z_nominal_mohm = 3600,
+        .is_scale_milli = 3750, .vs_scale_milli = 14000,
+        .is_chan = 8u, .vs_chan = 9u,
+    },
+    [NTASI_SPKSAFE_RIGHT_WOOFER_2] = {
+        .name = "Right Woofer 2", .group = 1u,
+        .tr_coil_mdeg_per_w = 23000, .tr_magnet_mdeg_per_w = 40000,
+        .tau_coil_ms = 5600, .tau_magnet_ms = 197250,
+        .t_limit_mdeg = 140000, .t_headroom_mdeg = 10000,
+        .z_nominal_mohm = 3600,
+        .is_scale_milli = 3750, .vs_scale_milli = 14000,
+        .is_chan = 10u, .vs_chan = 11u,
+    },
+};
+
 /* ======================================================================== */
 /*  Model                                                                   */
 /* ======================================================================== */

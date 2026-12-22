@@ -322,6 +322,12 @@ static void test_init_script_hpf_by_speaker_kind(void)
         else
             check(w[i].value == NTASI_TAS2764_HPF_2HZ);
 
+        i = find_write(w, n, 0x00, NTASI_TAS2764_REG_TDM_CFG4);
+        check(i != (size_t)-1 &&
+              w[i].value == (NTASI_TAS2764_TDM_CFG4_TX_FILL_HIZ |
+                             NTASI_TAS2764_TDM_CFG4_TX_OFFSET_1 |
+                             NTASI_TAS2764_TDM_CFG4_TX_RISING));
+
         /* Sense slots must match the DT for every amp. */
         i = find_write(w, n, 0x00, NTASI_TAS2764_REG_TDM_CFG5);
         check(i != (size_t)-1);

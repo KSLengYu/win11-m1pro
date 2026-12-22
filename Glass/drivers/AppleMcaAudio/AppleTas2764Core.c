@@ -376,7 +376,10 @@ int ntasi_tas2764_build_init_script(const struct ntasi_tas2764_init_params *para
          (uint8_t)(NTASI_TAS2764_TDM_CFG1_RX_FALLING |
                    (uint8_t)((1u << NTASI_TAS2764_TDM_CFG1_51_SHIFT) &
                              NTASI_TAS2764_TDM_CFG1_51_MASK)));
-    emit(&ctx, 0x00, NTASI_TAS2764_REG_TDM_CFG4, NTASI_TAS2764_TDM_CFG4_TX_RISING);
+    emit(&ctx, 0x00, NTASI_TAS2764_REG_TDM_CFG4,
+         (uint8_t)(NTASI_TAS2764_TDM_CFG4_TX_FILL_HIZ |
+                   NTASI_TAS2764_TDM_CFG4_TX_OFFSET_1 |
+                   NTASI_TAS2764_TDM_CFG4_TX_RISING));
     emit(&ctx, 0x00, NTASI_TAS2764_REG_TDM_CFG0, rate_bits);
     emit(&ctx, 0x00, NTASI_TAS2764_REG_TDM_CFG3, cfg3);
 

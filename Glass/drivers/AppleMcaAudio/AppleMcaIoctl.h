@@ -62,6 +62,14 @@
 #define IOCTL_NTASI_MCA_GET_RENDER_SNAPSHOT                                              \
     CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x805, METHOD_BUFFERED, FILE_READ_ACCESS)
 
+/* Read the live voice-coil thermal supervisor state and I/V sense readings. */
+#define IOCTL_NTASI_MCA_GET_SAFETY_REPORT                                                \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x806, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+/* Read-only hardware diagnostic snapshot (DART, MCA, ADMAC, sense preview, GPIO). */
+#define IOCTL_NTASI_MCA_GET_DIAG_REPORT                                                  \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x807, METHOD_BUFFERED, FILE_READ_ACCESS)
+
 /* ------------------------------------------- speakerguardd v2 interlock -- */
 
 /*
@@ -295,6 +303,85 @@ typedef struct _NTASI_MCA_SAFETY_POSTURE {
     UCHAR RenderPermitted;
     UCHAR ThermalProtectionPresent; /* 1 once the in-driver supervisor is armed */
 } NTASI_MCA_SAFETY_POSTURE, *PNTASI_MCA_SAFETY_POSTURE;
+
+#define NTASI_MCA_SAFETY_IOCTL_VERSION 1u
+
+typedef struct _NTASI_MCA_SAFETY_IOCTL_REPORT {
+    ULONG   Version;
+    ULONG   Size;
+    ULONG   Verdict;
+    ULONG   TripMask;
+    ULONG   TripSpeaker;
+    ULONG   BaseDvc;
+    ULONG   SenseEverLiveMask;
+    UCHAR   Armed;
+    UCHAR   Tripped;
+    UCHAR   OutputActive;
+    UCHAR   SenseProven;
+    UCHAR   Dvc[NTASI_MCA_AMP_COUNT];
+    UCHAR   Reserved[2];
+    ULONG64 BlocksSeen;
+    LONG    CoilMilliDegC[NTASI_MCA_AMP_COUNT];
+    LONG    MagnetMilliDegC[NTASI_MCA_AMP_COUNT];
+    LONG    GainMilliDb[NTASI_MCA_AMP_COUNT];
+    LONG    PowerMilliW[NTASI_MCA_AMP_COUNT];
+    LONG    MeanAbsCurrentMa[NTASI_MCA_AMP_COUNT];
+    LONG    MeanAbsVoltageMv[NTASI_MCA_AMP_COUNT];
+    ULONG   QuietBlocks[NTASI_MCA_AMP_COUNT];
+} NTASI_MCA_SAFETY_IOCTL_REPORT, *PNTASI_MCA_SAFETY_IOCTL_REPORT;
+
+#define NTASI_MCA_DIAG_VERSION 1u
+#define NTASI_MCA_DIAG_GPIO_COUNT 224u
+#define NTASI_MCA_DIAG_SENSE_PREVIEW 24u
+
+typedef struct _NTASI_MCA_DIAG_REPORT {
+    ULONG   Version;
+    ULONG   Size;
+    ULONG   SenseUseRxb;
+    ULONG   DartError[2];
+    ULONG   DartTcr[2];
+    ULONG   DartTtbr0[2];
+    ULONG   DartStren[2];
+    ULONG   Mca0Status;
+    ULONG   Mca0SyncgenStatus;
+    ULONG   Mca0SyncgenMclkSel;
+    ULONG   Mca0PortEnables;
+    ULONG   Mca0PortClockSel;
+    ULONG   Mca0PortDataSel;
+    ULONG   Mca1PortEnables;
+    ULONG   Mca1PortClockSel;
+    ULONG   Mca1PortDataSel;
+    ULONG   TxSerdesStatus;
+    ULONG   TxSerdesConf;
+    ULONG   RxSerdesOffset;
+    ULONG   RxSerdesStatus;
+    ULONG   RxSerdesPort;
+    ULONG   RxSerdesConf;
+    ULONG   SwitchAdapterA0;
+    ULONG   SwitchAdapterB0;
+    ULONG   AdmacTxChan;
+    ULONG   AdmacRxChan;
+    ULONG   AdmacTxDescRing;
+    ULONG   AdmacTxReportRing;
+    ULONG   AdmacTxIntStatus;
+    ULONG   AdmacRxDescRing;
+    ULONG   AdmacRxReportRing;
+    ULONG   AdmacRxResidue;
+    ULONG   AdmacRxIntStatus;
+    ULONG   SenseNonZeroCount;
+    ULONG   SensePeakAbs;
+    LONG    SensePreview[NTASI_MCA_DIAG_SENSE_PREVIEW];
+    ULONG   AdtMca0aDma[4];
+    ULONG   AdtMca0bDma[4];
+    ULONG   GpioApSnapshot[NTASI_MCA_DIAG_GPIO_COUNT];
+    ULONG   SenseCluster;
+    ULONG   SenseSyncgenStatus;
+    ULONG   SenseSyncgenMclkSel;
+    UCHAR   AmpPwrCtrl[NTASI_MCA_AMP_COUNT];
+    UCHAR   AmpTdmCfg4[NTASI_MCA_AMP_COUNT];
+    UCHAR   AmpTdmCfg5[NTASI_MCA_AMP_COUNT];
+    UCHAR   AmpTdmCfg6[NTASI_MCA_AMP_COUNT];
+} NTASI_MCA_DIAG_REPORT, *PNTASI_MCA_DIAG_REPORT;
 
 /*
  * The capture report.  This is the evidence a single boot needs to answer, in

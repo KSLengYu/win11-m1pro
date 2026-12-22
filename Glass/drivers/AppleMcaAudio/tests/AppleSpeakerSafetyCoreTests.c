@@ -1008,11 +1008,90 @@ static void test_supervisor_group_linking(void)
     free(buf);
 }
 
+static void test_j316s_constants(void)
+{
+    const struct ntasi_spksafe_globals *g = &ntasi_spksafe_j414s_globals;
+    unsigned int i;
+    int used[12];
+
+    memset(used, 0, sizeof(used));
+    for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+        const struct ntasi_spksafe_speaker_cfg *c = &ntasi_spksafe_j316s_speakers[i];
+        const struct ntasi_tas2764_amp_desc *amp = NULL;
+        unsigned int j;
+
+        check(c->is_chan < 12u && c->vs_chan < 12u);
+        used[c->is_chan]++;
+        used[c->vs_chan]++;
+        check(c->t_limit_mdeg == 140000);
+        check(c->t_headroom_mdeg == 10000);
+        check(c->z_nominal_mohm == 3600);
+        check(c->is_scale_milli == 3750);
+        check(c->vs_scale_milli == 14000);
+        check(c->group < NTASI_SPKSAFE_GROUP_COUNT);
+
+        for (j = 0; j < NTASI_TAS2764_J414S_AMP_COUNT; j++) {
+            if (strcmp(ntasi_tas2764_j414s_amps[j].name, c->name) == 0) {
+                amp = &ntasi_tas2764_j414s_amps[j];
+                break;
+            }
+        }
+        check(amp != NULL);
+        if (amp != NULL) {
+            check(amp->imon_slot / 2u == c->is_chan);
+            check(amp->vmon_slot / 2u == c->vs_chan);
+        }
+    }
+    for (i = 0; i < 12u; i++) {
+        check(used[i] == 1);
+    }
+
+    {
+        const struct ntasi_spksafe_speaker_cfg *w =
+            &ntasi_spksafe_j316s_speakers[NTASI_SPKSAFE_LEFT_WOOFER_1];
+        const struct ntasi_spksafe_speaker_cfg *t =
+            &ntasi_spksafe_j316s_speakers[NTASI_SPKSAFE_LEFT_TWEETER];
+        struct ntasi_spksafe_speaker_state st;
+        struct ref_state ref;
+        struct ntasi_spksafe_supervisor sup;
+
+        check(w->tr_coil_mdeg_per_w == 23000 && w->tr_magnet_mdeg_per_w == 40000);
+        check(w->tau_coil_ms == 5600 && w->tau_magnet_ms == 197250);
+        check(w->group == 1u);
+        check(t->tr_coil_mdeg_per_w == 45000 && t->tr_magnet_mdeg_per_w == 50000);
+        check(t->tau_coil_ms == 1300 && t->tau_magnet_ms == 73260);
+        check(t->group == 0u);
+        check(t->tau_coil_ms < w->tau_coil_ms);
+        check(t->tr_coil_mdeg_per_w > w->tr_coil_mdeg_per_w);
+
+        check(ntasi_spksafe_speaker_init(&st, w, g, NTASI_SPKSAFE_AMP_GAIN_MDBV, true) ==
+              NTASI_SPKSAFE_OK);
+        ref_init(&ref, w, g, NTASI_SPKSAFE_AMP_GAIN_MDBV / 1000.0, true);
+        check(close_to(fx_to_double(st.min_gain_db), ref.min_gain, 0.05));
+
+        check(ntasi_spksafe_speaker_init(&st, t, g, NTASI_SPKSAFE_AMP_GAIN_MDBV, true) ==
+              NTASI_SPKSAFE_OK);
+        ref_init(&ref, t, g, NTASI_SPKSAFE_AMP_GAIN_MDBV / 1000.0, true);
+        check(close_to(fx_to_double(st.min_gain_db), ref.min_gain, 0.05));
+
+        ntasi_spksafe_supervisor_init(&sup, g, ntasi_spksafe_j316s_speakers,
+                                      (uint8_t)NTASI_TAS2764_DVC_FLOOR, true, 0);
+        check(!sup.armed);
+        check(!sup.tripped);
+        check(ntasi_spksafe_supervisor_verdict(&sup) == NTASI_SPKSAFE_VERDICT_MUTED);
+        check(sup.base_dvc == NTASI_TAS2764_DVC_LOCKED);
+        for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+            check(sup.dvc[i] == NTASI_TAS2764_DVC_LOCKED);
+        }
+    }
+}
+
 int main(void)
 {
     test_fx_basics();
     test_fx_log10();
     test_j414s_constants();
+    test_j316s_constants();
     test_min_gain_matches_reference();
     test_model_tracks_reference();
     test_silence_does_not_reduce();

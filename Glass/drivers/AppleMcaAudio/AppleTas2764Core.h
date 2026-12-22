@@ -151,6 +151,8 @@
 #define NTASI_TAS2764_TDM_CFG4_TX_MASK      0x01u
 #define NTASI_TAS2764_TDM_CFG4_TX_RISING    0x00u
 #define NTASI_TAS2764_TDM_CFG4_TX_FALLING   0x01u
+#define NTASI_TAS2764_TDM_CFG4_TX_OFFSET_1  0x02u /* 1 SBCLK for I2S (reset 0x13) */
+#define NTASI_TAS2764_TDM_CFG4_TX_FILL_HIZ  0x10u /* Hi-Z unused slots (reset 0x13) */
 
 /* TDM_CFG5/6: bit6 enable, bits[5:0] slot */
 #define NTASI_TAS2764_TDM_CFG5_VSNS_ENABLE  0x40u

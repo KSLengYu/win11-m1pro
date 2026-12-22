@@ -196,6 +196,21 @@ NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset)
  *   ps_sio -> ps_audio_p -> ps_sio_adma, plus the two I2C buses.
  * ps_mca0..3 are deliberately excluded: see AppleMcaPmgrRaise's comment.
  */
+static const ULONG ntasi_mca_t6000_power_chain[] = {
+    NTASI_MCA_T6000_PS_SIO,
+    NTASI_MCA_T6000_PS_AUDIO_P,
+    NTASI_MCA_T6000_PS_SIO_ADMA,
+    NTASI_MCA_T6000_PS_SPI_P,
+    NTASI_MCA_T6000_PS_UART_P,
+    NTASI_MCA_T6000_PS_SIO_CPU,
+    NTASI_MCA_T6000_PS_I2C1,
+    NTASI_MCA_T6000_PS_I2C2,
+    NTASI_MCA_T6000_PS_I2C3,
+};
+
+C_ASSERT(RTL_NUMBER_OF(ntasi_mca_t6000_power_chain) <=
+         RTL_NUMBER_OF(((PNTASI_MCA_ADAPTER)0)->Telemetry.PmgrBefore));
+
 NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
 {
     static const ULONG j414s_chain[] = {
@@ -220,11 +235,13 @@ NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
         NTASI_MCA_T8103_PS_I2C1,
         NTASI_MCA_T8103_PS_I2C3,
     };
-    const ULONG *chain = Adapter->IsT8103 ? t8103_chain
-                                          : (Adapter->IsT6030 ? t6030_chain : j414s_chain);
-    const ULONG count = Adapter->IsT8103 ? RTL_NUMBER_OF(t8103_chain)
-                                         : (Adapter->IsT6030 ? RTL_NUMBER_OF(t6030_chain)
-                                                             : RTL_NUMBER_OF(j414s_chain));
+    const ULONG *chain = Adapter->IsT6000 ? ntasi_mca_t6000_power_chain
+                                          : (Adapter->IsT8103 ? t8103_chain
+                                             : (Adapter->IsT6030 ? t6030_chain : j414s_chain));
+    const ULONG count = Adapter->IsT6000 ? RTL_NUMBER_OF(ntasi_mca_t6000_power_chain)
+                                         : (Adapter->IsT8103 ? RTL_NUMBER_OF(t8103_chain)
+                                            : (Adapter->IsT6030 ? RTL_NUMBER_OF(t6030_chain)
+                                                                : RTL_NUMBER_OF(j414s_chain)));
     ULONG i;
 
     for (i = 0; i < count; i++) {
@@ -266,6 +283,10 @@ NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter)
 
 VOID AppleMcaPowerDownChain(PNTASI_MCA_ADAPTER Adapter)
 {
+    /* T6000 SIO/audio/SPI/UART/I2C domains are shared; never gate them off. */
+    if (Adapter->IsT6000) {
+        return;
+    }
     /* Reverse order of the raise, and only the leaves we own. */
     if (Adapter->IsT8103) {
         (VOID)AppleMcaPmgrLower(Adapter, NTASI_MCA_T8103_PS_I2C3);
@@ -315,11 +336,22 @@ NTSTATUS AppleMcaGpioSetOutputOn(PNTASI_MCA_ADAPTER Adapter, ULONG ResourceIndex
     if (gpio == NULL)
         return STATUS_DEVICE_NOT_READY;
 
-    if (Adapter->MappedLength[ResourceIndex] < sizeof(ULONG) ||
-        Pin > (Adapter->MappedLength[ResourceIndex] - sizeof(ULONG)) /
-                  NTASI_MCA_GPIO_REG_STRIDE)
-        return STATUS_INVALID_PARAMETER;
-    offset = Pin * NTASI_MCA_GPIO_REG_STRIDE;
+    if (Adapter->IsT6000) {
+        if (!((ResourceIndex == NTASI_MCA_RES_GPIO_AP &&
+               Pin == NTASI_MCA_T6000_GPIO_SPEAKER_SDZ) ||
+              (ResourceIndex == NTASI_MCA_RES_GPIO_NUB &&
+               Pin == NTASI_MCA_T6000_GPIO_NUB_JACK_RESET)))
+            return STATUS_INVALID_PARAMETER;
+        if (Adapter->MappedLength[ResourceIndex] < sizeof(ULONG))
+            return STATUS_INVALID_PARAMETER;
+        offset = 0u;
+    } else {
+        if (Adapter->MappedLength[ResourceIndex] < sizeof(ULONG) ||
+            Pin > (Adapter->MappedLength[ResourceIndex] - sizeof(ULONG)) /
+                      NTASI_MCA_GPIO_REG_STRIDE)
+            return STATUS_INVALID_PARAMETER;
+        offset = Pin * NTASI_MCA_GPIO_REG_STRIDE;
+    }
 
     value = AppleMcaRead32(gpio, offset);
 
@@ -332,6 +364,12 @@ NTSTATUS AppleMcaGpioSetOutputOn(PNTASI_MCA_ADAPTER Adapter, ULONG ResourceIndex
         value |= NTASI_MCA_GPIO_DATA_MASK;
 
     AppleMcaWrite32(gpio, offset, value);
+    if (Adapter->IsT6000 &&
+        ((AppleMcaRead32(gpio, offset) ^ value) &
+         (NTASI_MCA_GPIO_MODE_MASK | NTASI_MCA_GPIO_PERIPH_MASK |
+          NTASI_MCA_GPIO_DATA_MASK)) != 0u) {
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -341,6 +379,27 @@ NTSTATUS AppleMcaGpioSetOutput(PNTASI_MCA_ADAPTER Adapter, ULONG Pin, BOOLEAN Hi
 }
 
 /* --------------------------------------------------------------- I2C ---- */
+
+#define MCA_I2C_CTL_UNJAM   (1u << 8)
+#define MCA_I2C_CTL_ENABLE  (1u << 11)
+#define MCA_I2C_REG_REV     0x28u
+#define MCA_I2C_REG_IMASK   0x18u
+
+VOID AppleMcaI2cInitializeBus(PVOID Bus)
+{
+    /* arm-io 24 MHz clock: 24 MHz / (16 * 15) = 100 kHz. */
+    ULONG ctl = NTASI_I2C_CTL_CLEAR_FIFOS | MCA_I2C_CTL_UNJAM | 15u;
+
+    if (Bus == NULL) {
+        return;
+    }
+    if (AppleMcaRead32(Bus, MCA_I2C_REG_REV) >= 6u) {
+        ctl |= MCA_I2C_CTL_ENABLE;
+    }
+    AppleMcaWrite32(Bus, MCA_I2C_REG_IMASK, 0u);
+    AppleMcaWrite32(Bus, NTASI_I2C_REG_CTL, ctl);
+    AppleMcaWrite32(Bus, NTASI_I2C_REG_SMSTA, NTASI_I2C_SMSTA_CLEAR_ALL);
+}
 
 static NTSTATUS AppleMcaI2cWaitIdle(PVOID base)
 {

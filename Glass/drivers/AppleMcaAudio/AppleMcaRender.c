@@ -489,8 +489,8 @@ static VOID AppleMcaRenderCaptureLocked(PNTASI_MCA_ADAPTER Adapter)
  * permitting output.  Repeating a period would be an audible buzz at exactly
  * the moment the driver is least sure of itself.
  */
-static VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
-                                           ULONG64 Offset)
+VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
+                                    ULONG64 Offset)
 {
     PNTASI_MCA_RENDER ren = &Adapter->Render;
     ULONG frame_bytes = ntasi_mca_render_frame_bytes(ren->Desc);
@@ -689,18 +689,6 @@ VOID AppleMcaRenderRefillLocked(PNTASI_MCA_ADAPTER Adapter)
     }
 
     for (k = 0; k < periods; k++) {
-        uint64_t offset = 0;
-
-        if (ntasi_mca_ring_completed_offset(&ren->Ring, first, k, &offset) !=
-            NTASI_MCA_DMA_OK) {
-            ntasi_mca_ring_fault(&ren->Ring);
-            break;
-        }
-
-        AppleMcaRenderFillPeriodLocked(Adapter, offset);
-
-        /* Data first, descriptor second.  The reverse would let the
-         * controller read a period the mixer has not finished writing. */
         if (!NT_SUCCESS(AppleMcaDmaQueueRenderPeriod(Adapter))) {
             break;
         }

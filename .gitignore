@@ -1,0 +1,31 @@
+# Signing keys, certificates, and registry exports
+*.pfx
+*.key
+*.p12
+*.pem
+*.cer
+*.reg
+
+# Build outputs, firmware images, and OS media
+*.sys
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.fd
+*.bin
+*.macho
+*.wim
+*.iso
+*.zip
+*.cat
+*.cdf
+*.img
+
+# Local workspace artifacts
+logs/
+dist/
+__pycache__/
+*.pyc
+.DS_Store

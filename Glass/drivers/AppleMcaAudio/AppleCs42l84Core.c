@@ -549,8 +549,9 @@ int ntasi_cs42l84_build_capture_start(const struct ntasi_cs42l84_capture_params 
     return ntasi_cs42l84_audit_script(out, n);
 }
 
-int ntasi_cs42l84_build_capture_stop(struct ntasi_cs42l84_write *out,
-                                     size_t capacity, size_t *out_count)
+int ntasi_cs42l84_build_capture_stop_ex(bool stop_clocks,
+                                        struct ntasi_cs42l84_write *out,
+                                        size_t capacity, size_t *out_count)
 {
     size_t n = 0;
 
@@ -559,18 +560,305 @@ int ntasi_cs42l84_build_capture_stop(struct ntasi_cs42l84_write *out,
     }
 
     EMIT(NTASI_CS42L84_REG_ASP_TX_EN, NTASI_CS42L84_ASP_TX_EN_CH1, 0x00u);
-    EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2,
-         NTASI_CS42L84_MSM_BLOCK_EN2_ASP | NTASI_CS42L84_MSM_BLOCK_EN2_BUS |
-             NTASI_CS42L84_MSM_BLOCK_EN2_ADC,
-         0x00u);
-    EMIT(NTASI_CS42L84_REG_ASP_CTL, NTASI_CS42L84_ASP_CTL_BCLK_EN, 0x00u);
+    if (stop_clocks) {
+        EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2,
+             NTASI_CS42L84_MSM_BLOCK_EN2_ASP | NTASI_CS42L84_MSM_BLOCK_EN2_BUS |
+                 NTASI_CS42L84_MSM_BLOCK_EN2_ADC,
+             0x00u);
+        EMIT(NTASI_CS42L84_REG_ASP_CTL, NTASI_CS42L84_ASP_CTL_BCLK_EN, 0x00u);
 
-    /* Disconnect the PLL before stopping it: the same ordering rule as the
-     * start path, in reverse. */
-    EMIT(NTASI_CS42L84_REG_CCM_CTL1, 0xFFu, NTASI_CS42L84_CCM_CTL1_RCO);
-    EMIT(NTASI_CS42L84_REG_PLL_CTL1, NTASI_CS42L84_PLL_CTL1_EN, 0x00u);
-    EMIT(NTASI_CS42L84_REG_CCM_CTL4, NTASI_CS42L84_CCM_CTL4_REFCLK_EN, 0x00u);
+        /* Disconnect the PLL before stopping it: the same ordering rule as the
+         * start path, in reverse. */
+        EMIT(NTASI_CS42L84_REG_CCM_CTL1, 0xFFu, NTASI_CS42L84_CCM_CTL1_RCO);
+        EMIT(NTASI_CS42L84_REG_PLL_CTL1, NTASI_CS42L84_PLL_CTL1_EN, 0x00u);
+        EMIT(NTASI_CS42L84_REG_CCM_CTL4, NTASI_CS42L84_CCM_CTL4_REFCLK_EN, 0x00u);
+    } else {
+        EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2, NTASI_CS42L84_MSM_BLOCK_EN2_ADC, 0x00u);
+    }
 
     *out_count = n;
     return ntasi_cs42l84_audit_script(out, n);
+}
+
+int ntasi_cs42l84_build_capture_stop(struct ntasi_cs42l84_write *out,
+                                     size_t capacity, size_t *out_count)
+{
+    return ntasi_cs42l84_build_capture_stop_ex(true, out, capacity, out_count);
+}
+
+/* -------------------------------------------- headphone DAC playback --- */
+
+static int32_t cs42l84_clamp_dac_vol(int32_t half_db)
+{
+    if (half_db < NTASI_CS42L84_DAC_VOL_MIN) {
+        return NTASI_CS42L84_DAC_VOL_MIN;
+    }
+    if (half_db > NTASI_CS42L84_DAC_VOL_MAX) {
+        return NTASI_CS42L84_DAC_VOL_MAX;
+    }
+    return half_db;
+}
+
+int ntasi_cs42l84_audit_playback_script(const struct ntasi_cs42l84_write *writes,
+                                        size_t count)
+{
+    size_t i;
+    bool have_cha_lsb = false;
+    bool have_chb_lsb = false;
+    uint8_t cha_lsb = 0u;
+    uint8_t chb_lsb = 0u;
+
+    if (writes == NULL && count != 0u) {
+        return NTASI_CS42L84_ERR_ARGUMENT;
+    }
+
+    for (i = 0; i < count; i++) {
+        const struct ntasi_cs42l84_write *w = &writes[i];
+        uint8_t effective = (uint8_t)(w->value & w->mask);
+
+        switch (w->reg) {
+        case NTASI_CS42L84_REG_DAC_CTL2:
+            return NTASI_CS42L84_ERR_SAFETY;
+        case NTASI_CS42L84_REG_DAC_CHA_VOL_LSB:
+            cha_lsb = effective;
+            have_cha_lsb = true;
+            break;
+        case NTASI_CS42L84_REG_DAC_CHA_VOL_MSB:
+            if ((effective & 0xFEu) != 0u) {
+                return NTASI_CS42L84_ERR_SAFETY;
+            }
+            if ((effective & 0x01u) == 0u && (!have_cha_lsb || cha_lsb != 0u)) {
+                return NTASI_CS42L84_ERR_SAFETY;
+            }
+            break;
+        case NTASI_CS42L84_REG_DAC_CHB_VOL_LSB:
+            chb_lsb = effective;
+            have_chb_lsb = true;
+            break;
+        case NTASI_CS42L84_REG_DAC_CHB_VOL_MSB:
+            if ((effective & 0xFEu) != 0u) {
+                return NTASI_CS42L84_ERR_SAFETY;
+            }
+            if ((effective & 0x01u) == 0u && (!have_chb_lsb || chb_lsb != 0u)) {
+                return NTASI_CS42L84_ERR_SAFETY;
+            }
+            break;
+        case NTASI_CS42L84_REG_BUS_DAC_SRC: {
+            uint8_t a = (uint8_t)(effective & 0x0Fu);
+            uint8_t b = (uint8_t)((effective >> 4) & 0x0Fu);
+            if ((a != NTASI_CS42L84_SRC_BLANK && a != NTASI_CS42L84_SRC_ASP_RX_CH1 &&
+                 a != NTASI_CS42L84_SRC_ASP_RX_CH2) ||
+                (b != NTASI_CS42L84_SRC_BLANK && b != NTASI_CS42L84_SRC_ASP_RX_CH1 &&
+                 b != NTASI_CS42L84_SRC_ASP_RX_CH2)) {
+                return NTASI_CS42L84_ERR_SAFETY;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    return NTASI_CS42L84_OK;
+}
+
+static int cs42l84_emit_dac_volume_locked(int32_t vol_l_half_db, int32_t vol_r_half_db,
+                                          struct ntasi_cs42l84_write *out,
+                                          size_t capacity, size_t *io_n)
+{
+    int32_t vl = cs42l84_clamp_dac_vol(vol_l_half_db);
+    int32_t vr = cs42l84_clamp_dac_vol(vol_r_half_db);
+    uint16_t ul = (uint16_t)((uint32_t)vl & 0x1FFu);
+    uint16_t ur = (uint16_t)((uint32_t)vr & 0x1FFu);
+    size_t n = *io_n;
+
+    EMIT(NTASI_CS42L84_REG_FRZ_CTL, NTASI_CS42L84_FRZ_CTL_ENGAGE,
+         NTASI_CS42L84_FRZ_CTL_ENGAGE);
+    EMIT(NTASI_CS42L84_REG_DAC_CHA_VOL_LSB, 0xFFu, (uint8_t)(ul & 0xFFu));
+    EMIT(NTASI_CS42L84_REG_DAC_CHA_VOL_MSB, 0xFFu, (uint8_t)((ul >> 8) & 0x01u));
+    EMIT(NTASI_CS42L84_REG_DAC_CHB_VOL_LSB, 0xFFu, (uint8_t)(ur & 0xFFu));
+    EMIT(NTASI_CS42L84_REG_DAC_CHB_VOL_MSB, 0xFFu, (uint8_t)((ur >> 8) & 0x01u));
+    EMIT(NTASI_CS42L84_REG_FRZ_CTL, NTASI_CS42L84_FRZ_CTL_ENGAGE, 0x00u);
+
+    *io_n = n;
+    return NTASI_CS42L84_OK;
+}
+
+int ntasi_cs42l84_build_dac_volume(int32_t vol_l_half_db, int32_t vol_r_half_db,
+                                   struct ntasi_cs42l84_write *out,
+                                   size_t capacity, size_t *out_count)
+{
+    size_t n = 0;
+    int rc;
+
+    if (out == NULL || out_count == NULL) {
+        return NTASI_CS42L84_ERR_ARGUMENT;
+    }
+
+    rc = cs42l84_emit_dac_volume_locked(vol_l_half_db, vol_r_half_db, out, capacity, &n);
+    if (rc != NTASI_CS42L84_OK) {
+        return rc;
+    }
+    *out_count = n;
+    return ntasi_cs42l84_audit_playback_script(out, n);
+}
+
+int ntasi_cs42l84_build_dac_mute(bool mute, struct ntasi_cs42l84_write *out,
+                                 size_t capacity, size_t *out_count)
+{
+    size_t n = 0;
+
+    if (out == NULL || out_count == NULL) {
+        return NTASI_CS42L84_ERR_ARGUMENT;
+    }
+
+    EMIT(NTASI_CS42L84_REG_DAC_CTL1, NTASI_CS42L84_DAC_CTL1_UNMUTE,
+         mute ? 0x00u : NTASI_CS42L84_DAC_CTL1_UNMUTE);
+    *out_count = n;
+    return ntasi_cs42l84_audit_playback_script(out, n);
+}
+
+int ntasi_cs42l84_build_playback_start(const struct ntasi_cs42l84_playback_params *p,
+                                       struct ntasi_cs42l84_write *out,
+                                       size_t capacity, size_t *out_count,
+                                       size_t *out_split)
+{
+    const struct ntasi_cs42l84_pll_params *pll = NULL;
+    uint8_t rate_code = 0;
+    uint8_t mclk_f = 0;
+    uint8_t fsync_lo = 0;
+    uint8_t fsync_hi = 0;
+    size_t n = 0;
+    int rc;
+
+    if (p == NULL || out == NULL || out_count == NULL || out_split == NULL) {
+        return NTASI_CS42L84_ERR_ARGUMENT;
+    }
+    if (p->sample_width != 16u && p->sample_width != 24u && p->sample_width != 32u) {
+        return NTASI_CS42L84_ERR_WIDTH;
+    }
+
+    rc = ntasi_cs42l84_samp_rate_code(p->sample_rate, &rate_code);
+    if (rc != NTASI_CS42L84_OK) {
+        return rc;
+    }
+    rc = ntasi_cs42l84_pll_lookup(p->bclk, &pll);
+    if (rc != NTASI_CS42L84_OK) {
+        return rc;
+    }
+    rc = ntasi_cs42l84_mclk_freq_bits(pll->mclk_int, &mclk_f);
+    if (rc != NTASI_CS42L84_OK) {
+        return rc;
+    }
+    rc = ntasi_cs42l84_fsync_regs(p->bclk, p->sample_rate, &fsync_lo, &fsync_hi);
+    if (rc != NTASI_CS42L84_OK) {
+        return rc;
+    }
+
+    /* Keep DAC muted while configuring routing, clocks, and volume. */
+    EMIT(NTASI_CS42L84_REG_DAC_CTL1, NTASI_CS42L84_DAC_CTL1_UNMUTE, 0x00u);
+
+    if (p->configure_clocks) {
+        EMIT(NTASI_CS42L84_REG_ASP_FSYNC_CTL2,
+             NTASI_CS42L84_ASP_FSYNC_CTL2_PERIOD_LO_MASK, fsync_lo);
+        EMIT(NTASI_CS42L84_REG_ASP_FSYNC_CTL3,
+             NTASI_CS42L84_ASP_FSYNC_CTL3_PERIOD_HI_MASK, fsync_hi);
+        EMIT(NTASI_CS42L84_REG_CCM_SAMP_RATE, 0xFFu, rate_code);
+    }
+
+    /* ASP RX channel widths ("bits - 1") and DAC routing: CH1 -> DACA, CH2 -> DACB. */
+    EMIT(NTASI_CS42L84_REG_ASP_RX_CH1_WIDTH, 0xFFu, (uint8_t)(p->sample_width - 1u));
+    EMIT(NTASI_CS42L84_REG_ASP_RX_CH2_WIDTH, 0xFFu, (uint8_t)(p->sample_width - 1u));
+    EMIT(NTASI_CS42L84_REG_BUS_DAC_SRC, 0xFFu,
+         (uint8_t)((NTASI_CS42L84_SRC_ASP_RX_CH1 << NTASI_CS42L84_BUS_DAC_SRC_DACA_SHIFT) |
+                   (NTASI_CS42L84_SRC_ASP_RX_CH2 << NTASI_CS42L84_BUS_DAC_SRC_DACB_SHIFT)));
+
+    /* Power DAC + BUS + ASP blocks before PLL startup (FILT+ charging rule). */
+    EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2,
+         NTASI_CS42L84_MSM_BLOCK_EN2_ASP | NTASI_CS42L84_MSM_BLOCK_EN2_BUS |
+             NTASI_CS42L84_MSM_BLOCK_EN2_DAC,
+         NTASI_CS42L84_MSM_BLOCK_EN2_ASP | NTASI_CS42L84_MSM_BLOCK_EN2_BUS |
+             NTASI_CS42L84_MSM_BLOCK_EN2_DAC);
+    EMIT(NTASI_CS42L84_REG_ASP_CTL, NTASI_CS42L84_ASP_CTL_BCLK_EN,
+         NTASI_CS42L84_ASP_CTL_BCLK_EN);
+    EMIT(NTASI_CS42L84_REG_ASP_RX_EN,
+         NTASI_CS42L84_ASP_RX_EN_CH1 | NTASI_CS42L84_ASP_RX_EN_CH2,
+         NTASI_CS42L84_ASP_RX_EN_CH1 | NTASI_CS42L84_ASP_RX_EN_CH2);
+
+    if (p->configure_clocks) {
+        EMIT(NTASI_CS42L84_REG_CCM_CTL4, NTASI_CS42L84_CCM_CTL4_REFCLK_EN,
+             NTASI_CS42L84_CCM_CTL4_REFCLK_EN);
+        if (pll->use_pll != 0u) {
+            EMIT(NTASI_CS42L84_REG_CCM_CTL3, NTASI_CS42L84_CCM_CTL3_REFCLK_DIV_MASK,
+                 cs42l84_field(pll->bclk_prediv, NTASI_CS42L84_CCM_CTL3_REFCLK_DIV_MASK,
+                               NTASI_CS42L84_CCM_CTL3_REFCLK_DIV_SHIFT));
+            EMIT(NTASI_CS42L84_REG_PLL_DIV_INT, 0xFFu, pll->div_int);
+            EMIT(NTASI_CS42L84_REG_PLL_DIV_FRAC0, 0xFFu,
+                 (uint8_t)(pll->div_frac & 0xFFu));
+            EMIT(NTASI_CS42L84_REG_PLL_DIV_FRAC1, 0xFFu,
+                 (uint8_t)((pll->div_frac >> 8) & 0xFFu));
+            EMIT(NTASI_CS42L84_REG_PLL_DIV_FRAC2, 0xFFu,
+                 (uint8_t)((pll->div_frac >> 16) & 0xFFu));
+            EMIT(NTASI_CS42L84_REG_PLL_CTL1, NTASI_CS42L84_PLL_CTL1_MODE_MASK,
+                 cs42l84_field(pll->mode, NTASI_CS42L84_PLL_CTL1_MODE_MASK,
+                               NTASI_CS42L84_PLL_CTL1_MODE_SHIFT));
+            EMIT(NTASI_CS42L84_REG_PLL_DIVOUT, 0xFFu, pll->divout);
+            EMIT(NTASI_CS42L84_REG_PLL_CTL1, NTASI_CS42L84_PLL_CTL1_EN,
+                 NTASI_CS42L84_PLL_CTL1_EN);
+        }
+        *out_split = n;
+        EMIT(NTASI_CS42L84_REG_CCM_CTL1,
+             NTASI_CS42L84_CCM_CTL1_MCLK_SRC_MASK | NTASI_CS42L84_CCM_CTL1_MCLK_FREQ_MASK,
+             (uint8_t)((pll->use_pll != 0u ? NTASI_CS42L84_CCM_CTL1_MCLK_SRC_PLL
+                                           : NTASI_CS42L84_CCM_CTL1_MCLK_SRC_BCLK) |
+                       cs42l84_field(mclk_f, NTASI_CS42L84_CCM_CTL1_MCLK_FREQ_MASK,
+                                     NTASI_CS42L84_CCM_CTL1_MCLK_FREQ_SHIFT)));
+    } else {
+        *out_split = n;
+    }
+
+    rc = cs42l84_emit_dac_volume_locked(p->vol_l_half_db, p->vol_r_half_db, out,
+                                        capacity, &n);
+    if (rc != NTASI_CS42L84_OK) {
+        return rc;
+    }
+
+    EMIT(NTASI_CS42L84_REG_DAC_CTL1, NTASI_CS42L84_DAC_CTL1_UNMUTE,
+         p->muted ? 0x00u : NTASI_CS42L84_DAC_CTL1_UNMUTE);
+
+    *out_count = n;
+    return ntasi_cs42l84_audit_playback_script(out, n);
+}
+
+int ntasi_cs42l84_build_playback_stop(bool stop_clocks,
+                                      struct ntasi_cs42l84_write *out,
+                                      size_t capacity, size_t *out_count)
+{
+    size_t n = 0;
+
+    if (out == NULL || out_count == NULL) {
+        return NTASI_CS42L84_ERR_ARGUMENT;
+    }
+
+    /* Always mute the DAC first to avoid pops. */
+    EMIT(NTASI_CS42L84_REG_DAC_CTL1, NTASI_CS42L84_DAC_CTL1_UNMUTE, 0x00u);
+    if (stop_clocks) {
+        EMIT(NTASI_CS42L84_REG_CCM_CTL1, 0xFFu, NTASI_CS42L84_CCM_CTL1_RCO);
+        EMIT(NTASI_CS42L84_REG_PLL_CTL1, NTASI_CS42L84_PLL_CTL1_EN, 0x00u);
+        EMIT(NTASI_CS42L84_REG_CCM_CTL4, NTASI_CS42L84_CCM_CTL4_REFCLK_EN, 0x00u);
+        EMIT(NTASI_CS42L84_REG_ASP_RX_EN,
+             NTASI_CS42L84_ASP_RX_EN_CH1 | NTASI_CS42L84_ASP_RX_EN_CH2, 0x00u);
+        EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2,
+             NTASI_CS42L84_MSM_BLOCK_EN2_ASP | NTASI_CS42L84_MSM_BLOCK_EN2_BUS |
+                 NTASI_CS42L84_MSM_BLOCK_EN2_DAC,
+             0x00u);
+        EMIT(NTASI_CS42L84_REG_ASP_CTL, NTASI_CS42L84_ASP_CTL_BCLK_EN, 0x00u);
+    } else {
+        EMIT(NTASI_CS42L84_REG_ASP_RX_EN,
+             NTASI_CS42L84_ASP_RX_EN_CH1 | NTASI_CS42L84_ASP_RX_EN_CH2, 0x00u);
+        EMIT(NTASI_CS42L84_REG_MSM_BLOCK_EN2, NTASI_CS42L84_MSM_BLOCK_EN2_DAC, 0x00u);
+    }
+
+    *out_count = n;
+    return ntasi_cs42l84_audit_playback_script(out, n);
 }

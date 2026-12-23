@@ -228,6 +228,11 @@
 #define NTASI_MCA_MIC_PERIOD_FRAMES 1024u
 #define NTASI_MCA_MIC_PERIODS       4u
 
+/* The 3.5 mm headphone endpoint's DMA geometry (cluster 2 TXA / ADMAC ch 8). */
+#define NTASI_MCA_HEADPHONE_PERIOD_FRAMES 480u
+#define NTASI_MCA_HEADPHONE_PERIODS       8u
+#define NTASI_MCA_HEADPHONE_FRAME_BYTES   8u /* stereo 32-bit words */
+
 /* How often the capture rings are drained.  There is no interrupt: see
  * README.md, "No interrupt by design".  2 ms divides the 10 ms (480-frame)
  * render period evenly, eliminating the 8/12 ms notification beat. */
@@ -555,6 +560,15 @@ typedef struct _NTASI_MCA_ADAPTER {
     BOOLEAN             SafetyArmed;
 
     /* CS42L84 state, owned by AppleMcaJack.c. */
+    WDFWAITLOCK         JackLock;
+    WDFWORKITEM         JackPollWorkItem;
+    volatile LONG       JackPollQueued;
+    ULONG               JackPollTicks;
+    ULONG               JackStreamMask;  /* bit 0 = headphone TX, bit 1 = mic RX */
+    ULONG               JackActiveRate;
+    LONG                HeadphoneVolHalfDb[2]; /* [-256, 0], default -12 (-6.0 dB) */
+    BOOLEAN             HeadphoneMuted;
+    NTASI_MCA_RENDER    HeadphoneRender;
     BOOLEAN             JackReady;
     UCHAR               JackTipState;
     UCHAR               JackRingState;
@@ -564,6 +578,12 @@ typedef struct _NTASI_MCA_ADAPTER {
     PVOID               AcxCircuit;      /* ACXCIRCUIT; opaque here */
     PVOID               AcxStreamContext;
     BOOLEAN             AcxStreamRunning;
+
+    /* ACX 3.5 mm headphone render endpoint, owned by AppleMcaAcxHeadphone.c. */
+    PVOID               AcxHeadphoneCircuit;
+    PVOID               AcxHeadphoneJack;
+    PVOID               AcxHeadphoneStreamContext;
+    BOOLEAN             AcxHeadphoneStreamRunning;
 
     /* ACX render endpoint, owned by AppleMcaAcxRender.c.  Only ever created
      * when RenderPermitted; see the header comment in that file. */
@@ -731,6 +751,17 @@ VOID     AppleMcaSenseStop(PNTASI_MCA_ADAPTER Adapter);
 /* Called from the capture timer with CaptureLock held. */
 VOID     AppleMcaSenseDrainLocked(PNTASI_MCA_ADAPTER Adapter);
 
+/* ---- headphone render (AppleMcaDma.c, cluster 2 TXA / ADMAC ch 8) ------- */
+
+NTSTATUS AppleMcaDmaSetupHeadphoneRender(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
+NTSTATUS AppleMcaDmaConfigureHeadphoneRender(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaDmaStartHeadphoneRender(PNTASI_MCA_ADAPTER Adapter, BOOLEAN ConnectPort);
+VOID     AppleMcaDmaStopHeadphoneRender(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaDmaReleaseHeadphoneRender(PNTASI_MCA_ADAPTER Adapter);
+ULONG    AppleMcaDmaReclaimHeadphoneRender(PNTASI_MCA_ADAPTER Adapter,
+                                           ULONG64 *OutFirstOffset);
+NTSTATUS AppleMcaDmaQueueHeadphoneRenderPeriod(PNTASI_MCA_ADAPTER Adapter);
+
 /* ---- AppleMcaJack.c: the CS42L84 and the headset microphone ------------ */
 
 NTSTATUS AppleMcaJackStart(PNTASI_MCA_ADAPTER Adapter);
@@ -741,8 +772,22 @@ VOID     AppleMcaJackPoll(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
                                   ULONG SampleWidth);
 VOID     AppleMcaJackStopCapture(PNTASI_MCA_ADAPTER Adapter);
+/* Start/stop the headphone playback stream (codec DAC + cluster 2 TXA + ADMAC 8). */
+NTSTATUS AppleMcaJackStartPlayback(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
+VOID     AppleMcaJackStopPlayback(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaJackSetHeadphoneVolume(PNTASI_MCA_ADAPTER Adapter, ULONG Channel,
+                                        LONG HalfDb);
+NTSTATUS AppleMcaJackSetHeadphoneMute(PNTASI_MCA_ADAPTER Adapter, BOOLEAN Muted);
 /* Called from the capture timer with CaptureLock held. */
 VOID     AppleMcaJackDrainLocked(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaJackRefillLocked(PNTASI_MCA_ADAPTER Adapter);
+
+/* ---- AppleMcaAcxHeadphone.c: the ACX 3.5 mm headphone endpoint --------- */
+
+NTSTATUS AppleMcaAcxCreateHeadphoneCircuit(PNTASI_MCA_ADAPTER Adapter);
+ULONG    AppleMcaAcxHeadphoneFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
+                                         ULONG Frames);
+VOID     AppleMcaAcxNotifyHeadphoneJack(PNTASI_MCA_ADAPTER Adapter);
 
 /* ---- AppleMcaAcx.c: the ACX capture endpoint --------------------------- */
 

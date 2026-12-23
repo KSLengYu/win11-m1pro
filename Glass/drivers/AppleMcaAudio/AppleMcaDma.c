@@ -206,6 +206,14 @@ static ULONG64 AppleMcaArenaRenderBytes(VOID)
                              NTASI_MCA_DART_PAGE_SIZE);
 }
 
+static ULONG64 AppleMcaArenaHeadphoneBytes(VOID)
+{
+    return AppleMcaAlignUp64((ULONG64)NTASI_MCA_HEADPHONE_PERIOD_FRAMES *
+                                 NTASI_MCA_HEADPHONE_FRAME_BYTES *
+                                 NTASI_MCA_HEADPHONE_PERIODS,
+                             NTASI_MCA_DART_PAGE_SIZE);
+}
+
 static ULONG64 AppleMcaArenaMicOffset(ULONG SensePeriods)
 {
     return NTASI_MCA_ARENA_TABLE_BYTES + AppleMcaArenaSenseBytes(SensePeriods);
@@ -216,10 +224,15 @@ static ULONG64 AppleMcaArenaRenderOffset(ULONG SensePeriods)
     return AppleMcaArenaMicOffset(SensePeriods) + AppleMcaArenaMicBytes();
 }
 
+static ULONG64 AppleMcaArenaHeadphoneOffset(ULONG SensePeriods)
+{
+    return AppleMcaArenaRenderOffset(SensePeriods) + AppleMcaArenaRenderBytes();
+}
+
 static ULONG AppleMcaArenaBytes(ULONG SensePeriods)
 {
-    return (ULONG)(AppleMcaArenaRenderOffset(SensePeriods) +
-                   AppleMcaArenaRenderBytes());
+    return (ULONG)(AppleMcaArenaHeadphoneOffset(SensePeriods) +
+                   AppleMcaArenaHeadphoneBytes());
 }
 
 static MEMORY_CACHING_TYPE AppleMcaArenaCacheType(PNTASI_MCA_ADAPTER Adapter)
@@ -1882,6 +1895,401 @@ NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter)
     }
 
     AppleMcaRenderFillPeriodLocked(Adapter, addr - ren->Ring.cfg.iova_base);
+
+    KeMemoryBarrier();
+    for (w = 0; w < 4u; w++) {
+        AppleMcaWrite32(admac, ntasi_admac_reg_desc_write(ch), words[w]);
+    }
+    ren->PeriodsQueued++;
+    return STATUS_SUCCESS;
+}
+
+/* ========================================= 3.5 mm headphone TX (cluster 2) == */
+
+static const struct ntasi_mca_render_desc ntasi_mca_jack_render = {
+    /* .name */ "headphone-out",
+    /* .cluster */ NTASI_MCA_J414S_JACK_CLUSTER, /* 2 */
+    /* .unit_b */ false,                         /* TXA */
+    /* .admac_channel */ 8u,                     /* ADMAC chan 8 (mca2a TX) */
+    /* .channels */ 2u,
+    /* .slot_mask */ 0x03u,
+    /* .sample_bits */ 32u,
+    /* .slot_width */ NTASI_MCA_J414S_SLOT_WIDTH,          /* 32 */
+    /* .bclk_ratio */ NTASI_MCA_J414S_BCLK_RATIO_PRIMARY,  /* 64 */
+    /* .default_rate */ 48000u,
+    /* .internal_bclk_loopback */ true,
+};
+
+NTSTATUS AppleMcaDmaSetupHeadphoneRender(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
+{
+    const struct ntasi_mca_render_desc *desc = &ntasi_mca_jack_render;
+    PNTASI_MCA_RENDER ren = &Adapter->HeadphoneRender;
+    struct ntasi_mca_ring_cfg cfg;
+    ULONG frame_bytes = NTASI_MCA_HEADPHONE_FRAME_BYTES;
+    ULONG64 offset;
+    ULONG64 mapped_bytes;
+    uint64_t iova = 0;
+    uint32_t carveout = 0;
+    uint32_t sram_size;
+
+    if (!Adapter->DartInstalled || Adapter->DmaArena == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (ren->Configured) {
+        ren->SampleRate = SampleRate;
+        RtlZeroMemory(ren->BufferVa, ren->BufferLength);
+        return STATUS_SUCCESS;
+    }
+
+    offset = AppleMcaArenaHeadphoneOffset(Adapter->SensePeriods);
+    mapped_bytes = AppleMcaAlignUp64((ULONG64)NTASI_MCA_HEADPHONE_PERIOD_FRAMES *
+                                         frame_bytes * NTASI_MCA_HEADPHONE_PERIODS,
+                                     NTASI_MCA_DART_PAGE_SIZE);
+    if (offset + mapped_bytes > Adapter->DmaArenaLength) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    if (ntasi_dart_runtime_map(&Adapter->Dart, Adapter->DmaArenaPhysical + offset,
+                               mapped_bytes, &iova) != NTASI_DART_RUNTIME_OK) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (!NT_SUCCESS(AppleMcaDartSyncMappings(Adapter))) {
+        (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+        return STATUS_IO_TIMEOUT;
+    }
+
+    RtlZeroMemory(&cfg, sizeof(cfg));
+    cfg.channel = desc->admac_channel;
+    cfg.playback = true;
+    cfg.iova_base = iova;
+    cfg.period_bytes = NTASI_MCA_HEADPHONE_PERIOD_FRAMES * frame_bytes;
+    cfg.periods = NTASI_MCA_HEADPHONE_PERIODS;
+    cfg.frame_bytes = frame_bytes;
+
+    if (ntasi_mca_ring_init(&ren->Ring, &cfg) != NTASI_MCA_DMA_OK) {
+        (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    sram_size = (uint32_t)Adapter->Telemetry.AdmacTxSramSize;
+    if (ntasi_admac_alloc_carveout(sram_size, &Adapter->AdmacTxCarveoutBitmap,
+                                   &carveout) != NTASI_ADMAC_OK) {
+        (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ren->Desc = desc;
+    ren->BufferVa = (PUCHAR)Adapter->DmaArena + offset;
+    ren->BufferIova = iova;
+    ren->BufferLength = (ULONG)mapped_bytes;
+    ren->Carveout = carveout;
+    ren->SampleRate = SampleRate;
+    ren->Configured = TRUE;
+    ren->Running = FALSE;
+    ren->PeriodsQueued = 0;
+    RtlZeroMemory(ren->BufferVa, ren->BufferLength);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleMcaDmaConfigureHeadphoneRender(PNTASI_MCA_ADAPTER Adapter)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->HeadphoneRender;
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    PVOID sw = Adapter->Mapped[NTASI_MCA_RES_MCA_SWITCH];
+    PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    ULONG cl_off;
+    ULONG tx_base;
+    ULONG ch;
+    uint32_t conf_mask = 0, conf_value = 0;
+    uint32_t slotmask[4];
+    uint32_t adapter_value = 0;
+    uint32_t bus_width = 0, fifoctl = 0;
+
+    if (!ren->Configured || ren->Desc == NULL || clusters == NULL || sw == NULL ||
+        admac == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    cl_off = ntasi_mca_cluster_offset(ren->Desc->cluster);
+    tx_base = cl_off + NTASI_MCA_CLUSTER_TXA_OFF;
+    ch = ren->Desc->admac_channel;
+
+    if (ntasi_mca_serdes_conf(ren->Desc->cluster, ntasi_mca_render_slots(ren->Desc),
+                              ren->Desc->slot_width, true, &conf_mask,
+                              &conf_value) != NTASI_MCA_OK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    AppleMcaModify32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_CONF, conf_mask,
+                     conf_value);
+    AppleMcaModify32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_CONF,
+                     NTASI_MCA_SERDES_CONF_BCLK_POL | NTASI_MCA_SERDES_CONF_LSB_FIRST,
+                     0u);
+    AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_BITSTART, 1u);
+    ntasi_mca_tx_slotmask_words(ren->Desc->slot_mask, ren->Desc->channels, slotmask);
+    AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_SLOTMASK + 0x0u, slotmask[0]);
+    AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_SLOTMASK + 0x4u, slotmask[1]);
+    AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_SLOTMASK + 0x8u, slotmask[2]);
+    AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_SLOTMASK + 0xCu, slotmask[3]);
+
+    if (ntasi_mca_dma_adapter_value(ren->Desc->channels, ren->Desc->sample_bits,
+                                    &adapter_value) != NTASI_MCA_OK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    AppleMcaWrite32(sw, ntasi_mca_dma_adapter_a_offset(ren->Desc->cluster), adapter_value);
+
+    if (ntasi_admac_bus_width_value(4u, ren->Desc->channels, &bus_width) != NTASI_ADMAC_OK ||
+        ntasi_admac_fifoctl_value(4u, &fifoctl) != NTASI_ADMAC_OK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch), 0u);
+    AppleMcaWrite32(admac, ntasi_admac_reg_bus_width(ch), bus_width);
+    AppleMcaWrite32(admac, ntasi_admac_reg_chan_fifoctl(ch), fifoctl);
+    AppleMcaWrite32(admac, ntasi_admac_reg_chan_sram_carveout(ch), ren->Carveout);
+    AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(ch, NTASI_ADMAC_T6020_AUDIO_IRQ_IDX),
+                    NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(ch, NTASI_ADMAC_T6020_AUDIO_IRQ_IDX), 0u);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleMcaDmaStartHeadphoneRender(PNTASI_MCA_ADAPTER Adapter, BOOLEAN ConnectPort)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->HeadphoneRender;
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    ULONG cl_off;
+    ULONG unit;
+    ULONG conf;
+    ULONG ch;
+    ULONG primed = 0;
+    uint32_t data_sel = 0, clock_sel = 0;
+    ntasi_mca_render_write port_bit;
+
+    if (!ren->Configured || ren->Desc == NULL || clusters == NULL || admac == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    ch = ren->Desc->admac_channel;
+    if (ntasi_admac_chan_direction(ch) != NTASI_ADMAC_MEM_TO_DEV ||
+        ren->Desc->cluster != NTASI_MCA_J414S_JACK_CLUSTER) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    cl_off = ntasi_mca_cluster_offset(ren->Desc->cluster);
+    unit = NTASI_MCA_CLUSTER_TXA_OFF;
+    conf = cl_off + unit + NTASI_MCA_REG_TX_SERDES_CONF;
+
+    AppleMcaModify32(clusters, conf, NTASI_MCA_SERDES_CONF_SYNC_SEL_MASK,
+                     NTASI_MCA_EARLY_TRIGGER_SYNC_SEL_A << NTASI_MCA_SERDES_CONF_SYNC_SEL_SHIFT);
+    AppleMcaModify32(clusters, conf, NTASI_MCA_SERDES_CONF_SYNC_SEL_MASK,
+                     NTASI_MCA_EARLY_TRIGGER_SYNC_SEL_B << NTASI_MCA_SERDES_CONF_SYNC_SEL_SHIFT);
+    AppleMcaModify32(clusters, cl_off + unit + NTASI_MCA_REG_SERDES_STATUS,
+                     NTASI_MCA_SERDES_STATUS_EN | NTASI_MCA_SERDES_STATUS_RST,
+                     NTASI_MCA_SERDES_STATUS_RST);
+    KeStallExecutionProcessor(NTASI_MCA_EARLY_TRIGGER_RST_DELAY_US);
+    AppleMcaModify32(clusters, conf, NTASI_MCA_SERDES_CONF_SYNC_SEL_MASK,
+                     NTASI_MCA_EARLY_TRIGGER_SYNC_SEL_A << NTASI_MCA_SERDES_CONF_SYNC_SEL_SHIFT);
+    AppleMcaModify32(clusters, conf, NTASI_MCA_SERDES_CONF_SYNC_SEL_MASK,
+                     (ren->Desc->cluster + 1u) << NTASI_MCA_SERDES_CONF_SYNC_SEL_SHIFT);
+    KeStallExecutionProcessor(NTASI_MCA_EARLY_TRIGGER_SETTLE_US);
+
+    AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch), NTASI_ADMAC_CHAN_CTL_RST_RINGS);
+    AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch), 0u);
+
+    ntasi_mca_ring_set_started(&ren->Ring, true);
+    for (;;) {
+        ULONG ring_value = AppleMcaRead32(admac, ntasi_admac_reg_desc_ring(ch));
+        uint64_t addr = 0;
+        uint32_t words[4];
+        size_t w;
+
+        if (ntasi_mca_ring_submit(&ren->Ring, ring_value, &addr, words) != NTASI_MCA_DMA_OK) {
+            break;
+        }
+        for (w = 0; w < 4u; w++) {
+            AppleMcaWrite32(admac, ntasi_admac_reg_desc_write(ch), words[w]);
+        }
+        primed++;
+    }
+    if (primed == 0u) {
+        ntasi_mca_ring_set_started(&ren->Ring, false);
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    ren->PeriodsQueued = primed;
+
+    KeMemoryBarrier();
+    AppleMcaWrite32(admac, ntasi_admac_reg_start_for(ch), ntasi_admac_start_stop_bit(ch));
+
+    (VOID)ntasi_mca_port_data_sel_txa(ren->Desc->cluster, &data_sel);
+    (VOID)ntasi_mca_port_clock_sel(ren->Desc->cluster, &clock_sel);
+    AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_PORT_DATA_SEL, data_sel);
+    AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_CLOCK_SEL,
+                     NTASI_MCA_PORT_CLOCK_SEL_MASK, clock_sel);
+    AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
+                     NTASI_MCA_PORT_ENABLES_CLOCKS, NTASI_MCA_PORT_ENABLES_CLOCKS);
+    AppleMcaModify32(clusters, cl_off + unit + NTASI_MCA_REG_SERDES_STATUS,
+                     NTASI_MCA_SERDES_STATUS_EN, NTASI_MCA_SERDES_STATUS_EN);
+
+    if (ConnectPort) {
+        ntasi_mca_render_build_port_disable(ren->Desc, &port_bit);
+        AppleMcaModify32(clusters, cl_off + port_bit.offset, port_bit.mask, port_bit.mask);
+    }
+
+    KeMemoryBarrier();
+    ren->Running = TRUE;
+    return STATUS_SUCCESS;
+}
+
+VOID AppleMcaDmaStopHeadphoneRender(PNTASI_MCA_ADAPTER Adapter)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->HeadphoneRender;
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    ntasi_mca_render_write disable;
+    ULONG cl_off;
+    ULONG ch;
+
+    if (!ren->Configured || ren->Desc == NULL) {
+        return;
+    }
+    ch = ren->Desc->admac_channel;
+    cl_off = ntasi_mca_cluster_offset(ren->Desc->cluster);
+
+    if (clusters != NULL) {
+        ntasi_mca_render_build_port_disable(ren->Desc, &disable);
+        AppleMcaModify32(clusters, cl_off + disable.offset, disable.mask, 0u);
+        AppleMcaModify32(clusters,
+                         cl_off + NTASI_MCA_CLUSTER_TXA_OFF + NTASI_MCA_REG_SERDES_STATUS,
+                         NTASI_MCA_SERDES_STATUS_EN, 0u);
+    }
+    if (admac != NULL) {
+        AppleMcaWrite32(admac, ntasi_admac_reg_stop_for(ch), ntasi_admac_start_stop_bit(ch));
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch), NTASI_ADMAC_CHAN_CTL_RST_RINGS);
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch), 0u);
+    }
+
+    ntasi_mca_ring_set_started(&ren->Ring, false);
+    ren->Running = FALSE;
+}
+
+VOID AppleMcaDmaReleaseHeadphoneRender(PNTASI_MCA_ADAPTER Adapter)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->HeadphoneRender;
+    ULONG64 iova;
+    ULONG length;
+    ULONG carveout;
+
+    WdfSpinLockAcquire(Adapter->CaptureLock);
+    iova = ren->BufferIova;
+    length = ren->BufferLength;
+    carveout = ren->Carveout;
+    ren->Desc = NULL;
+    ren->BufferVa = NULL;
+    ren->BufferIova = 0;
+    ren->BufferLength = 0;
+    ren->Carveout = 0;
+    ren->Configured = FALSE;
+    ren->Running = FALSE;
+    WdfSpinLockRelease(Adapter->CaptureLock);
+
+    if (length != 0u) {
+        (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, length);
+        (VOID)AppleMcaDartSyncMappings(Adapter);
+        ntasi_admac_free_carveout(carveout, &Adapter->AdmacTxCarveoutBitmap);
+    }
+}
+
+ULONG AppleMcaDmaReclaimHeadphoneRender(PNTASI_MCA_ADAPTER Adapter,
+                                        ULONG64 *OutFirstOffset)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->HeadphoneRender;
+    PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    ULONG ch;
+    ULONG reports = 0;
+    uint64_t first = 0;
+
+    if (OutFirstOffset != NULL) {
+        *OutFirstOffset = 0;
+    }
+    if (!ren->Running || admac == NULL || ren->Ring.faulted) {
+        return 0;
+    }
+    ch = ren->Desc->admac_channel;
+
+    while (reports < NTASI_ADMAC_RING_DEPTH) {
+        ULONG report_ring = AppleMcaRead32(admac, ntasi_admac_reg_report_ring(ch));
+        ULONG w;
+
+        if ((report_ring & NTASI_ADMAC_RING_EMPTY) != 0u) {
+            break;
+        }
+        for (w = 0; w < 4u; w++) {
+            (VOID)AppleMcaRead32(admac, ntasi_admac_reg_report_read(ch));
+        }
+        reports++;
+    }
+
+    {
+        ULONG desc_ring = AppleMcaRead32(admac, ntasi_admac_reg_desc_ring(ch));
+        ULONG report_ring = AppleMcaRead32(admac, ntasi_admac_reg_report_ring(ch));
+
+        if ((desc_ring & NTASI_ADMAC_RING_ERR) != 0u) {
+            AppleMcaWrite32(admac, ntasi_admac_reg_desc_ring(ch), NTASI_ADMAC_RING_ERR);
+            ntasi_mca_ring_fault(&ren->Ring);
+        }
+        if ((report_ring & NTASI_ADMAC_RING_ERR) != 0u) {
+            AppleMcaWrite32(admac, ntasi_admac_reg_report_ring(ch), NTASI_ADMAC_RING_ERR);
+            ntasi_mca_ring_fault(&ren->Ring);
+        }
+    }
+
+    if (reports == 0u || ren->Ring.faulted) {
+        return 0;
+    }
+    if (ntasi_mca_ring_reclaim(&ren->Ring, reports, &first) != NTASI_MCA_DMA_OK) {
+        return 0;
+    }
+    if (OutFirstOffset != NULL) {
+        *OutFirstOffset = first;
+    }
+    return reports;
+}
+
+NTSTATUS AppleMcaDmaQueueHeadphoneRenderPeriod(PNTASI_MCA_ADAPTER Adapter)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->HeadphoneRender;
+    PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    ULONG ch;
+    ULONG ring_value;
+    uint64_t addr = 0;
+    uint32_t words[4];
+    size_t w;
+    ULONG period_bytes = NTASI_MCA_HEADPHONE_PERIOD_FRAMES * NTASI_MCA_HEADPHONE_FRAME_BYTES;
+    ULONG64 offset;
+    ULONG frames;
+
+    if (!ren->Running || admac == NULL || ren->Ring.faulted) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    ch = ren->Desc->admac_channel;
+
+    ring_value = AppleMcaRead32(admac, ntasi_admac_reg_desc_ring(ch));
+    if (ntasi_mca_ring_submit(&ren->Ring, ring_value, &addr, words) != NTASI_MCA_DMA_OK) {
+        return STATUS_DEVICE_BUSY;
+    }
+
+    offset = addr - ren->Ring.cfg.iova_base;
+    if (offset + period_bytes > ren->BufferLength) {
+        ntasi_mca_ring_fault(&ren->Ring);
+        return STATUS_INVALID_BUFFER_SIZE;
+    }
+
+    frames = AppleMcaAcxHeadphoneFetchLocked(
+        Adapter, (int32_t *)((PUCHAR)ren->BufferVa + offset),
+        NTASI_MCA_HEADPHONE_PERIOD_FRAMES);
+    if (frames < NTASI_MCA_HEADPHONE_PERIOD_FRAMES) {
+        ULONG byte_off = frames * NTASI_MCA_HEADPHONE_FRAME_BYTES;
+        RtlZeroMemory((PUCHAR)ren->BufferVa + offset + byte_off,
+                      period_bytes - byte_off);
+    }
 
     KeMemoryBarrier();
     for (w = 0; w < 4u; w++) {

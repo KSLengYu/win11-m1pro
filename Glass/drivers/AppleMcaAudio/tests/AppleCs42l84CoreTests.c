@@ -450,6 +450,110 @@ static void test_every_builder_is_audited(void)
     check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_OK);
 }
 
+static void test_playback_volume_and_auditor(void)
+{
+    struct ntasi_cs42l84_write script[NTASI_CS42L84_MAX_SCRIPT];
+    size_t count = 0;
+
+    /* Normal -6.0 dB (-12 half-dB -> 0x1F4 = 0x1:0xF4). */
+    check(ntasi_cs42l84_build_dac_volume(-12, -12, script, NTASI_CS42L84_MAX_SCRIPT,
+                                         &count) == NTASI_CS42L84_OK);
+    check(count == 6u);
+    check(script[0].reg == NTASI_CS42L84_REG_FRZ_CTL && script[0].value == 1u);
+    check(script[1].reg == NTASI_CS42L84_REG_DAC_CHA_VOL_LSB && script[1].value == 0xF4u);
+    check(script[2].reg == NTASI_CS42L84_REG_DAC_CHA_VOL_MSB && script[2].value == 0x01u);
+    check(script[3].reg == NTASI_CS42L84_REG_DAC_CHB_VOL_LSB && script[3].value == 0xF4u);
+    check(script[4].reg == NTASI_CS42L84_REG_DAC_CHB_VOL_MSB && script[4].value == 0x01u);
+    check(script[5].reg == NTASI_CS42L84_REG_FRZ_CTL && script[5].value == 0x00u);
+
+    /* Positive boost is clamped to 0.0 dB; below min clamped to -128.0 dB. */
+    check(ntasi_cs42l84_build_dac_volume(+24, -500, script, NTASI_CS42L84_MAX_SCRIPT,
+                                         &count) == NTASI_CS42L84_OK);
+    check(script[1].value == 0x00u && script[2].value == 0x00u);
+    check(script[3].value == 0x00u && script[4].value == 0x01u);
+
+    /* Playback auditor rejects DAC_CTL2 and positive boost (+0.5 dB = 0:0x01). */
+    {
+        struct ntasi_cs42l84_write bad[2] = {
+            { NTASI_CS42L84_REG_DAC_CHA_VOL_LSB, 0xFFu, 0x01u },
+            { NTASI_CS42L84_REG_DAC_CHA_VOL_MSB, 0xFFu, 0x00u },
+        };
+        check(ntasi_cs42l84_audit_playback_script(bad, 2) == NTASI_CS42L84_ERR_SAFETY);
+        bad[0].reg = NTASI_CS42L84_REG_DAC_CTL2;
+        bad[0].value = 0x00u;
+        check(ntasi_cs42l84_audit_playback_script(bad, 1) == NTASI_CS42L84_ERR_SAFETY);
+    }
+
+    /* Capture auditor MUST still reject playback writes. */
+    check(ntasi_cs42l84_build_dac_mute(false, script, NTASI_CS42L84_MAX_SCRIPT,
+                                       &count) == NTASI_CS42L84_OK);
+    check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_ERR_SAFETY);
+}
+
+static void test_playback_start_stop_scripts(void)
+{
+    struct ntasi_cs42l84_write script[NTASI_CS42L84_MAX_SCRIPT];
+    struct ntasi_cs42l84_playback_params p;
+    const struct ntasi_cs42l84_write *w;
+    size_t count = 0;
+    size_t split = 0;
+    size_t blk, pll_on, ccm, mute_idx, rx_off;
+
+    memset(&p, 0, sizeof(p));
+    p.sample_rate = 48000u;
+    p.sample_width = 32u;
+    p.bclk = 48000u * 64u;
+    p.vol_l_half_db = -12;
+    p.vol_r_half_db = -12;
+    p.muted = false;
+    p.configure_clocks = true;
+
+    check(ntasi_cs42l84_build_playback_start(&p, script, NTASI_CS42L84_MAX_SCRIPT,
+                                             &count, &split) == NTASI_CS42L84_OK);
+    check(split > 0u && split < count);
+    check(ntasi_cs42l84_audit_playback_script(script, count) == NTASI_CS42L84_OK);
+    check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_ERR_SAFETY);
+
+    /* DAC block must power before PLL; PLL enable before split; MCLK switch after. */
+    blk = index_of(script, count, NTASI_CS42L84_REG_MSM_BLOCK_EN2);
+    pll_on = index_of(script, count, NTASI_CS42L84_REG_PLL_DIV_INT);
+    ccm = index_of(script, count, NTASI_CS42L84_REG_CCM_CTL1);
+    check(blk != (size_t)-1 && pll_on != (size_t)-1 && ccm != (size_t)-1);
+    check(blk < pll_on && pll_on < split && split <= ccm);
+    check((script[blk].value & NTASI_CS42L84_MSM_BLOCK_EN2_DAC) != 0u);
+    w = find_write(script, count, NTASI_CS42L84_REG_BUS_DAC_SRC);
+    check(w != NULL && w->value == 0xEDu);
+
+    /* Shared-clock start omits PLL/CCM writes. */
+    p.configure_clocks = false;
+    check(ntasi_cs42l84_build_playback_start(&p, script, NTASI_CS42L84_MAX_SCRIPT,
+                                             &count, &split) == NTASI_CS42L84_OK);
+    check(find_write(script, count, NTASI_CS42L84_REG_PLL_DIV_INT) == NULL);
+    check(find_write(script, count, NTASI_CS42L84_REG_CCM_CTL1) == NULL);
+
+    /* Stop with stop_clocks=true mutes first then parks MCLK before PLL off. */
+    check(ntasi_cs42l84_build_playback_stop(true, script, NTASI_CS42L84_MAX_SCRIPT,
+                                            &count) == NTASI_CS42L84_OK);
+    mute_idx = index_of(script, count, NTASI_CS42L84_REG_DAC_CTL1);
+    ccm = index_of(script, count, NTASI_CS42L84_REG_CCM_CTL1);
+    rx_off = index_of(script, count, NTASI_CS42L84_REG_ASP_RX_EN);
+    check(mute_idx == 0u && script[mute_idx].value == 0u);
+    check(ccm != (size_t)-1 && rx_off != (size_t)-1);
+
+    /* Stop with stop_clocks=false leaves PLL/CCM/BCLK/ASP/BUS untouched for mic. */
+    check(ntasi_cs42l84_build_playback_stop(false, script, NTASI_CS42L84_MAX_SCRIPT,
+                                            &count) == NTASI_CS42L84_OK);
+    check(find_write(script, count, NTASI_CS42L84_REG_CCM_CTL1) == NULL);
+    check(find_write(script, count, NTASI_CS42L84_REG_PLL_CTL1) == NULL);
+    check(find_write(script, count, NTASI_CS42L84_REG_ASP_CTL) == NULL);
+
+    /* Capture stop_ex(false) also leaves clocks alive for headphone playback. */
+    check(ntasi_cs42l84_build_capture_stop_ex(false, script, NTASI_CS42L84_MAX_SCRIPT,
+                                              &count) == NTASI_CS42L84_OK);
+    check(ntasi_cs42l84_audit_script(script, count) == NTASI_CS42L84_OK);
+    check(find_write(script, count, NTASI_CS42L84_REG_CCM_CTL1) == NULL);
+}
+
 int main(void)
 {
     test_devid_decode();
@@ -464,6 +568,8 @@ int main(void)
     test_capture_start_script();
     test_capture_stop_script();
     test_every_builder_is_audited();
+    test_playback_volume_and_auditor();
+    test_playback_start_stop_scripts();
 
     if (failures != 0) {
         printf("AppleCs42l84Core: %d failure(s)\n", failures);

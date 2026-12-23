@@ -61,6 +61,7 @@
 #define NTASI_CS42L84_REG_DEVID   0x0000u /* 3 bytes: 0x0000..0x0002 */
 #define NTASI_CS42L84_REG_REVID   0x73FEu
 #define NTASI_CS42L84_REG_FRZ_CTL 0x0006u
+#define NTASI_CS42L84_FRZ_CTL_ENGAGE 0x01u
 
 /* -- interrupt / status ------------------------------------------------- */
 
@@ -219,15 +220,24 @@
 #define NTASI_CS42L84_REG_DAC_CTL1         0x3000u
 #define NTASI_CS42L84_DAC_CTL1_UNMUTE      0x01u
 #define NTASI_CS42L84_REG_DAC_CTL2         0x3001u
+#define NTASI_CS42L84_REG_DAC_CHA_VOL_LSB  0x3004u
+#define NTASI_CS42L84_REG_DAC_CHA_VOL_MSB  0x3005u
+#define NTASI_CS42L84_REG_DAC_CHB_VOL_LSB  0x3006u
+#define NTASI_CS42L84_REG_DAC_CHB_VOL_MSB  0x3007u
 #define NTASI_CS42L84_REG_HP_VOL_CTL       0x3020u
 #define NTASI_CS42L84_HP_VOL_CTL_ZERO_CROSS 0x02u
 #define NTASI_CS42L84_HP_VOL_CTL_SOFT       0x01u
+/* DAC volume in 0.5 dB steps; capped at 0.0 dB (no positive digital boost). */
+#define NTASI_CS42L84_DAC_VOL_MIN          (-256)
+#define NTASI_CS42L84_DAC_VOL_MAX          (0)
 
 /* -- routing bus -------------------------------------------------------- */
 
 #define NTASI_CS42L84_REG_BUS_ASP_TX_SRC   0x4000u
 #define NTASI_CS42L84_BUS_ASP_TX_SRC_CH1_SHIFT 0u
 #define NTASI_CS42L84_REG_BUS_DAC_SRC      0x4001u
+#define NTASI_CS42L84_BUS_DAC_SRC_DACA_SHIFT 0u
+#define NTASI_CS42L84_BUS_DAC_SRC_DACB_SHIFT 4u
 /* Source selectors: 0 blank, 0b0111 ADC, 0b1101 ASP RX CH1, 0b1110 CH2. */
 #define NTASI_CS42L84_SRC_BLANK      0x0u
 #define NTASI_CS42L84_SRC_ADC        0x7u
@@ -246,7 +256,9 @@
 #define NTASI_CS42L84_ASP_FSYNC_CTL3_PERIOD_HI_MASK  0x1Fu
 #define NTASI_CS42L84_REG_ASP_DATA_CTL     0x5018u
 
-#define NTASI_CS42L84_REG_ASP_RX_EN        0x5020u /* NEVER written non-zero */
+#define NTASI_CS42L84_REG_ASP_RX_EN        0x5020u /* NEVER written non-zero by capture scripts */
+#define NTASI_CS42L84_ASP_RX_EN_CH1        0x01u
+#define NTASI_CS42L84_ASP_RX_EN_CH2        0x02u
 #define NTASI_CS42L84_REG_ASP_TX_EN        0x5024u
 #define NTASI_CS42L84_ASP_TX_EN_CH1        0x01u
 
@@ -440,5 +452,43 @@ int ntasi_cs42l84_build_capture_start(const struct ntasi_cs42l84_capture_params 
  * stop the PLL.  Safe to run at any time. */
 int ntasi_cs42l84_build_capture_stop(struct ntasi_cs42l84_write *out,
                                      size_t capacity, size_t *out_count);
+int ntasi_cs42l84_build_capture_stop_ex(bool stop_clocks,
+                                        struct ntasi_cs42l84_write *out,
+                                        size_t capacity, size_t *out_count);
+
+/* -- headphone DAC playback (separate audited path) --------------------- */
+
+struct ntasi_cs42l84_playback_params {
+    uint32_t sample_rate;      /* 44100 / 48000 / 88200 / 96000 */
+    uint32_t sample_width;     /* bits per sample in the TDM slot: 16 / 24 / 32 */
+    uint32_t bclk;             /* the bit clock MCA drives, e.g. 64 * rate */
+    int32_t  vol_l_half_db;    /* clamped to [-256, 0] (0.5 dB steps) */
+    int32_t  vol_r_half_db;    /* clamped to [-256, 0] (0.5 dB steps) */
+    bool     muted;            /* leave DAC muted after start */
+    bool     configure_clocks; /* true if capture is not already clocking the PLL */
+};
+
+/*
+ * Audit a headphone playback script: allows DAC/ASP_RX/BUS_DAC_SRC/DAC_VOL/
+ * FRZ_CTL writes, rejects DAC_CTL2 and any positive DAC digital gain (> 0 dB).
+ */
+int ntasi_cs42l84_audit_playback_script(const struct ntasi_cs42l84_write *writes,
+                                        size_t count);
+
+int ntasi_cs42l84_build_dac_volume(int32_t vol_l_half_db, int32_t vol_r_half_db,
+                                   struct ntasi_cs42l84_write *out,
+                                   size_t capacity, size_t *out_count);
+
+int ntasi_cs42l84_build_dac_mute(bool mute, struct ntasi_cs42l84_write *out,
+                                 size_t capacity, size_t *out_count);
+
+int ntasi_cs42l84_build_playback_start(const struct ntasi_cs42l84_playback_params *p,
+                                       struct ntasi_cs42l84_write *out,
+                                       size_t capacity, size_t *out_count,
+                                       size_t *out_split);
+
+int ntasi_cs42l84_build_playback_stop(bool stop_clocks,
+                                      struct ntasi_cs42l84_write *out,
+                                      size_t capacity, size_t *out_count);
 
 #endif /* NTASI_APPLE_CS42L84_CORE_H */

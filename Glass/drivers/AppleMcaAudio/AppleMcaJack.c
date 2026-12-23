@@ -92,6 +92,47 @@ static NTSTATUS AppleMcaJackRunScript(PNTASI_MCA_ADAPTER Adapter,
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AppleMcaJackRunPlaybackScript(PNTASI_MCA_ADAPTER Adapter,
+                                              const struct ntasi_cs42l84_write *writes,
+                                              size_t count)
+{
+    PVOID bus = AppleMcaJackBus(Adapter);
+    size_t i;
+
+    if (bus == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    if (ntasi_cs42l84_audit_playback_script(writes, count) != NTASI_CS42L84_OK) {
+        return STATUS_CONTENT_BLOCKED;
+    }
+
+    for (i = 0; i < count; i++) {
+        UCHAR value = writes[i].value;
+        NTSTATUS status;
+
+        if (writes[i].mask != 0xFFu) {
+            UCHAR current = 0;
+
+            status = AppleMcaI2cReadReg16(bus, NTASI_CS42L84_I2C_ADDRESS,
+                                          writes[i].reg, &current, 1u);
+            if (!NT_SUCCESS(status)) {
+                return status;
+            }
+            value = (UCHAR)((current & ~writes[i].mask) |
+                            (writes[i].value & writes[i].mask));
+        }
+
+        status = AppleMcaI2cWriteReg16(bus, NTASI_CS42L84_I2C_ADDRESS, writes[i].reg,
+                                       value);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AppleMcaJackReadDeviceId(PNTASI_MCA_ADAPTER Adapter, ULONG *OutId)
 {
     PVOID bus = AppleMcaJackBus(Adapter);
@@ -248,29 +289,46 @@ VOID AppleMcaJackPoll(PNTASI_MCA_ADAPTER Adapter)
 {
     PVOID bus = AppleMcaJackBus(Adapter);
     UCHAR plug = 0;
+    UCHAR prev_tip;
     UCHAR tip;
     UCHAR ring;
+    BOOLEAN notify = FALSE;
 
+    if (Adapter->JackLock == NULL) {
+        return;
+    }
+
+    WdfWaitLockAcquire(Adapter->JackLock, NULL);
     if (!Adapter->JackReady || bus == NULL) {
+        WdfWaitLockRelease(Adapter->JackLock);
         return;
     }
 
     if (!NT_SUCCESS(AppleMcaI2cReadReg16(bus, NTASI_CS42L84_I2C_ADDRESS,
                                          NTASI_CS42L84_REG_TSRS_PLUG_STATUS, &plug,
                                          1u))) {
+        WdfWaitLockRelease(Adapter->JackLock);
         return;
     }
     Adapter->Telemetry.JackPlugStatus = plug;
 
+    prev_tip = Adapter->JackTipState;
     tip = ntasi_cs42l84_tip_state(plug);
     ring = ntasi_cs42l84_ring_state(plug);
 
-    if (tip != Adapter->JackTipState) {
+    if (tip != prev_tip) {
         Adapter->JackTipState = tip;
         if (tip == NTASI_CS42L84_PLUG) {
             AppleMcaJackDetectHeadset(Adapter);
         } else if (tip == NTASI_CS42L84_UNPLUG) {
             AppleMcaJackHandleUnplug(Adapter);
+        }
+        if ((prev_tip == NTASI_CS42L84_PLUG) != (Adapter->JackTipState == NTASI_CS42L84_PLUG)) {
+            notify = TRUE;
+        }
+        WdfWaitLockRelease(Adapter->JackLock);
+        if (notify) {
+            AppleMcaAcxNotifyHeadphoneJack(Adapter);
         }
         return;
     }
@@ -283,6 +341,7 @@ VOID AppleMcaJackPoll(PNTASI_MCA_ADAPTER Adapter)
             AppleMcaJackDetectHeadset(Adapter);
         }
     }
+    WdfWaitLockRelease(Adapter->JackLock);
 }
 
 /* ------------------------------------------------------------ bring-up --- */
@@ -404,6 +463,7 @@ VOID AppleMcaJackStop(PNTASI_MCA_ADAPTER Adapter)
         return;
     }
 
+    AppleMcaJackStopPlayback(Adapter);
     AppleMcaJackStopCapture(Adapter);
 
     if (ntasi_cs42l84_build_capture_stop(script, RTL_NUMBER_OF(script), &count) ==
@@ -437,52 +497,55 @@ NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
     size_t count = 0;
     size_t split = 0;
     ULONG bclk;
+    BOOLEAN started_clocks = FALSE;
     NTSTATUS status;
 
-    if (!Adapter->JackReady || !Adapter->DartInstalled || bus == NULL) {
+    if (Adapter->JackLock == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
+    WdfWaitLockAcquire(Adapter->JackLock, NULL);
+
+    if (!Adapter->JackReady || !Adapter->DartInstalled || bus == NULL) {
+        status = STATUS_DEVICE_NOT_READY;
+        goto out_unlock;
+    }
     if (Adapter->Mic.Running) {
-        return STATUS_SUCCESS;
+        status = STATUS_SUCCESS;
+        goto out_unlock;
+    }
+    if ((Adapter->JackStreamMask & 1u) != 0u && Adapter->JackActiveRate != SampleRate) {
+        status = STATUS_DEVICE_BUSY;
+        goto out_unlock;
     }
 
     bclk = SampleRate * desc->bclk_ratio;
 
-    /* Cluster 2's clock tree, at the jack frontend's bclk ratio of 64. */
-    status = AppleMcaClusterEnableClocks(Adapter, desc->cluster, desc->bclk_ratio,
-                                         SampleRate);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    /*
-     * Port routing for cluster 2.  Only the clocks are enabled: PORT_ENABLES's
-     * TX_DATA bit is deliberately left clear, because this driver never drives
-     * the jack's output side and enabling it would put the headphone DAC's
-     * data line under a SERDES this file does not configure.
-     */
-    {
-        PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
-        ULONG cl_off = ntasi_mca_cluster_offset(desc->cluster);
-        uint32_t clock_sel = 0;
-
-        if (clusters == NULL ||
-            ntasi_mca_port_clock_sel(desc->cluster, &clock_sel) != NTASI_MCA_OK) {
-            status = STATUS_INVALID_PARAMETER;
-            goto fail_clocks;
+    if (Adapter->JackStreamMask == 0u) {
+        /* Cluster 2's clock tree, at the jack frontend's bclk ratio of 64. */
+        status = AppleMcaClusterEnableClocks(Adapter, desc->cluster, desc->bclk_ratio,
+                                             SampleRate);
+        if (!NT_SUCCESS(status)) {
+            goto out_unlock;
         }
-        AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_PORT_CLOCK_SEL, clock_sel);
-        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
-                         NTASI_MCA_PORT_ENABLES_CLOCKS, NTASI_MCA_PORT_ENABLES_CLOCKS);
+        started_clocks = TRUE;
+
+        /* Port routing for cluster 2 (clocks only; TX_DATA managed by playback). */
+        {
+            PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+            ULONG cl_off = ntasi_mca_cluster_offset(desc->cluster);
+            uint32_t clock_sel = 0;
+
+            if (clusters == NULL ||
+                ntasi_mca_port_clock_sel(desc->cluster, &clock_sel) != NTASI_MCA_OK) {
+                status = STATUS_INVALID_PARAMETER;
+                goto fail_clocks;
+            }
+            AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_PORT_CLOCK_SEL, clock_sel);
+            AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
+                             NTASI_MCA_PORT_ENABLES_CLOCKS, NTASI_MCA_PORT_ENABLES_CLOCKS);
+        }
     }
 
-    /*
-     * The ring buffer and its DART mapping are allocated once and reused: a
-     * start/stop cycle that re-mapped would leak IOVA out of a 32-MiB aperture
-     * that has no reclamation path other than tearing the domain down.  Only
-     * the sample rate can change between runs, and the buffer's size does not
-     * depend on it.
-     */
     if (!Adapter->Mic.Configured) {
         status = AppleMcaDmaSetupCapture(Adapter, &Adapter->Mic, desc,
                                          NTASI_MCA_MIC_PERIOD_FRAMES,
@@ -498,14 +561,12 @@ NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
         goto fail_clocks;
     }
 
-    /* The codec side.  Its bit clock is driven by MCA, so the codec is a
-     * clock consumer and its PLL synthesises MCLK from that bit clock. */
     RtlZeroMemory(&params, sizeof(params));
     params.sample_rate = SampleRate;
     params.sample_width = SampleWidth;
     params.bclk = bclk;
-    params.pga_gain = 12u;   /* 0 dB on the -12 dB .. +12 dB PGA scale */
-    params.preamp_gain = 1u; /* +10 dB: a headset electret needs some help */
+    params.pga_gain = 12u;
+    params.preamp_gain = 1u;
     params.hpf_enable = true;
 
     if (ntasi_cs42l84_build_capture_start(&params, script, RTL_NUMBER_OF(script),
@@ -532,8 +593,6 @@ NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
                 break;
             }
             if (waited >= NTASI_CS42L84_PLL_LOCK_TIMEOUT_US) {
-                /* Not fatal upstream either: the switch is attempted anyway and
-                 * the failure shows up as a dead stream rather than a hang. */
                 break;
             }
             KeStallExecutionProcessor(NTASI_CS42L84_PLL_LOCK_POLL_US);
@@ -547,14 +606,6 @@ NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
     }
     KeStallExecutionProcessor(NTASI_CS42L84_CLOCK_SWITCH_DELAY_US);
 
-    /*
-     * The ring's Running flag and the hardware start are one transaction as far
-     * as the capture timer is concerned: it drains under CaptureLock and must
-     * not observe a half-started channel.  The lock is held across the SERDES
-     * dance's ~150 us of stalls, which is acceptable for a one-shot stream
-     * start and is the only way to make the transition atomic without a second
-     * state variable that could itself go stale.
-     */
     WdfSpinLockAcquire(Adapter->CaptureLock);
     status = AppleMcaDmaStartCapture(Adapter, &Adapter->Mic);
     WdfSpinLockRelease(Adapter->CaptureLock);
@@ -562,16 +613,20 @@ NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
         goto fail_codec;
     }
 
+    Adapter->JackStreamMask |= 2u;
+    Adapter->JackActiveRate = SampleRate;
     Adapter->Telemetry.MicRunning = TRUE;
-    return STATUS_SUCCESS;
+    status = STATUS_SUCCESS;
+    goto out_unlock;
 
 fail_codec:
-    if (ntasi_cs42l84_build_capture_stop(script, RTL_NUMBER_OF(script), &count) ==
+    if (ntasi_cs42l84_build_capture_stop_ex(started_clocks, script,
+                                             RTL_NUMBER_OF(script), &count) ==
         NTASI_CS42L84_OK) {
         (VOID)AppleMcaJackRunScript(Adapter, script, count);
     }
 fail_clocks:
-    {
+    if (started_clocks) {
         PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
 
         if (clusters != NULL && desc->cluster < Adapter->ClusterCount) {
@@ -582,6 +637,8 @@ fail_clocks:
         }
         AppleMcaClusterDisableClocks(Adapter, desc->cluster);
     }
+out_unlock:
+    WdfWaitLockRelease(Adapter->JackLock);
     return status;
 }
 
@@ -592,8 +649,15 @@ VOID AppleMcaJackStopCapture(PNTASI_MCA_ADAPTER Adapter)
     struct ntasi_cs42l84_write script[NTASI_CS42L84_MAX_SCRIPT];
     PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
     size_t count = 0;
+    BOOLEAN stop_clocks;
+
+    if (Adapter->JackLock == NULL) {
+        return;
+    }
+    WdfWaitLockAcquire(Adapter->JackLock, NULL);
 
     if (!Adapter->Mic.Running) {
+        WdfWaitLockRelease(Adapter->JackLock);
         return;
     }
 
@@ -601,26 +665,308 @@ VOID AppleMcaJackStopCapture(PNTASI_MCA_ADAPTER Adapter)
     AppleMcaDmaStopCapture(Adapter, &Adapter->Mic);
     WdfSpinLockRelease(Adapter->CaptureLock);
 
-    if (ntasi_cs42l84_build_capture_stop(script, RTL_NUMBER_OF(script), &count) ==
+    Adapter->JackStreamMask &= ~2u;
+    stop_clocks = (Adapter->JackStreamMask == 0u) ? TRUE : FALSE;
+
+    if (ntasi_cs42l84_build_capture_stop_ex(stop_clocks, script,
+                                             RTL_NUMBER_OF(script), &count) ==
         NTASI_CS42L84_OK) {
         (VOID)AppleMcaJackRunScript(Adapter, script, count);
     }
 
-    /*
-     * Disable the port clocks and cluster clock tree on capture stop so the
-     * next stream start (AppleMcaClusterEnableClocks) never writes SYNCGEN
-     * registers or reprograms NCO while SYNCGEN_STATUS.EN / MCLK_EN / ps_mca2
-     * are still live.
-     */
-    if (clusters != NULL && desc->cluster < Adapter->ClusterCount) {
-        ULONG cl_off = ntasi_mca_cluster_offset(desc->cluster);
+    if (stop_clocks) {
+        if (clusters != NULL && desc->cluster < Adapter->ClusterCount) {
+            ULONG cl_off = ntasi_mca_cluster_offset(desc->cluster);
 
-        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
-                         NTASI_MCA_PORT_ENABLES_CLOCKS, 0);
+            AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
+                             NTASI_MCA_PORT_ENABLES_CLOCKS, 0);
+        }
+        AppleMcaClusterDisableClocks(Adapter, desc->cluster);
+        Adapter->JackActiveRate = 0u;
     }
-    AppleMcaClusterDisableClocks(Adapter, desc->cluster);
 
     Adapter->Telemetry.MicRunning = FALSE;
+    WdfWaitLockRelease(Adapter->JackLock);
+}
+
+/* ------------------------------------------- 3.5 mm headphone playback --- */
+
+NTSTATUS AppleMcaJackStartPlayback(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
+{
+    const ULONG cluster = NTASI_MCA_J414S_JACK_CLUSTER;
+    const ULONG bclk_ratio = NTASI_MCA_J414S_BCLK_RATIO_PRIMARY;
+    struct ntasi_cs42l84_playback_params params;
+    struct ntasi_cs42l84_write script[NTASI_CS42L84_MAX_SCRIPT];
+    PVOID bus = AppleMcaJackBus(Adapter);
+    size_t count = 0;
+    size_t split = 0;
+    BOOLEAN started_clocks = FALSE;
+    NTSTATUS status;
+
+    if (Adapter->JackLock == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    WdfWaitLockAcquire(Adapter->JackLock, NULL);
+
+    if (!Adapter->JackReady || !Adapter->DartInstalled || bus == NULL) {
+        status = STATUS_DEVICE_NOT_READY;
+        goto out_unlock;
+    }
+    if (SampleRate != NTASI_MCA_RENDER_ENDPOINT_RATE) {
+        status = STATUS_NOT_SUPPORTED;
+        goto out_unlock;
+    }
+    if (Adapter->HeadphoneRender.Running) {
+        status = STATUS_SUCCESS;
+        goto out_unlock;
+    }
+    if ((Adapter->JackStreamMask & 2u) != 0u && Adapter->JackActiveRate != SampleRate) {
+        status = STATUS_DEVICE_BUSY;
+        goto out_unlock;
+    }
+
+    if (Adapter->JackStreamMask == 0u) {
+        status = AppleMcaClusterEnableClocks(Adapter, cluster, bclk_ratio, SampleRate);
+        if (!NT_SUCCESS(status)) {
+            goto out_unlock;
+        }
+        started_clocks = TRUE;
+    }
+
+    status = AppleMcaDmaSetupHeadphoneRender(Adapter, SampleRate);
+    if (!NT_SUCCESS(status)) {
+        goto fail_clocks;
+    }
+    status = AppleMcaDmaConfigureHeadphoneRender(Adapter);
+    if (!NT_SUCCESS(status)) {
+        goto fail_dma;
+    }
+    /* Start clocks & TXA SERDES + ADMAC ch 8 with silence before unmuting DAC. */
+    status = AppleMcaDmaStartHeadphoneRender(Adapter, TRUE);
+    if (!NT_SUCCESS(status)) {
+        goto fail_dma;
+    }
+
+    RtlZeroMemory(&params, sizeof(params));
+    params.sample_rate = SampleRate;
+    params.sample_width = 32u;
+    params.bclk = SampleRate * bclk_ratio;
+    params.vol_l_half_db = Adapter->HeadphoneVolHalfDb[0];
+    params.vol_r_half_db = Adapter->HeadphoneVolHalfDb[1];
+    params.muted = (Adapter->HeadphoneMuted != FALSE);
+    params.configure_clocks = (started_clocks != FALSE);
+
+    if (ntasi_cs42l84_build_playback_start(&params, script, RTL_NUMBER_OF(script),
+                                           &count, &split) != NTASI_CS42L84_OK) {
+        status = STATUS_NOT_SUPPORTED;
+        goto fail_stop_dma;
+    }
+
+    status = AppleMcaJackRunPlaybackScript(Adapter, script, split);
+    if (!NT_SUCCESS(status)) {
+        goto fail_stop_dma;
+    }
+
+    if (started_clocks) {
+        ULONG waited = 0;
+        UCHAR lock = 0;
+
+        for (;;) {
+            if (NT_SUCCESS(AppleMcaI2cReadReg16(bus, NTASI_CS42L84_I2C_ADDRESS,
+                                                NTASI_CS42L84_REG_PLL_LOCK_STATUS,
+                                                &lock, 1u)) &&
+                (lock & NTASI_CS42L84_PLL_LOCK_LOCKED) != 0u) {
+                break;
+            }
+            if (waited >= NTASI_CS42L84_PLL_LOCK_TIMEOUT_US) {
+                break;
+            }
+            KeStallExecutionProcessor(NTASI_CS42L84_PLL_LOCK_POLL_US);
+            waited += NTASI_CS42L84_PLL_LOCK_POLL_US;
+        }
+    }
+
+    status = AppleMcaJackRunPlaybackScript(Adapter, script + split, count - split);
+    if (!NT_SUCCESS(status)) {
+        goto fail_codec;
+    }
+    if (started_clocks) {
+        KeStallExecutionProcessor(NTASI_CS42L84_CLOCK_SWITCH_DELAY_US);
+    }
+
+    Adapter->JackStreamMask |= 1u;
+    Adapter->JackActiveRate = SampleRate;
+    status = STATUS_SUCCESS;
+    goto out_unlock;
+
+fail_codec:
+    if (ntasi_cs42l84_build_playback_stop(started_clocks, script,
+                                          RTL_NUMBER_OF(script), &count) ==
+        NTASI_CS42L84_OK) {
+        (VOID)AppleMcaJackRunPlaybackScript(Adapter, script, count);
+    }
+fail_stop_dma:
+    WdfSpinLockAcquire(Adapter->CaptureLock);
+    AppleMcaDmaStopHeadphoneRender(Adapter);
+    WdfSpinLockRelease(Adapter->CaptureLock);
+fail_dma:
+    AppleMcaDmaReleaseHeadphoneRender(Adapter);
+fail_clocks:
+    if (started_clocks) {
+        PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+
+        if (clusters != NULL && cluster < Adapter->ClusterCount) {
+            ULONG cl_off = ntasi_mca_cluster_offset(cluster);
+
+            AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
+                             NTASI_MCA_PORT_ENABLES_CLOCKS, 0u);
+        }
+        AppleMcaClusterDisableClocks(Adapter, cluster);
+    }
+out_unlock:
+    WdfWaitLockRelease(Adapter->JackLock);
+    return status;
+}
+
+VOID AppleMcaJackStopPlayback(PNTASI_MCA_ADAPTER Adapter)
+{
+    const ULONG cluster = NTASI_MCA_J414S_JACK_CLUSTER;
+    struct ntasi_cs42l84_write script[NTASI_CS42L84_MAX_SCRIPT];
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    size_t count = 0;
+    BOOLEAN stop_clocks;
+
+    if (Adapter->JackLock == NULL) {
+        return;
+    }
+    WdfWaitLockAcquire(Adapter->JackLock, NULL);
+
+    if (!Adapter->HeadphoneRender.Configured && !Adapter->HeadphoneRender.Running &&
+        (Adapter->JackStreamMask & 1u) == 0u) {
+        WdfWaitLockRelease(Adapter->JackLock);
+        return;
+    }
+
+    Adapter->JackStreamMask &= ~1u;
+    stop_clocks = (Adapter->JackStreamMask == 0u) ? TRUE : FALSE;
+
+    if (Adapter->JackReady) {
+        if (ntasi_cs42l84_build_playback_stop(stop_clocks, script,
+                                              RTL_NUMBER_OF(script), &count) ==
+            NTASI_CS42L84_OK) {
+            (VOID)AppleMcaJackRunPlaybackScript(Adapter, script, count);
+        }
+    }
+
+    WdfSpinLockAcquire(Adapter->CaptureLock);
+    AppleMcaDmaStopHeadphoneRender(Adapter);
+    WdfSpinLockRelease(Adapter->CaptureLock);
+    AppleMcaDmaReleaseHeadphoneRender(Adapter);
+
+    if (stop_clocks) {
+        if (clusters != NULL && cluster < Adapter->ClusterCount) {
+            ULONG cl_off = ntasi_mca_cluster_offset(cluster);
+
+            AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
+                             NTASI_MCA_PORT_ENABLES_CLOCKS, 0u);
+        }
+        AppleMcaClusterDisableClocks(Adapter, cluster);
+        Adapter->JackActiveRate = 0u;
+    }
+
+    WdfWaitLockRelease(Adapter->JackLock);
+}
+
+NTSTATUS AppleMcaJackSetHeadphoneVolume(PNTASI_MCA_ADAPTER Adapter, ULONG Channel,
+                                        LONG HalfDb)
+{
+    struct ntasi_cs42l84_write script[NTASI_CS42L84_MAX_SCRIPT];
+    size_t count = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (HalfDb < NTASI_CS42L84_DAC_VOL_MIN) {
+        HalfDb = NTASI_CS42L84_DAC_VOL_MIN;
+    } else if (HalfDb > NTASI_CS42L84_DAC_VOL_MAX) {
+        HalfDb = NTASI_CS42L84_DAC_VOL_MAX;
+    }
+
+    if (Adapter->JackLock == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    WdfWaitLockAcquire(Adapter->JackLock, NULL);
+
+    if (Channel == (ULONG)-1) {
+        Adapter->HeadphoneVolHalfDb[0] = HalfDb;
+        Adapter->HeadphoneVolHalfDb[1] = HalfDb;
+    } else if (Channel < 2u) {
+        Adapter->HeadphoneVolHalfDb[Channel] = HalfDb;
+    } else {
+        WdfWaitLockRelease(Adapter->JackLock);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (Adapter->JackReady && (Adapter->JackStreamMask & 1u) != 0u) {
+        if (ntasi_cs42l84_build_dac_volume(Adapter->HeadphoneVolHalfDb[0],
+                                           Adapter->HeadphoneVolHalfDb[1], script,
+                                           RTL_NUMBER_OF(script), &count) ==
+            NTASI_CS42L84_OK) {
+            status = AppleMcaJackRunPlaybackScript(Adapter, script, count);
+        }
+    }
+
+    WdfWaitLockRelease(Adapter->JackLock);
+    return status;
+}
+
+NTSTATUS AppleMcaJackSetHeadphoneMute(PNTASI_MCA_ADAPTER Adapter, BOOLEAN Muted)
+{
+    struct ntasi_cs42l84_write script[NTASI_CS42L84_MAX_SCRIPT];
+    size_t count = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (Adapter->JackLock == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    WdfWaitLockAcquire(Adapter->JackLock, NULL);
+
+    Adapter->HeadphoneMuted = Muted ? TRUE : FALSE;
+
+    if (Adapter->JackReady && (Adapter->JackStreamMask & 1u) != 0u) {
+        if (ntasi_cs42l84_build_dac_mute(Muted != FALSE, script,
+                                         RTL_NUMBER_OF(script), &count) ==
+            NTASI_CS42L84_OK) {
+            status = AppleMcaJackRunPlaybackScript(Adapter, script, count);
+        }
+    }
+
+    WdfWaitLockRelease(Adapter->JackLock);
+    return status;
+}
+
+VOID AppleMcaJackRefillLocked(PNTASI_MCA_ADAPTER Adapter)
+{
+    PNTASI_MCA_RENDER ren = &Adapter->HeadphoneRender;
+    ULONG64 first = 0;
+    ULONG periods;
+    ULONG k;
+
+    if (!ren->Running) {
+        return;
+    }
+
+    periods = AppleMcaDmaReclaimHeadphoneRender(Adapter, &first);
+    if (periods == 0u) {
+        if (ren->Ring.faulted) {
+            AppleMcaDmaStopHeadphoneRender(Adapter);
+        }
+        return;
+    }
+
+    for (k = 0; k < periods; k++) {
+        if (!NT_SUCCESS(AppleMcaDmaQueueHeadphoneRenderPeriod(Adapter))) {
+            break;
+        }
+    }
 }
 
 VOID AppleMcaJackDrainLocked(PNTASI_MCA_ADAPTER Adapter)

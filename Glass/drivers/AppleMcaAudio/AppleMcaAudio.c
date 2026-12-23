@@ -721,6 +721,20 @@ static VOID AppleMcaReadAdmacIdentity(PNTASI_MCA_ADAPTER Adapter)
  * AppleMcaSpeakerSafety, which takes HwLock.  Nothing that holds HwLock reaches
  * back into the capture path, so the order CaptureLock -> HwLock is total.
  */
+static VOID AppleMcaJackPollWorkItemFunc(WDFWORKITEM WorkItem)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice(device);
+
+    if (adapter != NULL) {
+        if (InterlockedCompareExchange(&adapter->CaptureStopping, 0, 0) == 0 &&
+            adapter->JackReady) {
+            AppleMcaJackPoll(adapter);
+        }
+        InterlockedExchange(&adapter->JackPollQueued, 0);
+    }
+}
+
 static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
 {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
@@ -728,6 +742,7 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
     NTASI_MCA_PACKET_NOTIFY notifies[NTASI_MCA_MAX_PENDING_NOTIFIES];
     ULONG notifyCount = 0u;
     ULONG ni;
+    BOOLEAN pollJack = FALSE;
 
     if (adapter == NULL) {
         return;
@@ -742,7 +757,17 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
      * would authorise a period against a verdict computed a tick ago.
      */
     AppleMcaRenderRefillLocked(adapter);
+    AppleMcaJackRefillLocked(adapter);
     AppleMcaJackDrainLocked(adapter);
+    adapter->JackPollTicks++;
+    if (adapter->JackPollTicks >= 125u) {
+        adapter->JackPollTicks = 0u;
+        if (adapter->JackReady && adapter->JackPollWorkItem != NULL &&
+            InterlockedCompareExchange(&adapter->CaptureStopping, 0, 0) == 0 &&
+            InterlockedCompareExchange(&adapter->JackPollQueued, 1, 0) == 0) {
+            pollJack = TRUE;
+        }
+    }
     notifyCount = adapter->PendingNotifyCount;
     if (notifyCount > NTASI_MCA_MAX_PENDING_NOTIFIES) {
         notifyCount = NTASI_MCA_MAX_PENDING_NOTIFIES;
@@ -753,6 +778,10 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
         adapter->PendingNotifyCount = 0u;
     }
     WdfSpinLockRelease(adapter->CaptureLock);
+
+    if (pollJack) {
+        WdfWorkItemEnqueue(adapter->JackPollWorkItem);
+    }
 
     for (ni = 0u; ni < notifyCount; ni++) {
         (VOID)AcxRtStreamNotifyPacketComplete((ACXSTREAM)notifies[ni].Stream,
@@ -793,6 +822,8 @@ AppleMcaDisplayStateCallback(
         WdfSpinLockAcquire(adapter->HwLock);
         audioActive = (BOOLEAN)(adapter->AcxRenderStreamRunning ||
                                 adapter->Render.Running ||
+                                adapter->AcxHeadphoneStreamRunning ||
+                                adapter->HeadphoneRender.Running ||
                                 adapter->Safety.output_active);
         WdfSpinLockRelease(adapter->HwLock);
         if (!audioActive) {
@@ -829,7 +860,8 @@ static NTSTATUS AppleMcaStartCaptureTimer(PNTASI_MCA_ADAPTER Adapter)
     InterlockedExchange(&Adapter->CaptureStopping, 0);
     if (Adapter->CaptureTimer != NULL) {
         if (InterlockedCompareExchange(&Adapter->DisplayOff, 0, 0) == 0 ||
-            Adapter->AcxRenderStreamRunning || Adapter->Render.Running) {
+            Adapter->AcxRenderStreamRunning || Adapter->Render.Running ||
+            Adapter->AcxHeadphoneStreamRunning || Adapter->HeadphoneRender.Running) {
             (VOID)WdfTimerStart(Adapter->CaptureTimer,
                                 WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_CAPTURE_TIMER_MS));
         }
@@ -851,7 +883,8 @@ static NTSTATUS AppleMcaStartCaptureTimer(PNTASI_MCA_ADAPTER Adapter)
     }
 
     if (InterlockedCompareExchange(&Adapter->DisplayOff, 0, 0) == 0 ||
-        Adapter->AcxRenderStreamRunning || Adapter->Render.Running) {
+        Adapter->AcxRenderStreamRunning || Adapter->Render.Running ||
+        Adapter->AcxHeadphoneStreamRunning || Adapter->HeadphoneRender.Running) {
         (VOID)WdfTimerStart(Adapter->CaptureTimer,
                             WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_CAPTURE_TIMER_MS));
     }
@@ -897,6 +930,9 @@ static VOID AppleMcaStartCapture(PNTASI_MCA_ADAPTER Adapter)
     if (Adapter->JackReady && Adapter->AcxCircuit == NULL) {
         (VOID)AppleMcaAcxCreateCaptureCircuit(Adapter);
     }
+    if (Adapter->JackReady && Adapter->AcxHeadphoneCircuit == NULL) {
+        (VOID)AppleMcaAcxCreateHeadphoneCircuit(Adapter);
+    }
 
     /*
      * Take the amplifiers out of SHUTDOWN into MUTE with I/V sense powered up.
@@ -933,9 +969,13 @@ static VOID AppleMcaStopCapture(PNTASI_MCA_ADAPTER Adapter)
     if (Adapter->CaptureTimer != NULL) {
         (VOID)WdfTimerStop(Adapter->CaptureTimer, TRUE);
     }
+    if (Adapter->JackPollWorkItem != NULL) {
+        WdfWorkItemFlush(Adapter->JackPollWorkItem);
+    }
     /* Render first: it is the only thing here that can be driving anything,
      * and the sense capture it depends on is stopped immediately below. */
     AppleMcaRenderStop(Adapter);
+    AppleMcaJackStopPlayback(Adapter);
     AppleMcaJackStop(Adapter);
     AppleMcaSenseStop(Adapter);
     AppleMcaDmaStop(Adapter);
@@ -2179,6 +2219,26 @@ NTSTATUS AppleMcaEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     status = WdfSpinLockCreate(&attributes, &ctx->Adapter.CaptureLock);
     if (!NT_SUCCESS(status))
         return status;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfWaitLockCreate(&attributes, &ctx->Adapter.JackLock);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    {
+        WDF_WORKITEM_CONFIG wiConfig;
+
+        WDF_WORKITEM_CONFIG_INIT(&wiConfig, AppleMcaJackPollWorkItemFunc);
+        WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+        attributes.ParentObject = device;
+        status = WdfWorkItemCreate(&wiConfig, &attributes, &ctx->Adapter.JackPollWorkItem);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    ctx->Adapter.HeadphoneVolHalfDb[0] = -12; /* -6.0 dB safe initial level */
+    ctx->Adapter.HeadphoneVolHalfDb[1] = -12;
+    ctx->Adapter.HeadphoneMuted = FALSE;
 
     status = AppleMcaAcxInitializeDevice(&ctx->Adapter);
     if (!NT_SUCCESS(status))

@@ -81,6 +81,7 @@ sources=(
     "$driver/AppleMcaJack.c"
     "$driver/AppleMcaAcx.c"
     "$driver/AppleMcaAcxRender.c"
+    "$driver/AppleMcaAcxHeadphone.c"
     "$driver/AppleMcaAudio.c"
     "$driver/../AppleI2c/AppleI2cCore.c"
     "$driver/../AppleDart/AppleDartCore.c"

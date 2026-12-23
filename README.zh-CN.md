@@ -11,19 +11,20 @@
 - 机型：`MacBookPro18,1`，板号 `J316s`，SoC `T6000`（10 核，`G13S`），16 GiB 内存
 - 屏幕：`3456x2234 @ 120 Hz`
 - 无线：`BCM4387` Wi-Fi（`14e4:4433`）与蓝牙（`14e4:5f71`）
-- 音频：`MCA0`（`ACPI\NTAS0080`），6 颗 `TAS2764`（`SN012776`）扬声器功放，`CS42L84` 耳机编解码器
+- 音频：`MCA0`（`ACPI\NTAS0080`），6 颗 `TAS2764`（`SN012776`）扬声器功放，`CS42L84` 3.5 mm 耳机编解码器
+- 读卡器：Genesys Logic `GL9755` SDXC（`17a0:9755`），接在 `apcie` port 1
 - 指纹：`ACPI\NTAS00B0`，T6000 冷启 SEP / Sepos13 / Mesa R3（`0x3352`）
 - 实测系统：Windows 11 Pro ARM64（`26300.9457`，zh-CN），`testsigning = Yes`
 
 ## 目录说明
 
-- `Glass/`（上游基线 `aurora-silicon/Glass@a5461e1`）：`AppleDisplay`（`Glass#117`）、`AppleBcmWifi` 0.151.0.2、`AppleBcmBluetooth` 0.36.0.0、`AppleMcaAudio` 0.4.6.4、`AppleMesaBio` 0.2.0.5、Triton UMD 渲染修复、`AppleSpi3Diag` 单次中断 8 报告、`targets/j316s/`。
-- `aura/`（上游基线 `aurora-silicon/aura@533c66e`）：`aura#965`/`#966`/`#777`、独立 `winmu` 全非 TZ RAM 读写映射、`AGBP`+`AGG1` GPU 移交、`BCM4387` PCIe + `NWH2` v2 DART + `USB-DRD2` 初始化、60 fps shadow tick、T6000/J316s Touch ID SEP 移交与 `XARTWIN1` 原生写窗口（`WINDOWS_TOUCHID=1`）。
+- `Glass/`（上游基线 `aurora-silicon/Glass@a5461e1`）：`AppleDisplay`（`Glass#117`）、`AppleBcmWifi` 0.151.0.2、`AppleBcmBluetooth` 0.36.0.0、`AppleMcaAudio` 0.4.8.0、`AppleMesaBio` 0.2.0.5、`AppleSdHost` 0.51.0.0、`AppleCpuFreqPep` T6000 温度键、`AppleSmcSensors` 1.0.7.1、Triton UMD 渲染修复、`AppleSpi3Diag` 单次中断 8 报告、`targets/j316s/`。
+- `aura/`（上游基线 `aurora-silicon/aura@533c66e`）：`aura#965`/`#966`/`#777`、独立 `winmu` 全非 TZ RAM 读写映射、`AGBP`+`AGG1` GPU 移交、`BCM4387` PCIe port 0 + `NWH2` v2 DART、`GL9755` PCIe port 1 初始化（`dart-apcie1` SID 1 维持 fail-closed）、`USB-DRD2` 映射、60 fps shadow tick、T6000/J316s Touch ID SEP 移交与 `XARTWIN1` 原生写窗口（`WINDOWS_TOUCHID=1`）。
 - `mu/`（上游基线 `aurora-silicon/mu@9b0a3b7`）：`mu#52`/`#53`、`j316s-full-audio` 配置并发布 `MCA0`（`NTAS0080`）9 个 MMIO 窗口、门控 `MESA`（`NTAS00B0`）ACPI 表（`NTASI_ENABLE_TOUCHID`）。执行 **git submodule update --init** 拉取 `mu/` 下的 7 个微软 Mu 子模块。
 - [acpi/J316MCA.asl](acpi/J316MCA.asl)：`MCA0`（`NTAS0080`）独立 SSDT，与 `NtasiMediaJ316s.h` 的 9 个 MMIO 窗口对应。
-- [tools/mca/mca-probe-j316s.c](tools/mca/mca-probe-j316s.c)、[tools/mca/mca-dryrun-snapshot.c](tools/mca/mca-dryrun-snapshot.c)、[tools/mca/mca-phase2-listen.c](tools/mca/mca-phase2-listen.c)：只读 `IOCTL` 探针、dry-run 快照与 Phase 2 出声回读工具（左 880 Hz / 右 1175 Hz / 双声道 1 kHz，用 `aarch64-w64-mingw32-gcc -O2 -municode` 编译）。
+- [tools/mca/mca-probe-j316s.c](tools/mca/mca-probe-j316s.c)、[tools/mca/mca-dryrun-snapshot.c](tools/mca/mca-dryrun-snapshot.c)、[tools/mca/mca-phase2-listen.c](tools/mca/mca-phase2-listen.c)、[tools/mca/speakerguardd-j316s.c](tools/mca/speakerguardd-j316s.c)：只读 `IOCTL` 探针、dry-run 快照、Phase 2 扫频工具与 Windows `SGV2` 扬声器保护守护服务（用 `aarch64-w64-mingw32-clang -O2 -municode` 编译）。
 - [tools/NotchGuard.cs](tools/NotchGuard.cs)：刘海安全区工具源码。
-- [tools/build-and-deploy-stage2.sh](tools/build-and-deploy-stage2.sh)：构建 `aura` Stage 2 并可选经 SSH 部署 `stage2.bin`（参数/环境变量：`AURORA_TOOLS`、`ESP_PARTUUID`、`SSH_HOST`，可选 `--touchid` 或 `WINDOWS_TOUCHID=1`）。
+- [tools/build-and-deploy-stage2.sh](tools/build-and-deploy-stage2.sh)：构建 `aura` Stage 2 并可选经 SSH 部署 `stage2.bin`（参数/环境变量：`AURORA_TOOLS`、`ESP_PARTUUID`、`SSH_HOST`，可选 `--touchid` 和 `--winsleep`）。
 - [tools/win-ssh-bootstrap.py](tools/win-ssh-bootstrap.py)：局域网一次性 HTTP 脚本，安装 Win32-OpenSSH ARM64（`--host-ip`、`--zip`、`--pubkey` 或 `--pubkey-file`）。
 - [tools/fix-fonts.ps1](tools/fix-fonts.ps1)：恢复按 DPI 缩放的 `Microsoft YaHei UI` 字体（`AppliedDPI=192`、`H=-24`、`Q=5`）、`EnableTransparency=1`、阴影与 ClearType。
 - [tools/fix-notch-and-power.ps1](tools/fix-notch-and-power.ps1)、[tools/tune-ui.ps1](tools/tune-ui.ps1)：Windows 桌面设置脚本。
@@ -34,14 +35,15 @@
 ## 实测状态
 
 - 启动：通过 `aura` Stage 2 + `mu`（`j316s-full-audio`）独立冷启进入桌面，部署完成后不再需要连接第二台 Mac。
-- 显示与 GPU：`AppleAgxWddm` + `AppleDisplay` 跑在 `3456x2234 @ 120 Hz`，`AgxwFirstDrawAll=0`；Triton UMD 补了局部 `DiscardView1`、多表面 `Present1` 索引选择与本地分配重封装。
-- 存储、USB、键鼠：NVMe、`XHC2`、SPI3 键盘与触控板可用（`APPLE_SPI_MAX_REPORTS_PER_INTERRUPT=8`）。
+- 显示与 GPU：`AppleAgxWddm` **0.1.960.6** + `AppleDisplay` 跑在 `3456x2234 @ 120 Hz`，`AgxwFirstDrawAll=0`；Triton UMD 补了局部 `DiscardView1`、多表面 `Present1` 索引选择、本地分配重封装，并关闭 `OutputMergerLogicOp`、限制 FL `11_0`，修好了浅色模式下快捷面板与微软登录界面 Direct2D 1/16 透明白图标和小黑块问题。
+- 存储、SD 卡、USB、键鼠：NVMe、右侧 USB-C（`XHC2`）、SPI3 键盘触控板（`APPLE_SPI_MAX_REPORTS_PER_INTERRUPT=8`），以及 `GL9755` SDXC 读卡器（`AppleSdHost` **0.51.0.0**，`oem43.inf`，`NtasiSdHostDartMode=2` 50 MHz High Speed PIO 实测挂载 64 GB `exFAT` 卡到 `D:`，`337/337` 请求 `0` 失败）。
 - Wi-Fi：`AppleBcmWifi` **0.151.0.2** 正常联网。修复了 D0Exit 放弃 IOCTL 时漏放 `IoctlMutex` 导致的 `BugCheck 0x00000001 APC_INDEX_MISMATCH`（`Wdf01000.sys+0x1b3c0`），并在息屏时保持轮询定时器存活，避免 `BCM4387` 出现 `0xC0000001` / Event ID 5002 断连循环。
 - 蓝牙：`BCM4387` 驱动 **0.36.0.0** 已接入 DART 客户端支持。
-- 内置 6 扬声器：`AppleMcaAudio` **0.4.6.4**（`oem25.inf`）已出声，当前硬锁在 `-20.0 dB`（`DVC>=40`，`Gain<=15`，高音 800 Hz HPF）。将 `TAS2764` 的 `TDM_CFG4`（`0x0D`）从 `0x00` 改为 `0x12`（`TX_FILL_HIZ | TX_OFFSET_1 | TX_RISING`）后，解决了每根共享 `SDOUT` 线上 3 颗功放抢总线导致 `SensePeak=0` 的问题。
-  - `SenseUseRxb=0`（`Cl0 RXA`）实测：`SeenLiveMask=0x3F`，`SenseProven=1`，立体声 1 kHz 下 `mean |V|=361..527 mV`、`mean |I|=103..141 mA`、瞬时功率均值 `mean(v*i) Pwr=45..91 mW`（比值约 1.22 来自正弦波形系数 `pi^2/8 * cos(phi)`）、`SenseNZ=49152/49152`、`SensePeak=1955`、`Fault=0x00`、`TripMask=0x00000000`、`Underruns=0`、`AuthDenied=0`。
-  - 停止播放 300 ms 后：`Active=0`，`HwDvc[0..5]=200`，`Pwr=[81,81,81,81,81,81]`。
-- 电源与键盘背光：`AppleKbdBacklight` 可点亮（`DefaultBrightness=160`，`IdleOffSeconds=0`）；`AppleSmcBattery` 已加载并在任务栏托盘显示电量/充电图标。
+- 音频：`AppleMcaAudio` **0.4.8.0**（`oem42.inf`），同时支持内置 6 扬声器与 3.5 mm 耳机口（`CS42L84` 挂在 `i2c2 @ 0x4B`，Cluster 2 `TXA` / ADMAC ch 8，`ACXJACK` 插入检测 `JackPlugStatus=0x0F`、`JackHeadsetType=1`，硬件音量与静音可用）。
+  - 6 扬声器在内核内做 48 kHz 纯定点二分频（45 Hz BW4 次声波高通 + 1 kHz LR4 分频）、最多 63 抽头 Q1.31 FIR 与峰值/冲程限幅，`TAS2764` `TDM_CFG4=0x12`（`SenseUseRxb=0`，`SeenLiveMask=0x3F`）。
+  - 运行 `SpeakerGuardJ316s`（`speakerguardd-j316s.exe`，默认 `-6.0 dB`、`DvcFloorRaw=12`，250 ms 租约每 100 ms 续期）实测：150 Hz 下低音 `1288..1303 mV / 567..583 mW`、高音 `7..8 mV / 1 mW`；3 kHz 下低音 `14..15 mV / 0 mW`、高音 `1253..1254 mV / 526..534 mW`；`Fault=0x00`、`Tripped=0`、`Underruns=0`。停止服务后 500 ms 内回落到 `-20.0 dB`（`DvcFloorRaw=40`）。
+- CPU 调频、传感器、电源与睡眠：`AppleCpuFreqPep` 读取 T6000 die 与 4 颗 skin SMC 温度键（`die=59.7C skin=31.0C`，`2064/3228/3228 MHz`，`throttles=0`，`fail=0`）；`AppleSmcSensors` 1.0.7.1 解析 8 字节 `ioft` 与 J316s GPU 温度；`AppleSepAttest` 1.0.0.0 与 `ApplePmp` 1.0.9.0 正常加载（`NON_OK_DEVICES_COUNT=0`）。Stage 2 开启 `winsleep=1` 后 `ACPI\PNP0D80\1` 正常、`powercfg /a` 显示待机（S0 低电量待机）网络已连接，实测睡眠唤醒可用。
+- 键盘背光与电池：`AppleKbdBacklight` 可点亮（`DefaultBrightness=160`，`IdleOffSeconds=0`）；`AppleSmcBattery` **0.5.2.0** 在任务栏托盘正常显示电量与充电状态。
 - Touch ID：`AppleMesaBio` **0.2.0.5**（`oem36.inf`）配合 `aura`（`WINDOWS_TOUCHID=1`）和 `mu`（`NTASI_ENABLE_TOUCHID=1`）。实测 Windows Hello 录入、首次秒解、连续 3 次错手指拒识（3 次共 `1.64 s`，间隔 `1.26 s`、`0.38 s`）后换正确手指立刻解锁（`+1.18 s`），以及冷重启持久化（`DiagKsStep=69`、`DiagEnrolledCount=1`、`DiagXartRefusals=0`），状态存于 `C:\Windows\ServiceState\AppleMesaBio\`；macOS 启动与 Touch ID 均保持正常。
 - 刘海安全区：[NotchGuard.cs](tools/NotchGuard.cs) 负责避让屏幕顶部刘海区域。
 
@@ -49,17 +51,17 @@
 
 `Glass/` 里的默认扬声器源码维持 fail-closed：
 
-- `AppleSpeakerSafetyCore.h`：`NTASI_SPKSAFE_OUTPUT_AUTHORISED` 默认 `0`
+- `AppleSpeakerSafetyCore.h`：`NTASI_SPKSAFE_OUTPUT_AUTHORISED` 默认 `0`，`NTASI_SPKSAFE_SGV2_UNLOCK_ALLOWED` 默认 `0`（即使开启也硬限制上限 `-3.0 dB` / `DVC=6`）
 - `AppleMcaRenderCore.h`：`NTASI_MCA_RENDER_PHASE` 默认 `NTASI_MCA_RENDER_PHASE_DRY_RUN`（`1`）
-- `AppleMcaAudio.inx`：`AllowSpeakerRender=0`，`SpeakerAudible=0`
+- `AppleMcaAudio.inx`：`AllowSpeakerRender=0`，`SpeakerAudible=0`，`SpeakerguardRequired=1`
 
-暂时不要解除 `-20.0 dB` 限幅（`DVC>=40`、`Gain<=15`）。`AppleMcaRenderCore.c` 目前直接输出宽带立体声，还没有软件二分频、FIR 调音和 `speakerguardd` v2 冲程保护。
-
-实测通过的 **0.4.6.4** Phase 2 二进制使用 `-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 -DNTASI_MCA_RENDER_PHASE=NTASI_MCA_RENDER_PHASE_AUDIBLE` 编译，并在 `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0080\0\Device Parameters` 下设置以下 `DWORD`：
+实测通过的 **0.4.8.0** 受保护 SGV2 二进制使用 `-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 -DNTASI_SPKSAFE_SGV2_UNLOCK_ALLOWED=1 -DNTASI_MCA_RENDER_PHASE=NTASI_MCA_RENDER_PHASE_AUDIBLE` 编译，配合 `SpeakerGuardJ316s` 系统服务，并在 `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0080\0\Device Parameters` 下设置以下 `DWORD`：
 
 - `AllowSpeakerRender=1`
 - `SpeakerAudible=1`
 - `SenseUseRxb=0`（`0`=Cl0 RXA，`1`=Cl0 RXB，`2`=Cl1 RXB 从时钟）
+
+J316s 上的 `AppleSdHost` 需在 `HKLM\SYSTEM\CurrentControlSet\Services\AppleSdHost\Parameters` 下设置 `NtasiSdHostDartMode=2`（`DWORD`）强制走 50 MHz PIO 模式。
 
 Touch ID 开关默认关闭，需在 `aura/` 与 `mu/` 两边配对开启：
 
@@ -71,6 +73,8 @@ Touch ID 开关默认关闭，需在 `aura/` 与 `mu/` 两边配对开启：
 
 ```sh
 sh Glass/drivers/AppleMcaAudio/tests/run-host-tests.sh
+sh Glass/drivers/AppleCpuFreq/tests/run-host-tests.sh
+sh Glass/drivers/AppleSdHost/tests/run-host-tests.sh
 sh Glass/drivers/AppleBcmBluetooth/tests/run-host-tests.sh
 sh Glass/drivers/AppleBcmCommon/tests/run-host-tests.sh
 sh Glass/drivers/AppleBcmWifi/tests/run-host-tests.sh
@@ -79,11 +83,11 @@ sh Glass/drivers/AppleMesaBio/tests/run-host-tests.sh
 
 ## 当前局限
 
-- 扬声器硬锁在 `-20.0 dB`，音量偏小；软件二分频、声学调音与 `speakerguardd` v2 冲程限幅未完成。
-- `AppleAgxWddm` **0.1.960.6** 出现过一次 `BugCheck 0x00000119`（`VIDEO_SCHEDULER_INTERNAL_ERROR`，`0x2`，`0xC000000D`），原因未定位。
-- 睡眠唤醒不稳定，唤醒后容易崩。
-- 屏幕亮度调节、电池百分比/充放电读数精度与风扇转速读取/控制（`AppleSmcSensors`）未实测。
-- 3.5 mm 耳机口（`CS42L84`）、内置麦克风、摄像头（`ISP`）、`ANE`、`AVD`/`AVE`、SD 读卡器（`GL9755`）、USB-C 外屏 DP Alt-Mode 未验证或不可用。
+- `GL9755` SDXC 目前走 PIO 模式（`NtasiSdHostDartMode=2`）：T6000 物理内存起始于 `0x100_0000_0000`（41-bit）而 `dart-apcie1` 为 36-bit IOVA 总线，1:1 bypass ADMA2 会超时（`0xC00000B5`）；热插拔依赖 `HalExtAppleInterruptController` 的 T6000 PCIe MSI 配置（尚未补齐），目前需开机前插卡。
+- Modern Standby（`winsleep=1`）可正常唤醒，但 `T600XFamilyPkg/AcpiTables/Cpus.asl` 尚未补 `_LPI` 深度空闲；唤醒时硬件光标会略早于 DWM 画面出现，偶发闪一下窗口。
+- 长按电源键 10 秒强制断电后，偶发 Touch ID 传感器 SPI 初始化失败（`DiagSensorRc=-8`），正常重启一次即可恢复，已录入指纹不受影响。
+- `AppleAgxWddm` **0.1.960.6** 早期出现过一次 `BugCheck 0x00000119`（`VIDEO_SCHEDULER_INTERNAL_ERROR`，`0x2`，`0xC000000D`），原因未定位。
+- 左侧两个 USB-C 口（`XHC0`/`XHC1`）、内置麦克风（`AOP`）、摄像头（`ISP`）、`ANE`、`AVD`/`AVE` 以及外接显示（HDMI / USB-C DP Alt-Mode）尚未接入。
 - 所有自编译驱动需要 `bcdedit /set testsigning on` 与自签名 catalog，反作弊和部分 DRM 会拒绝测试签名。
 - `aura/` Stage 2 使用 `FILE_LIMIT=0x200000`，高于默认 `0x120000` 断言。
 

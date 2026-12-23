@@ -178,27 +178,8 @@ static UINT tritonMsaaQuality(UINT SampleCount)
         return 1u;
     return 0u;
 }
-/* D3D11 logic ops apply to INTEGER render targets only. Anything else must
- * not carry OUTPUT_MERGER_LOGIC_OP, however enthusiastic the host is. */
-static BOOL tritonFormatIsIntegerRenderTarget(DXGI_FORMAT f)
-{
-    switch (f) {
-    case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
-    case DXGI_FORMAT_R32G32B32_UINT:    case DXGI_FORMAT_R32G32B32_SINT:
-    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT:
-    case DXGI_FORMAT_R32G32_UINT:       case DXGI_FORMAT_R32G32_SINT:
-    case DXGI_FORMAT_R10G10B10A2_UINT:
-    case DXGI_FORMAT_R8G8B8A8_UINT:     case DXGI_FORMAT_R8G8B8A8_SINT:
-    case DXGI_FORMAT_R16G16_UINT:       case DXGI_FORMAT_R16G16_SINT:
-    case DXGI_FORMAT_R32_UINT:          case DXGI_FORMAT_R32_SINT:
-    case DXGI_FORMAT_R8G8_UINT:         case DXGI_FORMAT_R8G8_SINT:
-    case DXGI_FORMAT_R16_UINT:          case DXGI_FORMAT_R16_SINT:
-    case DXGI_FORMAT_R8_UINT:           case DXGI_FORMAT_R8_SINT:
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
+/* tritonFormatIsIntegerRenderTarget removed while OutputMergerLogicOp is
+ * disabled in tritonGetCaps (DXVK/G13S do not support RTV TIR). */
 
 static BOOL tritonFormatCarriesDepthMsaa(DXGI_FORMAT f)
 {
@@ -295,9 +276,9 @@ static UINT tritonTranslateFormatSupport(DXGI_FORMAT Format, UINT s1, UINT s2)
             if (s1 & D3D11_FORMAT_SUPPORT_SHADER_GATHER)     caps |= D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
             if (s2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE)  caps |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
             if (s2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD)   caps |= D3DWDDM2_0DDI_FORMAT_SUPPORT_UAV_READS;
-            if ((s2 & D3D11_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP) &&
-                tritonFormatIsIntegerRenderTarget(Format))
-                caps |= D3D11_1DDI_FORMAT_SUPPORT_OUTPUT_MERGER_LOGIC_OP;
+            /* OutputMergerLogicOp is disabled in tritonGetCaps because
+             * DXVK/G13S do not support RTV TIR; do not advertise
+             * OUTPUT_MERGER_LOGIC_OP per format either. */
         }
     }
     /* MULTISAMPLE_RENDERTARGET is intentionally NOT mapped here -- the caller

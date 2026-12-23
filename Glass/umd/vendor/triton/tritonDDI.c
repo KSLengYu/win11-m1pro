@@ -1312,7 +1312,10 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
     }
     case D3D11_1DDICAPS_D3D11_OPTIONS: {
         D3D11_1DDI_D3D11_OPTIONS_DATA *pCaps = (D3D11_1DDI_D3D11_OPTIONS_DATA *)pArgs->pData;
-        pCaps->OutputMergerLogicOp      = TRUE;   /* required for 11.1 */
+        /* Disabled: DXVK ignores ForcedSampleCount on bound RTVs and G13S
+         * lacks 16x MSAA / mixed-attachment TIR, so d2d1.dll's 16x LogicOp OR
+         * coverage mask path renders curved paths at 1/16 alpha. */
+        pCaps->OutputMergerLogicOp      = FALSE;
         pCaps->AssignDebugBinarySupport = FALSE;
         break;
     }
@@ -1342,21 +1345,17 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
          * mask and the runtime rejects the adapter (falling back to WARP).
          * The host backend satisfies 10.x as a subset of its 11.x support,
          * so report the contiguous range. */
-        /* 11_1 is the target and is advertised here deliberately.
-         *
-         * KNOWN GAP (0.1.440): the backend currently reports
-         * "D3D11InternalCreateDevice: Maximum supported feature level:
-         * D3D_FEATURE_LEVEL_11_0" at every device creation, so an 11_1 request
-         * is accepted and answered with an 11_0 device.  Measured consequence:
-         * DWM created and destroyed a device 117 times in one boot
-         * (TEARDOWN device=117/117/0) without ever allocating a resource.
-         * The fix is to make 11_1 REAL in the backend (the Vulkan features
-         * DXVK requires for 11_1), not to downgrade this cap. */
+        /* Cap 3D pipeline support at FL 11_0 while OutputMergerLogicOp is
+         * disabled.  D3D11 runtime rejects FL 11_1 without OutputMergerLogicOp
+         * (0x887a0020), and advertising OutputMergerLogicOp makes d2d1.dll
+         * select its 16x TIR + LogicOp OR coverage mask path (vCoverage ->
+         * countbits * 0.0625), which renders curved vector paths at 1/16
+         * opacity because DXVK ignores ForcedSampleCount on bound RTVs and
+         * G13S/Honeykrisp lacks 16x MSAA / mixed-attachment samples. */
         pCaps->Caps =
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1);
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0);
         break;
     }
 #if D3D11DDI_MINOR_HEADER_VERSION >= 10

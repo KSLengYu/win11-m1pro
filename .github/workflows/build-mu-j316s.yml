@@ -26,20 +26,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          submodules: true
+          submodules: recursive
           fetch-depth: 1
-
-      - name: Initialize required nested submodules
-        run: |
-          set -eu
-          for sub in mu/MU_BASECORE mu/Common/MU mu/Common/TIANO mu/Common/MU_OEM_SAMPLE mu/Silicon/ARM/TIANO mu/Common/MU_DFCI mu/mu_feature_debugger; do
-            [ -f "$sub/.gitmodules" ] || continue
-            paths=$(git -C "$sub" config --file .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}' | grep -Ev 'UnitTestFrameworkPkg|unit_test|SpdmLib|googletest|cmocka|openssl|mbedtls' || true)
-            if [ -n "$paths" ]; then
-              echo "Initializing nested submodules in $sub: $paths"
-              git -C "$sub" submodule update --init --depth 1 -- $paths
-            fi
-          done
 
       - uses: actions/setup-python@v5
         with:

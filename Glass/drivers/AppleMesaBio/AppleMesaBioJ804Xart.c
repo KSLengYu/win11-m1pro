@@ -103,21 +103,32 @@ int mesa_xart_guard_decode_entry(const uint8_t entry[MESA_XART_GUARD_ENTRY_SIZE]
 /* Internal slot & guard helpers                                       */
 /* ------------------------------------------------------------------ */
 
-static int xart_read_slot_raw(mesa_xart_store_t *store, size_t slot_idx)
+static int xart_read_slot_blocks(mesa_xart_store_t *store, size_t slot_idx,
+                                 uint32_t first_block, uint32_t block_count)
 {
     uint32_t base_block = (uint32_t)(slot_idx * MESA_XART_SLOT_BLOCKS);
     uint32_t b;
 
     if (store->io.read_block == NULL)
         return MESA_BIO_EIO;
+    if (first_block >= MESA_XART_SLOT_BLOCKS ||
+        block_count > MESA_XART_SLOT_BLOCKS - first_block)
+        return MESA_BIO_EINVAL;
 
-    for (b = 0U; b < MESA_XART_SLOT_BLOCKS; b++) {
+    for (b = first_block; b < first_block + block_count; b++) {
         int rc = store->io.read_block(store->io.ctx, base_block + b,
                                       store->slot_buf + (size_t)b * MESA_XART_BLOCK_SIZE);
         if (rc != MESA_BIO_OK)
             return rc;
     }
     return MESA_BIO_OK;
+}
+
+static uint32_t xart_blocks_for_payload(uint32_t len)
+{
+    uint32_t total = (uint32_t)XART_OFF_PAYLOAD + len;
+    uint32_t blocks = (total + MESA_XART_BLOCK_SIZE - 1U) / MESA_XART_BLOCK_SIZE;
+    return (blocks > MESA_XART_SLOT_BLOCKS) ? MESA_XART_SLOT_BLOCKS : blocks;
 }
 
 static int xart_ensure_armed(mesa_xart_store_t *store)
@@ -146,9 +157,10 @@ static int xart_write_slot_raw(mesa_xart_store_t *store, size_t slot_idx)
     if (rc != MESA_BIO_OK)
         return rc;
 
-    for (b = 0U; b < MESA_XART_SLOT_BLOCKS; b++) {
-        rc = store->io.write_block(store->io.ctx, base_block + b,
-                                   store->slot_buf + (size_t)b * MESA_XART_BLOCK_SIZE);
+    for (b = MESA_XART_SLOT_BLOCKS; b > 0U; b--) {
+        uint32_t idx = b - 1U;
+        rc = store->io.write_block(store->io.ctx, base_block + idx,
+                                   store->slot_buf + (size_t)idx * MESA_XART_BLOCK_SIZE);
         if (rc != MESA_BIO_OK)
             return rc;
     }
@@ -218,6 +230,137 @@ static int guard_contains(const mesa_xart_key_t *arr, size_t count,
     return 0;
 }
 
+static void guard_note_read(mesa_xart_store_t *store, const mesa_xart_key_t *key)
+{
+    mesa_xart_guard_t *g = &store->guard;
+
+    if (guard_contains(g->existed, g->existed_count, key) &&
+        !guard_contains(g->read_keys, g->read_count, key) &&
+        g->read_count < MESA_XART_SLOT_COUNT)
+        g->read_keys[g->read_count++] = *key;
+}
+
+static uint32_t xart_uuid_prefix_be32(const uint8_t u[16])
+{
+    return ((uint32_t)u[0] << 24) | ((uint32_t)u[1] << 16) |
+           ((uint32_t)u[2] << 8)  | (uint32_t)u[3];
+}
+
+static void guard_record_refusal(mesa_xart_store_t *store,
+                                 const mesa_xart_key_t *key,
+                                 int is_write, int existed, int owned)
+{
+    mesa_xart_guard_t *g = &store->guard;
+
+    g->last_refusal_info = ((uint32_t)(is_write ? 1U : 0U) << 24) |
+                           ((uint32_t)key->kind << 16) |
+                           ((uint32_t)(existed ? 1U : 0U) << 8) |
+                           ((uint32_t)(owned ? 1U : 0U) << 4) |
+                           (uint32_t)g->window;
+    g->last_refusal_pfx = xart_uuid_prefix_be32(key->uuid);
+    g->refusals++;
+}
+
+void mesa_xart_guard_set_cold_sep_policy(mesa_xart_store_t *store, int enable)
+{
+    if (store != NULL)
+        store->guard.cold_sep_kind4 = (enable != 0) ? 1U : 0U;
+}
+
+static int guard_save_previous_once(mesa_xart_store_t *store,
+                                    const mesa_xart_key_t *key,
+                                    uint8_t why)
+{
+    mesa_xart_guard_t *g = &store->guard;
+    size_t idx = 0U;
+    uint32_t len;
+    int rc;
+
+    if (guard_contains(g->saved_prev_keys, g->saved_prev_count, key))
+        return MESA_BIO_OK;
+
+    if (store->io.save_previous == NULL || !xart_find_slot(store, key, &idx))
+        return MESA_BIO_EIO;
+    rc = xart_read_slot_blocks(store, idx, 0U, 1U);
+    len = mesa_le32_read(store->slot_buf + XART_OFF_LENGTH);
+    if (rc == MESA_BIO_OK && (len != store->slots[idx].len || len > MESA_XART_MAX_VALUE))
+        rc = MESA_BIO_EIO;
+    if (rc == MESA_BIO_OK) {
+        uint32_t need_blocks = xart_blocks_for_payload(len);
+        if (need_blocks > 1U)
+            rc = xart_read_slot_blocks(store, idx, 1U, need_blocks - 1U);
+    }
+    if (rc == MESA_BIO_OK &&
+        mesa_crc32_ieee(store->slot_buf + XART_OFF_PAYLOAD, (size_t)len) != store->slots[idx].crc)
+        rc = MESA_BIO_EIO;
+    if (rc == MESA_BIO_OK)
+        rc = store->io.save_previous(store->io.ctx, key, store->slot_buf + XART_OFF_PAYLOAD,
+                                     (size_t)len, why);
+    mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
+    if (rc != MESA_BIO_OK)
+        return MESA_BIO_EIO;
+
+    if (g->saved_prev_count < MESA_XART_SLOT_COUNT)
+        g->saved_prev_keys[g->saved_prev_count++] = *key;
+    return MESA_BIO_OK;
+}
+
+/*
+ * Lets one rewrite of an existing kind-4 record through an open window, as
+ * Aurora Linux's take_allowance_for(): POLICY_CHANGE and KEYBAG_CREATE allow
+ * one, KEYBAG_SETUP only records the enclave read this boot; all of them at
+ * most MESA_XART_MAX_SETUP_REWRITES. The previous value is saved first.
+ */
+static int guard_take_window(mesa_xart_store_t *store, const mesa_xart_key_t *key)
+{
+    mesa_xart_guard_t *g = &store->guard;
+    int rc;
+
+    switch (g->window) {
+    case MESA_XART_WINDOW_POLICY_CHANGE:
+    case MESA_XART_WINDOW_KEYBAG_CREATE:
+        if (g->window_used || g->setup_rewrites >= MESA_XART_MAX_SETUP_REWRITES)
+            return MESA_BIO_EIO;
+        break;
+    case MESA_XART_WINDOW_KEYBAG_SETUP:
+        if (g->setup_rewrites >= MESA_XART_MAX_SETUP_REWRITES ||
+            !guard_contains(g->read_keys, g->read_count, key))
+            return MESA_BIO_EIO;
+        break;
+    default:
+        return MESA_BIO_EIO;
+    }
+
+    rc = guard_save_previous_once(store, key, g->window);
+    if (rc != MESA_BIO_OK)
+        return MESA_BIO_EIO;
+
+    g->window_used = 1U;
+    g->setup_rewrites++;
+    return MESA_BIO_OK;
+}
+
+int mesa_xart_guard_window_open(mesa_xart_store_t *store, uint8_t why)
+{
+    if (store == NULL || store->guard.window_started)
+        return 0;
+    store->guard.window_started = 1U;
+    store->guard.window = why;
+    return 1;
+}
+
+void mesa_xart_guard_window_set(mesa_xart_store_t *store, uint8_t why)
+{
+    if (store != NULL)
+        store->guard.window = why;
+}
+
+void mesa_xart_guard_window_close(mesa_xart_store_t *store)
+{
+    if (store != NULL)
+        store->guard.window = MESA_XART_WINDOW_NONE;
+}
+
 static int guard_check_and_adopt(mesa_xart_store_t *store,
                                  const mesa_xart_key_t *key,
                                  int is_write)
@@ -245,14 +388,14 @@ static int guard_check_and_adopt(mesa_xart_store_t *store,
             return MESA_BIO_OK;
 
         if (!g->list_loaded || g->owned_count >= MESA_XART_GUARD_MAX_OWNED) {
-            g->refusals++;
+            guard_record_refusal(store, key, is_write, existed, owned);
             return MESA_BIO_EIO;
         }
 
         mesa_xart_guard_encode_entry(key, entry);
         if (store->io.append_owned_entry != NULL) {
             if (store->io.append_owned_entry(store->io.ctx, entry) != MESA_BIO_OK) {
-                g->refusals++;
+                guard_record_refusal(store, key, is_write, existed, owned);
                 return MESA_BIO_EIO;
             }
         }
@@ -262,7 +405,19 @@ static int guard_check_and_adopt(mesa_xart_store_t *store,
         return MESA_BIO_OK;
     }
 
-    g->refusals++;
+    if (is_write && key->kind == MESA_XART_POLICY_KIND && existed && !owned &&
+        guard_take_window(store, key) == MESA_BIO_OK)
+        return MESA_BIO_OK;
+
+    if (g->cold_sep_kind4 && is_write && key->kind == MESA_XART_POLICY_KIND &&
+        existed && !owned &&
+        guard_save_previous_once(store, key, MESA_XART_WINDOW_COLD_SEP) == MESA_BIO_OK) {
+        g->cold_rewrites++;
+        g->last_cold_pfx = xart_uuid_prefix_be32(key->uuid);
+        return MESA_BIO_OK;
+    }
+
+    guard_record_refusal(store, key, is_write, existed, owned);
     return MESA_BIO_EIO;
 }
 
@@ -357,16 +512,19 @@ int mesa_xart_store_open(mesa_xart_store_t *store,
         store->has_os_uuid = 1;
     }
 
-    /* Full read-only scan of all 170 slots before deciding anything about writes. */
+    /* Full read-only scan of all 170 slots before deciding anything about writes.
+     * Read block 0 first so empty slots (kind == 0) skip blocks 1..8 and live
+     * slots only fetch the blocks covering XART_OFF_PAYLOAD + len. */
     for (idx = 0U; idx < MESA_XART_SLOT_COUNT; idx++) {
         uint8_t kind;
         mesa_xart_key_t key;
         uint32_t len;
         uint32_t crc;
         uint64_t rev;
+        uint32_t need_blocks;
         int rc;
 
-        rc = xart_read_slot_raw(store, idx);
+        rc = xart_read_slot_blocks(store, idx, 0U, 1U);
         if (rc != MESA_BIO_OK) {
             mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
             return rc;
@@ -383,8 +541,21 @@ int mesa_xart_store_open(mesa_xart_store_t *store,
         rev = mesa_le64_read(store->slot_buf + XART_OFF_REVISION);
 
         if (!mesa_xart_key_valid(&key) ||
-            len == 0U || len > MESA_XART_MAX_VALUE ||
-            mesa_crc32_ieee(store->slot_buf + XART_OFF_PAYLOAD, (size_t)len) != crc) {
+            len == 0U || len > MESA_XART_MAX_VALUE) {
+            store->malformed_records++;
+            continue;
+        }
+
+        need_blocks = xart_blocks_for_payload(len);
+        if (need_blocks > 1U) {
+            rc = xart_read_slot_blocks(store, idx, 1U, need_blocks - 1U);
+            if (rc != MESA_BIO_OK) {
+                mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
+                return rc;
+            }
+        }
+
+        if (mesa_crc32_ieee(store->slot_buf + XART_OFF_PAYLOAD, (size_t)len) != crc) {
             store->malformed_records++;
             continue;
         }
@@ -466,7 +637,7 @@ int mesa_xart_store_read(mesa_xart_store_t *store,
         return MESA_BIO_OK;
 
     slot = store->slots[idx];
-    rc = xart_read_slot_raw(store, idx);
+    rc = xart_read_slot_blocks(store, idx, 0U, 1U);
     if (rc != MESA_BIO_OK) {
         mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
         return rc;
@@ -479,8 +650,23 @@ int mesa_xart_store_read(mesa_xart_store_t *store,
     if (!mesa_xart_key_equal(&disk_key, key) ||
         len != slot.len ||
         mesa_le32_read(store->slot_buf + XART_OFF_CRC) != slot.crc ||
-        mesa_le64_read(store->slot_buf + XART_OFF_REVISION) != slot.revision ||
-        mesa_crc32_ieee(store->slot_buf + XART_OFF_PAYLOAD, (size_t)len) != slot.crc) {
+        mesa_le64_read(store->slot_buf + XART_OFF_REVISION) != slot.revision) {
+        mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
+        return MESA_BIO_EIO;
+    }
+
+    {
+        uint32_t need_blocks = xart_blocks_for_payload(len);
+        if (need_blocks > 1U) {
+            rc = xart_read_slot_blocks(store, idx, 1U, need_blocks - 1U);
+            if (rc != MESA_BIO_OK) {
+                mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
+                return rc;
+            }
+        }
+    }
+
+    if (mesa_crc32_ieee(store->slot_buf + XART_OFF_PAYLOAD, (size_t)len) != slot.crc) {
         mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
         return MESA_BIO_EIO;
     }
@@ -492,6 +678,7 @@ int mesa_xart_store_read(mesa_xart_store_t *store,
 
     memcpy(out, store->slot_buf + XART_OFF_PAYLOAD, (size_t)len);
     mesa_secure_zero(store->slot_buf, sizeof(store->slot_buf));
+    guard_note_read(store, key);
     *found_out = 1;
     *len_out = (size_t)len;
     return MESA_BIO_OK;

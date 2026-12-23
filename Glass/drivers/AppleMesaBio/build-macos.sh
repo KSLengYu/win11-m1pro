@@ -87,6 +87,7 @@ build_driver() {
             "$driver/AppleMesaBioJ804Proto.c"
             "$driver/AppleMesaBioJ804Xart.c"
             "$driver/AppleMesaBioJ804.c"
+            "$driver/AppleMesaBioJ804Keystore.c"
         )
     fi
     if (( sep_enabled )); then

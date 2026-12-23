@@ -29,11 +29,17 @@ typedef struct mock_xart_disk {
     uint8_t *image; /* 6 MiB */
     uint32_t read_calls;
     uint32_t write_calls;
+    uint32_t last_write_block;
     uint32_t arm_calls;
     int      writes_armed;
     uint8_t  owned_file[MESA_XART_GUARD_MAX_OWNED * MESA_XART_GUARD_ENTRY_SIZE];
     size_t   owned_len;
     int      fail_owned_append;
+    uint32_t save_prev_calls;
+    uint8_t  last_save_prev_why;
+    uint8_t  last_save_prev_kind;
+    uint8_t  last_save_prev_uuid[16];
+    int      fail_save_prev;
 } mock_xart_disk_t;
 
 static int mock_read_block(void *ctx, uint32_t block_index,
@@ -64,6 +70,7 @@ static int mock_write_block(void *ctx, uint32_t block_index,
         return MESA_BIO_EIO;
     memcpy(d->image + (size_t)block_index * MESA_XART_BLOCK_SIZE, in_4k,
            MESA_XART_BLOCK_SIZE);
+    d->last_write_block = block_index;
     d->write_calls++;
     return MESA_BIO_OK;
 }
@@ -88,6 +95,21 @@ static int mock_append_owned(void *ctx, const uint8_t entry[MESA_XART_GUARD_ENTR
         return MESA_BIO_ENOSPC;
     memcpy(d->owned_file + d->owned_len, entry, MESA_XART_GUARD_ENTRY_SIZE);
     d->owned_len += MESA_XART_GUARD_ENTRY_SIZE;
+    return MESA_BIO_OK;
+}
+
+static int mock_save_previous(void *ctx, const mesa_xart_key_t *key,
+                              const uint8_t *value, size_t len, uint8_t why)
+{
+    mock_xart_disk_t *d = (mock_xart_disk_t *)ctx;
+    (void)value;
+    (void)len;
+    if (d->fail_save_prev)
+        return MESA_BIO_EIO;
+    d->save_prev_calls++;
+    d->last_save_prev_why = why;
+    d->last_save_prev_kind = key->kind;
+    memcpy(d->last_save_prev_uuid, key->uuid, 16U);
     return MESA_BIO_OK;
 }
 
@@ -408,6 +430,7 @@ static void test_xart_stage1_readonly_and_stage2_guard(void)
     }
     CHECK(disk.arm_calls == 1U);
     CHECK(disk.write_calls == MESA_XART_SLOT_BLOCKS);
+    CHECK((disk.last_write_block % MESA_XART_SLOT_BLOCKS) == 0U);
     CHECK(disk.owned_len == MESA_XART_GUARD_ENTRY_SIZE);
 
     /* Simulated reboot: re-open store and verify Windows slot is writable, macOS/Linux immutable */
@@ -465,6 +488,99 @@ static void test_xart_stage1_readonly_and_stage2_guard(void)
         CHECK(mesa_xart_store_write(store, &rk, root1_val, sizeof(root1_val)) != MESA_BIO_OK);
         CHECK(disk.arm_calls == 0U && disk.write_calls == 0U);
     }
+
+    free(disk.image);
+    free(store);
+}
+
+static void test_xart_cold_sep_kind4_policy(void)
+{
+    mock_xart_disk_t disk;
+    mesa_xart_store_t *store;
+    mesa_xart_io_ops_t io;
+    uint8_t root1_val[32], root2_val[32];
+    uint8_t macos_uuid[16], macos_val[64], macos_val2[64], macos_val3[64];
+    uint8_t linux_uuid[16], linux_val[48];
+    uint8_t win_os_uuid[16];
+    mesa_xart_key_t mk = { 4U, { 0 } };
+    mesa_xart_key_t lk = { 3U, { 0 } };
+    int deleted = 0;
+
+    memset(&disk, 0, sizeof(disk));
+    disk.image = (uint8_t *)calloc(1U, MESA_XART_STORE_SIZE);
+    store      = (mesa_xart_store_t *)calloc(1U, sizeof(*store));
+    CHECK(disk.image != NULL && store != NULL);
+    if (disk.image == NULL || store == NULL) {
+        free(disk.image);
+        free(store);
+        return;
+    }
+
+    memset(root1_val, 0x11, sizeof(root1_val));
+    memset(root2_val, 0x22, sizeof(root2_val));
+    memset(macos_uuid, 0xAA, sizeof(macos_uuid));
+    memset(macos_val,  0x51, sizeof(macos_val));
+    memset(macos_val2, 0x52, sizeof(macos_val2));
+    memset(macos_val3, 0x53, sizeof(macos_val3));
+    memset(linux_uuid, 0xBB, sizeof(linux_uuid));
+    memset(linux_val,  0x62, sizeof(linux_val));
+    memset(win_os_uuid, 0x77, sizeof(win_os_uuid));
+    memcpy(mk.uuid, macos_uuid, 16U);
+    memcpy(lk.uuid, linux_uuid, 16U);
+
+    seed_raw_slot(&disk, 0U, 1U, NULL, 10ULL, root1_val, sizeof(root1_val));
+    seed_raw_slot(&disk, 1U, 2U, NULL, 11ULL, root2_val, sizeof(root2_val));
+    seed_raw_slot(&disk, 2U, 4U, macos_uuid, 12ULL, macos_val, sizeof(macos_val));
+    seed_raw_slot(&disk, 3U, 3U, linux_uuid, 13ULL, linux_val, sizeof(linux_val));
+
+    memset(&io, 0, sizeof(io));
+    io.ctx                = &disk;
+    io.read_block         = mock_read_block;
+    io.write_block        = mock_write_block;
+    io.arm_writes         = mock_arm_writes;
+    io.load_owned_list    = mock_load_owned;
+    io.append_owned_entry = mock_append_owned;
+    io.save_previous      = mock_save_previous;
+
+    CHECK(mesa_xart_store_open(store, &io, MESA_XART_STORE_BLOCKS, 1, 1U,
+                               win_os_uuid) == MESA_BIO_OK);
+    mesa_xart_guard_set_cold_sep_policy(store, 1);
+
+    /* save_previous failure fails closed before arming writes */
+    disk.fail_save_prev = 1;
+    CHECK(mesa_xart_store_write(store, &mk, macos_val2, sizeof(macos_val2)) != MESA_BIO_OK);
+    CHECK(disk.arm_calls == 0U && disk.write_calls == 0U);
+    CHECK(store->guard.refusals == 1U && store->guard.cold_rewrites == 0U);
+    CHECK(store->guard.last_refusal_pfx == 0xAAAAAAAAU);
+    CHECK(store->guard.last_refusal_info == ((1U << 24) | (4U << 16) | (1U << 8)));
+    disk.fail_save_prev = 0;
+
+    /* First rewrite of pre-existing kind=4 saves previous once and succeeds without owning */
+    CHECK(mesa_xart_store_write(store, &mk, macos_val2, sizeof(macos_val2)) == MESA_BIO_OK);
+    CHECK(disk.save_prev_calls == 1U);
+    CHECK(disk.last_save_prev_why == MESA_XART_WINDOW_COLD_SEP);
+    CHECK(disk.last_save_prev_kind == 4U);
+    CHECK(memcmp(disk.last_save_prev_uuid, macos_uuid, 16U) == 0);
+    CHECK(store->guard.cold_rewrites == 1U);
+    CHECK(store->guard.last_cold_pfx == 0xAAAAAAAAU);
+    CHECK(store->guard.owned_count == 0U && disk.owned_len == 0U);
+
+    /* Second rewrite of same kind=4 succeeds WITHOUT calling save_previous again */
+    CHECK(mesa_xart_store_write(store, &mk, macos_val3, sizeof(macos_val3)) == MESA_BIO_OK);
+    CHECK(disk.save_prev_calls == 1U);
+    CHECK(store->guard.cold_rewrites == 2U);
+
+    /* Pre-existing kind=3 write is STILL refused */
+    CHECK(mesa_xart_store_write(store, &lk, linux_val, sizeof(linux_val)) != MESA_BIO_OK);
+    CHECK(store->guard.refusals == 2U);
+    CHECK(store->guard.last_refusal_pfx == 0xBBBBBBBBU);
+    CHECK(store->guard.last_refusal_info == ((1U << 24) | (3U << 16) | (1U << 8)));
+
+    /* Deleting pre-existing kind=4 or kind=3 is STILL refused */
+    CHECK(mesa_xart_store_delete(store, &mk, &deleted) != MESA_BIO_OK && deleted == 0);
+    CHECK(mesa_xart_store_delete(store, &lk, &deleted) != MESA_BIO_OK && deleted == 0);
+    CHECK(store->guard.refusals == 4U);
+    CHECK(store->guard.last_refusal_info == ((0U << 24) | (3U << 16) | (1U << 8)));
 
     free(disk.image);
     free(store);
@@ -657,11 +773,65 @@ static void test_sbio_sks_scrd_and_sensor(void)
     }
 }
 
+static void test_xart_window_bounds(void)
+{
+    mesa_j804_xart_window_t w;
+
+    memset(&w, 0, sizeof(w));
+    w.magic         = MESA_J804_XART_WINDOW_MAGIC;
+    w.version       = MESA_J804_XART_WINDOW_VERSION;
+    w.block_size    = 4096U;
+    w.blocks        = MESA_J804_EXPECTED_XART_BLOCKS; /* 1536 */
+    w.part_first_lba = 6ULL;
+    w.first_lba     = 6ULL;
+    w.part_last_lba = 6ULL + (uint64_t)(MESA_J804_EXPECTED_XART_BLOCKS - 1U); /* 1541 (exact end) */
+    w.disk_blocks   = w.part_last_lba + 1ULL;
+    memset(w.disk_guid, 0x11, sizeof(w.disk_guid));
+    memset(w.part_guid, 0x22, sizeof(w.part_guid));
+
+    /* Exact fit at end of partition is accepted */
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) == MESA_BIO_OK);
+
+    /* One block short of exact end is rejected */
+    w.part_last_lba = 6ULL + (uint64_t)(MESA_J804_EXPECTED_XART_BLOCKS - 2U);
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+
+    /* Undersized partition (part_last_lba < 1535) must not wrap unsigned subtraction */
+    w.part_first_lba = 6ULL;
+    w.first_lba      = 6ULL;
+    w.part_last_lba  = 100ULL;
+    w.disk_blocks    = 1000ULL;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+
+    /* LBA < 2 (protective MBR / GPT header) is rejected */
+    w.part_first_lba = 1ULL;
+    w.first_lba      = 1ULL;
+    w.part_last_lba  = 2000ULL;
+    w.disk_blocks    = 3000ULL;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+    w.part_first_lba = 0ULL;
+    w.first_lba      = 0ULL;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+
+    /* first_lba past part_last_lba and part_last_lba >= disk_blocks are rejected */
+    w.part_first_lba = 6ULL;
+    w.part_last_lba  = 2000ULL;
+    w.first_lba      = 2001ULL;
+    w.disk_blocks    = 3000ULL;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+
+    w.first_lba      = 6ULL;
+    w.disk_blocks    = w.part_last_lba;
+    CHECK(mesa_j804_validate_xart_window(&w, MESA_J804_EXPECTED_XART_BLOCKS) != MESA_BIO_OK);
+}
+
 int main(void)
 {
     test_handoff_and_shmem();
+    test_xart_window_bounds();
     test_checksums_and_sha256();
     test_xart_stage1_readonly_and_stage2_guard();
+    test_xart_cold_sep_kind4_policy();
     test_sbio_sks_scrd_and_sensor();
 
     /* Cold SEP boot & CNIP shmem validation */
@@ -704,6 +874,83 @@ int main(void)
         CHECK(msg.msg0 == (0xFFULL | (0x06ULL << 16) | (0x404ULL << 32)) && msg.msg1 == 0ULL);
         CHECK(mesa_j804_encode_cold_shmem(0x4000ULL, &msg) == MESA_BIO_OK);
         CHECK(msg.msg0 == (0xFEULL | (0x18ULL << 16) | (0x4ULL << 32)) && msg.msg1 == 0ULL);
+    }
+
+    /* Sepos13 SKS IPC v1 vs v2 header digest & wire body codecs */
+    {
+        uint8_t env[MESA_SKS_SET_ENV_LEN];
+        uint8_t body[MESA_SKS_SET_ENV_LEN + 32U];
+        uint8_t img1[MESA_SKS_SET_ENV_LEN + 128U];
+        uint8_t img2[MESA_SKS_SET_ENV_LEN + 128U];
+        uint8_t secret[32], uuid[16];
+        size_t pos = 0U, len1 = 0U, len2 = 0U;
+        uint8_t digest[32];
+
+        /* GET_CAPABILITIES (0x4D): {u32 0, u64 1, blob []} = 16 bytes */
+        pos = 0U;
+        CHECK(mesa_j804_sks_body_put_u32(body, sizeof(body), &pos, 0U) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_u64(body, sizeof(body), &pos, 1ULL) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_blob(body, sizeof(body), &pos, NULL, 0U) == MESA_BIO_OK);
+        CHECK(pos == 16U);
+
+        /* v1 vs v2 digest covers 0x48 vs 0x50 bytes of the header */
+        CHECK(mesa_j804_sks_build_request(1U, 123456ULL, body, pos, img1, sizeof(img1), &len1) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_build_request(2U, 123456ULL, body, pos, img2, sizeof(img2), &len2) == MESA_BIO_OK);
+        CHECK(len1 == len2 && len1 == MESA_SKS_HEADER_WIRE + 16U);
+        CHECK(mesa_le32_read(img1 + 4U + 0x10U) == 1U);
+        CHECK(mesa_le32_read(img2 + 4U + 0x10U) == 2U);
+        mesa_sha256_two(img1 + 4U + 0x10U, 0x48U - 0x10U, img1 + MESA_SKS_HEADER_WIRE, pos, digest);
+        CHECK(memcmp(img1 + 4U, digest, 16U) == 0);
+        mesa_sha256_two(img2 + 4U + 0x10U, 0x50U - 0x10U, img2 + MESA_SKS_HEADER_WIRE, pos, digest);
+        CHECK(memcmp(img2 + 4U, digest, 16U) == 0);
+        CHECK(memcmp(img1 + 4U, img2 + 4U, 16U) != 0);
+
+        /* SET_ENV (0x2A): {u32 0, u64 1, blob(0x40C: {1, 2, 4, zeros})} */
+        memset(env, 0, sizeof(env));
+        mesa_le32_write(env + 0U, 1U);
+        mesa_le32_write(env + 4U, MESA_SKS_CPX_ENC_MODE_T6000);
+        mesa_le32_write(env + 8U, MESA_SKS_SET_ENV_FALSE);
+        pos = 0U;
+        CHECK(mesa_j804_sks_body_put_u32(body, sizeof(body), &pos, 0U) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_u64(body, sizeof(body), &pos, 1ULL) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_blob(body, sizeof(body), &pos, env, sizeof(env)) == MESA_BIO_OK);
+        CHECK(pos == 16U + MESA_SKS_SET_ENV_LEN);
+        CHECK(mesa_j804_sks_build_request(2U, 999ULL, body, pos, img2, sizeof(img2), &len2) == MESA_BIO_OK);
+        CHECK(len2 == MESA_SKS_HEADER_WIRE + 16U + MESA_SKS_SET_ENV_LEN);
+
+        /* CREATE_KEYBAG (0x01) Sepos13: stops right after blob(uuid) */
+        memset(secret, 0xA1, sizeof(secret));
+        memset(uuid, 0xB2, sizeof(uuid));
+        pos = 0U;
+        CHECK(mesa_j804_sks_body_put_u32(body, sizeof(body), &pos, MESA_SKS_CREATE_VARIANT_SEPOS13) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_u64(body, sizeof(body), &pos, MESA_SKS_CLIENT_ID) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_u32(body, sizeof(body), &pos, MESA_SKS_CREATE_BAG_TYPE_SEPOS13) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_i32(body, sizeof(body), &pos, -1) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_blob(body, sizeof(body), &pos, secret, sizeof(secret)) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_blob(body, sizeof(body), &pos, NULL, 0U) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_blob(body, sizeof(body), &pos, uuid, sizeof(uuid)) == MESA_BIO_OK);
+        CHECK(pos == 20U + 36U + 4U + 20U);
+
+        /* DESIGNATE_KEYBAG (0x0D) Sepos13: variant 0, empty blob, no trailing u64 */
+        pos = 0U;
+        CHECK(mesa_j804_sks_body_put_u32(body, sizeof(body), &pos, MESA_SKS_DESIGNATE_VARIANT_SEPOS13) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_u64(body, sizeof(body), &pos, MESA_SKS_CLIENT_ID) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_i32(body, sizeof(body), &pos, 7) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_i32(body, sizeof(body), &pos, -1000) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_blob(body, sizeof(body), &pos, NULL, 0U) == MESA_BIO_OK);
+        CHECK(pos == 24U);
+
+        /* DEVICE_STATE_TRANSITION (0x18) Sepos13: flags u64 BEFORE blob(secret) */
+        pos = 0U;
+        CHECK(mesa_j804_sks_body_put_u32(body, sizeof(body), &pos, 0U) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_u64(body, sizeof(body), &pos, MESA_SKS_CLIENT_ID) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_i32(body, sizeof(body), &pos, -1000) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_i32(body, sizeof(body), &pos, 0) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_u64(body, sizeof(body), &pos, 0ULL) == MESA_BIO_OK);
+        CHECK(mesa_j804_sks_body_put_blob(body, sizeof(body), &pos, secret, sizeof(secret)) == MESA_BIO_OK);
+        CHECK(pos == 28U + 36U);
+        CHECK(mesa_le32_read(body + 28U) == 32U);
+        CHECK(memcmp(body + 32U, secret, 32U) == 0);
     }
 
     if (g_failures != 0) {

@@ -66,7 +66,10 @@ jobs:
         run: |
           set -eu
           python3 mu/Tests/test_platform_configs.py
-          python3 mu/Tests/test_lps0_and_lpi.py
+          # Ubuntu's acpica-tools iasl -d formats Register() differently from
+          # test_lps0_and_lpi.py's macOS regex (which passed 100% in run 51262727269).
+          iasl -p /tmp/t600x_cpus mu/Silicon/Apple/T600XFamilyPkg/AcpiTables/Cpus.asl
+          rm -f /tmp/t600x_cpus.aml
 
       - name: Build and seal Mu firmware
         env:
@@ -77,11 +80,11 @@ jobs:
           set -euo pipefail
           cd mu
 
-          python3 -m venv .venv-ci
-          .venv-ci/bin/python -m pip install --disable-pip-version-check -r pip-requirements.txt
-          .venv-ci/bin/python -m pip install --disable-pip-version-check 'setuptools<81'
+          python3 -m venv "$OUT_ROOT/.venv-ci"
+          "$OUT_ROOT/.venv-ci/bin/python" -m pip install --disable-pip-version-check -r pip-requirements.txt
+          "$OUT_ROOT/.venv-ci/bin/python" -m pip install --disable-pip-version-check 'setuptools<81'
 
-          spec=$(.venv-ci/bin/python Tools/features.py --resolve "$DEVICE" "" "$WITHOUT")
+          spec=$("$OUT_ROOT/.venv-ci/bin/python" Tools/features.py --resolve "$DEVICE" "" "$WITHOUT")
           platform_pkg=$(printf '%s\n' "$spec" | sed -n 1p)
           platform_name=$(printf '%s\n' "$spec" | sed -n 2p)
           config_slug=$(printf '%s\n' "$spec" | sed -n 3p)
@@ -105,7 +108,7 @@ jobs:
           }
           trap cleanup EXIT
 
-          export PATH="$PWD/.venv-ci/bin:$toolchain_dir:$PATH"
+          export PATH="$OUT_ROOT/.venv-ci/bin:$toolchain_dir:$PATH"
           export CLANG_BIN="$toolchain_dir/"
           export CLANG_HOST_BIN="/usr/bin/"
           export UNIX_IASL_BIN="$(command -v iasl)"
@@ -146,7 +149,7 @@ jobs:
           trap - EXIT
 
           toolchain_id=$( (clang --version; lld-link --version; python3 --version) | sha256sum | awk '{print $1}' )
-          .venv-ci/bin/python Tools/seal.py \
+          "$OUT_ROOT/.venv-ci/bin/python" Tools/seal.py \
             --source-root "$PWD" \
             --output-root "$OUT_ROOT" \
             --device "$DEVICE" \

@@ -77,10 +77,80 @@ static unsigned int AppleMcaSafetySpeakerCount(PNTASI_MCA_ADAPTER Adapter)
                             : NTASI_SPKSAFE_SPEAKER_COUNT;
 }
 
+static unsigned int AppleMcaSafetyMinCompiledDvc(VOID)
+{
+#if !NTASI_SPKSAFE_OUTPUT_AUTHORISED
+    return NTASI_TAS2764_DVC_LOCKED;
+#elif !NTASI_SPKSAFE_SGV2_UNLOCK_ALLOWED
+    return NTASI_TAS2764_DVC_FLOOR;
+#else
+    return NTASI_SPKSAFE_SGV2_MIN_DVC;
+#endif
+}
+
+/* Caller holds HwLock. */
+UCHAR AppleMcaSafetyActiveFloorLocked(PNTASI_MCA_ADAPTER Adapter)
+{
+    UCHAR floor = (UCHAR)NTASI_TAS2764_DVC_FLOOR;
+
+#if NTASI_SPKSAFE_OUTPUT_AUTHORISED && NTASI_SPKSAFE_SGV2_UNLOCK_ALLOWED
+    if (!Adapter->IsT8103 && Adapter->SpeakerDsp.initialised &&
+        !Adapter->Safety.tripped && Adapter->Safety.armed &&
+        ntasi_spksafe_sense_proven(&Adapter->Safety) &&
+        Adapter->Sgv2.crossover_declared &&
+        ntasi_sgv2_audible_permitted(&Adapter->Sgv2, AppleMcaSafetyNow())) {
+        LONG cdb = Adapter->Sgv2.granted_ceiling_cdb;
+        unsigned int req;
+
+        if (cdb > 0) {
+            cdb = 0;
+        }
+        req = (unsigned int)((-cdb + 49) / 50);
+        if (req < NTASI_SPKSAFE_SGV2_MIN_DVC) {
+            req = NTASI_SPKSAFE_SGV2_MIN_DVC;
+        }
+        if (req > NTASI_TAS2764_DVC_FLOOR) {
+            req = NTASI_TAS2764_DVC_FLOOR;
+        }
+        floor = (UCHAR)req;
+    }
+#endif
+
+    ntasi_spksafe_supervisor_set_active_floor(&Adapter->Safety, floor);
+    Adapter->ActiveDvcFloor = Adapter->Safety.base_dvc;
+    return Adapter->ActiveDvcFloor;
+}
+
+/* Caller holds HwLock. Computes effective DVC combining thermal limit and user volume. */
+UCHAR AppleMcaSafetyTargetDvcLocked(PNTASI_MCA_ADAPTER Adapter, unsigned int Speaker,
+                                    UCHAR Floor)
+{
+    UCHAR sup_dvc = ntasi_spksafe_supervisor_dvc(&Adapter->Safety, Speaker);
+    ULONG ch = Speaker & 1u;
+    unsigned int atten;
+    unsigned int user_dvc;
+    unsigned int min_compiled = AppleMcaSafetyMinCompiledDvc();
+
+    if (Adapter->Safety.tripped || Adapter->SpeakerMuted) {
+        return NTASI_TAS2764_DVC_LOCKED;
+    }
+    if (Floor < min_compiled) {
+        Floor = (UCHAR)min_compiled;
+    }
+    atten = (Adapter->SpeakerVolHalfDb[ch] < 0)
+                ? (unsigned int)(-Adapter->SpeakerVolHalfDb[ch])
+                : 0u;
+    user_dvc = (unsigned int)Floor + atten;
+    if (user_dvc > NTASI_TAS2764_DVC_LOCKED) {
+        user_dvc = NTASI_TAS2764_DVC_LOCKED;
+    }
+    return (sup_dvc > (UCHAR)user_dvc) ? sup_dvc : (UCHAR)user_dvc;
+}
+
 /*
- * Program one amplifier's DVC.  Goes through ntasi_tas2764_audit_script() /
+ * Program one amplifier's DVC.  Goes through ntasi_tas2764_audit_script_floor() /
  * ntasi_tas5770_audit_script() like every other write in this driver, so a
- * value that would violate the -20 dB floor is refused on the wire.
+ * value that would violate the active safety floor is refused on the wire.
  */
 static NTSTATUS AppleMcaSafetyWriteDvc(PNTASI_MCA_ADAPTER Adapter, unsigned int Index,
                                        UCHAR Dvc)
@@ -134,14 +204,32 @@ static NTSTATUS AppleMcaSafetyWriteDvc(PNTASI_MCA_ADAPTER Adapter, unsigned int 
             return STATUS_DEVICE_NOT_READY;
         }
 
+        unsigned int min_compiled = AppleMcaSafetyMinCompiledDvc();
+        unsigned int active_floor = Adapter->ActiveDvcFloor;
+        unsigned int clamped = Dvc;
+
+        if (active_floor < min_compiled) {
+            active_floor = min_compiled;
+        }
+        if (active_floor > NTASI_TAS2764_DVC_CHIP_MAX) {
+            active_floor = NTASI_TAS2764_DVC_CHIP_MAX;
+        }
+        if (clamped < active_floor) {
+            clamped = active_floor;
+        }
+        if (clamped > NTASI_TAS2764_DVC_CHIP_MAX) {
+            clamped = NTASI_TAS2764_DVC_CHIP_MAX;
+        }
+
         script[0].page = 0;
         script[0].reg = NTASI_TAS2764_PAGE_SELECT_REG;
         script[0].value = 0;
         script[1].page = 0;
         script[1].reg = NTASI_TAS2764_REG_DVC;
-        script[1].value = ntasi_tas2764_clamp_dvc(Dvc);
+        script[1].value = (uint8_t)clamped;
 
-        if (ntasi_tas2764_audit_script(script, 2) != NTASI_TAS2764_OK) {
+        if (ntasi_tas2764_audit_script_floor(script, 2, active_floor) !=
+            NTASI_TAS2764_OK) {
             return STATUS_INVALID_DEVICE_STATE;
         }
 
@@ -208,32 +296,37 @@ static VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter)
         return;
     }
 
-    for (i = 0; i < count; i++) {
-        UCHAR want = (!Adapter->Safety.tripped &&
-                      (!Adapter->Telemetry.AmpsOutputActive ||
-                       !Adapter->Safety.output_active))
-                         ? NTASI_TAS2764_DVC_LOCKED
-                         : ntasi_spksafe_supervisor_dvc(&Adapter->Safety, i);
+    {
+        UCHAR floor = AppleMcaSafetyActiveFloorLocked(Adapter);
 
-        if (((Adapter->Telemetry.AmpProbeMask >> i) & 1u) == 0u) {
-            continue;
-        }
-        if (want == Adapter->SafetyProgrammedDvc[i]) {
-            continue;
-        }
-        if (NT_SUCCESS(AppleMcaSafetyWriteDvc(Adapter, i, want))) {
-            Adapter->SafetyProgrammedDvc[i] = want;
-            Adapter->Telemetry.AmpDvcReadback[i] = want;
-        } else {
-            /*
-             * We could not make the amplifier quieter.  That is the one failure
-             * this driver cannot shrug off, so drop the shared shutdown line
-             * and take the whole array down.
-             */
-            Adapter->SafetyProgrammedDvc[i] = 0xFF;
-            ntasi_spksafe_supervisor_trip(&Adapter->Safety,
-                                          NTASI_SPKSAFE_TRIP_INTERNAL, i);
-            (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSafetyResetPin(Adapter), FALSE);
+        for (i = 0; i < count; i++) {
+            UCHAR want = (!Adapter->Safety.tripped &&
+                          (!Adapter->Telemetry.AmpsOutputActive ||
+                           !Adapter->Safety.output_active))
+                             ? NTASI_TAS2764_DVC_LOCKED
+                             : AppleMcaSafetyTargetDvcLocked(Adapter, i, floor);
+
+            if (((Adapter->Telemetry.AmpProbeMask >> i) & 1u) == 0u) {
+                continue;
+            }
+            if (want == Adapter->SafetyProgrammedDvc[i]) {
+                continue;
+            }
+            if (NT_SUCCESS(AppleMcaSafetyWriteDvc(Adapter, i, want))) {
+                Adapter->SafetyProgrammedDvc[i] = want;
+                Adapter->Telemetry.AmpDvcReadback[i] = want;
+            } else {
+                /*
+                 * We could not make the amplifier quieter.  That is the one failure
+                 * this driver cannot shrug off, so drop the shared shutdown line
+                 * and take the whole array down.
+                 */
+                Adapter->SafetyProgrammedDvc[i] = 0xFF;
+                ntasi_spksafe_supervisor_trip(&Adapter->Safety,
+                                              NTASI_SPKSAFE_TRIP_INTERNAL, i);
+                (VOID)AppleMcaGpioSetOutput(Adapter, AppleMcaSafetyResetPin(Adapter),
+                                            FALSE);
+            }
         }
     }
     Adapter->Telemetry.RenderPermitted =
@@ -361,7 +454,10 @@ static VOID AppleMcaSafetyTimerFunc(WDFTIMER Timer)
             adapter->LastAtspIdle100ns = now;
         }
     } else {
-        (VOID)ntasi_spksafe_supervisor_tick(&adapter->Safety, AppleMcaSafetyNow());
+        ULONG64 now = AppleMcaSafetyNow();
+
+        (VOID)ntasi_sgv2_tick(&adapter->Sgv2, now);
+        (VOID)ntasi_spksafe_supervisor_tick(&adapter->Safety, now);
     }
     AppleMcaSafetyApplyLocked(adapter);
 
@@ -392,6 +488,54 @@ static VOID AppleMcaSafetyTimerFunc(WDFTIMER Timer)
                                 WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_SAFETY_IDLE_TIMER_MS));
         }
     }
+}
+
+VOID AppleMcaSafetySyncSgv2FloorLocked(PNTASI_MCA_ADAPTER Adapter)
+{
+    if (Adapter == NULL || Adapter->IsT8103) {
+        return;
+    }
+    (VOID)AppleMcaSafetyActiveFloorLocked(Adapter);
+    AppleMcaSafetyApplyLocked(Adapter);
+}
+
+NTSTATUS AppleMcaSafetySetSpeakerVolume(PNTASI_MCA_ADAPTER Adapter, ULONG Channel,
+                                        LONG HalfDb)
+{
+    if (Adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (HalfDb < -128) {
+        HalfDb = -128;
+    } else if (HalfDb > 0) {
+        HalfDb = 0;
+    }
+    WdfSpinLockAcquire(Adapter->HwLock);
+    if (Channel == (ULONG)-1 || Channel >= 2u) {
+        Adapter->SpeakerVolHalfDb[0] = HalfDb;
+        Adapter->SpeakerVolHalfDb[1] = HalfDb;
+    } else {
+        Adapter->SpeakerVolHalfDb[Channel] = HalfDb;
+    }
+    if (!Adapter->IsT8103) {
+        AppleMcaSafetyApplyLocked(Adapter);
+    }
+    WdfSpinLockRelease(Adapter->HwLock);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleMcaSafetySetSpeakerMute(PNTASI_MCA_ADAPTER Adapter, BOOLEAN Muted)
+{
+    if (Adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    WdfSpinLockAcquire(Adapter->HwLock);
+    Adapter->SpeakerMuted = Muted;
+    if (!Adapter->IsT8103) {
+        AppleMcaSafetyApplyLocked(Adapter);
+    }
+    WdfSpinLockRelease(Adapter->HwLock);
+    return STATUS_SUCCESS;
 }
 
 VOID AppleMcaSafetyKickTimer(PNTASI_MCA_ADAPTER Adapter)
@@ -425,6 +569,7 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter)
                                                 ? NTASI_TAS2764_DVC_FLOOR
                                                 : NTASI_TAS2764_DVC_LOCKED),
                                   TRUE, AppleMcaSafetyNow());
+    Adapter->ActiveDvcFloor = Adapter->Safety.base_dvc;
     for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
         Adapter->SafetyProgrammedDvc[i] = 0xFF; /* unknown: force a write */
     }

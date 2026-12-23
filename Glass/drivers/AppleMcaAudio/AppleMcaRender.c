@@ -188,6 +188,10 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
     ren->StereoBuffer = ren->MixBuffer + (SIZE_T)NTASI_MCA_RENDER_PERIOD_FRAMES *
                                              desc->channels;
 
+    WdfSpinLockAcquire(Adapter->CaptureLock);
+    ntasi_mca_dsp_reset(&Adapter->SpeakerDsp);
+    WdfSpinLockRelease(Adapter->CaptureLock);
+
     status = AppleMcaDmaConfigureRender(Adapter, auth);
     if (!NT_SUCCESS(status)) {
         Adapter->Telemetry.RenderStatus = status;
@@ -614,10 +618,12 @@ VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
         return;
     }
 
-    if (ntasi_mca_render_map_stereo_to_amps(
-            stereo, NTASI_MCA_RENDER_PERIOD_FRAMES, ren->MixBuffer,
+    if (!Adapter->SpeakerDsp.initialised ||
+        ntasi_mca_dsp_process_stereo_to_6ch(
+            &Adapter->SpeakerDsp, stereo, NTASI_MCA_RENDER_PERIOD_FRAMES,
+            ren->MixBuffer,
             (size_t)ren->MixBufferFrames * ren->Desc->channels) !=
-        NTASI_MCA_RENDER_OK) {
+            NTASI_MCA_DSP_OK) {
         RtlZeroMemory((PUCHAR)ren->BufferVa + Offset, period_bytes);
         Adapter->Telemetry.RenderMapFailures++;
         return;

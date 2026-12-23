@@ -68,6 +68,7 @@ sources=(
     "$driver/AppleAtspCore.c"
     "$driver/AppleCs42l84Core.c"
     "$driver/AppleMcaDmaCore.c"
+    "$driver/AppleMcaDspCore.c"
     "$driver/AppleMcaCaptureCore.c"
     "$driver/AppleMcaRenderCore.c"
     "$driver/AppleMcaSgv2Core.c"

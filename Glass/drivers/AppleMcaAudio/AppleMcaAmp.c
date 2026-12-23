@@ -39,15 +39,15 @@ static NTSTATUS AppleMcaAmpSelectPage(PVOID Bus, UCHAR Address, UCHAR Page)
  * emitted when it actually changes.  The script is audited first: a script that
  * would violate a clamp is refused before a single byte goes on the wire.
  */
-static NTSTATUS AppleMcaAmpRunScript(PVOID Bus, UCHAR Address,
-                                    const struct ntasi_tas2764_write *writes,
-                                    size_t count)
+static NTSTATUS AppleMcaAmpRunScriptFloor(PVOID Bus, UCHAR Address,
+                                          const struct ntasi_tas2764_write *writes,
+                                          size_t count, unsigned int dvc_floor)
 {
     UCHAR page = 0xFF; /* unknown */
     size_t i;
     NTSTATUS status;
 
-    if (ntasi_tas2764_audit_script(writes, count) != NTASI_TAS2764_OK)
+    if (ntasi_tas2764_audit_script_floor(writes, count, dvc_floor) != NTASI_TAS2764_OK)
         return STATUS_CONTENT_BLOCKED;
 
     for (i = 0; i < count; i++) {
@@ -76,6 +76,14 @@ static NTSTATUS AppleMcaAmpRunScript(PVOID Bus, UCHAR Address,
     }
 
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS AppleMcaAmpRunScript(PVOID Bus, UCHAR Address,
+                                    const struct ntasi_tas2764_write *writes,
+                                    size_t count)
+{
+    return AppleMcaAmpRunScriptFloor(Bus, Address, writes, count,
+                                    NTASI_TAS2764_DVC_FLOOR);
 }
 
 /*
@@ -487,33 +495,37 @@ NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
         return STATUS_ACCESS_DENIED;
 
     WdfSpinLockAcquire(Adapter->HwLock);
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
-        PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
-        size_t count = 0;
-        UCHAR dvc;
-        NTSTATUS status;
+    {
+        UCHAR floor = AppleMcaSafetyActiveFloorLocked(Adapter);
 
-        if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
-            continue;
+        for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
+            const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+            PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+            size_t count = 0;
+            UCHAR dvc;
+            NTSTATUS status;
 
-        dvc = ntasi_spksafe_supervisor_dvc(&Adapter->Safety, i);
-        if (ntasi_tas2764_build_output_enable_script(dvc, script,
-                                                     RTL_NUMBER_OF(script),
-                                                     &count) != NTASI_TAS2764_OK) {
-            first_error = STATUS_INVALID_DEVICE_STATE;
-            continue;
+            if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+                continue;
+
+            dvc = AppleMcaSafetyTargetDvcLocked(Adapter, i, floor);
+            if (ntasi_tas2764_build_output_enable_script_floor(
+                    dvc, floor, script, RTL_NUMBER_OF(script), &count) !=
+                NTASI_TAS2764_OK) {
+                first_error = STATUS_INVALID_DEVICE_STATE;
+                continue;
+            }
+
+            status = AppleMcaAmpRunScriptFloor(bus, amp->i2c_addr, script, count, floor);
+            if (!NT_SUCCESS(status)) {
+                if (NT_SUCCESS(first_error))
+                    first_error = status;
+                continue;
+            }
+            Adapter->SafetyProgrammedDvc[i] = dvc;
+            Adapter->Telemetry.AmpDvcReadback[i] = dvc;
+            any = TRUE;
         }
-
-        status = AppleMcaAmpRunScript(bus, amp->i2c_addr, script, count);
-        if (!NT_SUCCESS(status)) {
-            if (NT_SUCCESS(first_error))
-                first_error = status;
-            continue;
-        }
-        Adapter->SafetyProgrammedDvc[i] = dvc;
-        Adapter->Telemetry.AmpDvcReadback[i] = dvc;
-        any = TRUE;
     }
     if (any) {
         Adapter->Telemetry.AmpsOutputActive = TRUE;

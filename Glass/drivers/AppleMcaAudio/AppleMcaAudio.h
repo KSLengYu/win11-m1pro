@@ -36,6 +36,7 @@
 #include "AppleMcaCaptureCore.h"
 #include "AppleMcaCore.h"
 #include "AppleMcaDmaCore.h"
+#include "AppleMcaDspCore.h"
 #include "AppleMcaIoctl.h"
 #include "AppleMcaRenderCore.h"
 #include "AppleMcaSgv2Core.h"
@@ -486,6 +487,10 @@ typedef struct _NTASI_MCA_ADAPTER {
      * latches closed on any fault; see AppleMcaSpeakerSafety.h.
      */
     struct ntasi_spksafe_supervisor Safety;
+    struct ntasi_mca_dsp_state SpeakerDsp;
+    LONG                SpeakerVolHalfDb[2]; /* [-128, 0], default 0 (tracks ceiling) */
+    BOOLEAN             SpeakerMuted;
+    UCHAR               ActiveDvcFloor;      /* >= 40 unless SGV2 unlock active */
     UCHAR               SafetyProgrammedDvc[NTASI_SPKSAFE_SPEAKER_COUNT];
     WDFTIMER            SafetyTimer;
     volatile LONG       SafetyStopping;
@@ -788,6 +793,14 @@ NTSTATUS AppleMcaAcxCreateHeadphoneCircuit(PNTASI_MCA_ADAPTER Adapter);
 ULONG    AppleMcaAcxHeadphoneFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
                                          ULONG Frames);
 VOID     AppleMcaAcxNotifyHeadphoneJack(PNTASI_MCA_ADAPTER Adapter);
+
+NTSTATUS AppleMcaSafetySetSpeakerVolume(PNTASI_MCA_ADAPTER Adapter, ULONG Channel,
+                                        LONG HalfDb);
+NTSTATUS AppleMcaSafetySetSpeakerMute(PNTASI_MCA_ADAPTER Adapter, BOOLEAN Muted);
+UCHAR    AppleMcaSafetyActiveFloorLocked(PNTASI_MCA_ADAPTER Adapter);
+UCHAR    AppleMcaSafetyTargetDvcLocked(PNTASI_MCA_ADAPTER Adapter, unsigned int Speaker,
+                                       UCHAR Floor);
+VOID     AppleMcaSafetySyncSgv2FloorLocked(PNTASI_MCA_ADAPTER Adapter);
 
 /* ---- AppleMcaAcx.c: the ACX capture endpoint --------------------------- */
 

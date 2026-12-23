@@ -1002,6 +1002,45 @@ uint8_t ntasi_spksafe_supervisor_dvc(const struct ntasi_spksafe_supervisor *sup,
     return sup->dvc[speaker];
 }
 
+void ntasi_spksafe_supervisor_set_active_floor(struct ntasi_spksafe_supervisor *sup,
+                                               uint8_t floor_dvc)
+{
+    uint8_t min_allowed;
+    uint8_t clamped;
+    unsigned int i;
+
+    if (sup == NULL) {
+        return;
+    }
+#if !NTASI_SPKSAFE_OUTPUT_AUTHORISED
+    min_allowed = (uint8_t)NTASI_SPKSAFE_DVC_LOCKED;
+#elif !NTASI_SPKSAFE_SGV2_UNLOCK_ALLOWED
+    min_allowed = (uint8_t)NTASI_SPKSAFE_DVC_FLOOR;
+#else
+    min_allowed = (uint8_t)NTASI_SPKSAFE_SGV2_MIN_DVC;
+#endif
+    clamped = (floor_dvc > min_allowed) ? floor_dvc : min_allowed;
+    if (clamped > NTASI_SPKSAFE_DVC_CHIP_MAX) {
+        clamped = (uint8_t)NTASI_SPKSAFE_DVC_CHIP_MAX;
+    }
+    sup->base_dvc = clamped;
+    for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+        if (sup->tripped || !sup->armed) {
+            sup->dvc[i] = (uint8_t)NTASI_SPKSAFE_DVC_LOCKED;
+        } else {
+            uint8_t next = ntasi_spksafe_gain_to_dvc(
+                sup->group_gain_db[sup->cfg[i].group], sup->base_dvc);
+            if (next < min_allowed) {
+                next = min_allowed;
+            }
+            if (next > NTASI_SPKSAFE_DVC_CHIP_MAX) {
+                next = (uint8_t)NTASI_SPKSAFE_DVC_CHIP_MAX;
+            }
+            sup->dvc[i] = next;
+        }
+    }
+}
+
 bool ntasi_spksafe_sense_proven(const struct ntasi_spksafe_supervisor *sup)
 {
     unsigned int i;

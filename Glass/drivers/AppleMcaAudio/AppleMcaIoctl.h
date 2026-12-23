@@ -115,6 +115,16 @@
 #define IOCTL_NTASI_MCA_SGV2_PROVISION_PROFILE                                           \
     CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x816, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
+/*
+ * Provision optional Q1.31 FIR filter taps (up to 63 taps, L1 norm <= 2.0)
+ * for the in-kernel 2-way crossover woofer or tweeter path.  Refused while a
+ * lease is active or amplifiers are unmuted.
+ */
+#define IOCTL_NTASI_MCA_SGV2_PROVISION_FIR                                               \
+    CTL_CODE(NTASI_MCA_DEVICE_TYPE, 0x817, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+#define NTASI_MCA_SGV2_MAX_FIR_TAPS       63u
+
 #define NTASI_MCA_SGV2_UNIT_ATSP          1u
 #define NTASI_MCA_SGV2_UNIT_SPP3          2u
 #define NTASI_MCA_SGV2_UNIT_LSM2          3u
@@ -226,6 +236,15 @@ typedef struct _NTASI_MCA_SGV2_PROFILE_PROVISION {
     ULONG Channels;
     ULONG SampleRate;
 } NTASI_MCA_SGV2_PROFILE_PROVISION, *PNTASI_MCA_SGV2_PROFILE_PROVISION;
+
+typedef struct _NTASI_MCA_SGV2_FIR_PROVISION {
+    ULONG Version;
+    ULONG Size;
+    UCHAR Board[NTASI_MCA_SGV2_BOARD_LEN];
+    ULONG IsTweeter;
+    ULONG TapCount;
+    LONG  TapsQ31[NTASI_MCA_SGV2_MAX_FIR_TAPS];
+} NTASI_MCA_SGV2_FIR_PROVISION, *PNTASI_MCA_SGV2_FIR_PROVISION;
 
 typedef struct _NTASI_MCA_SGV2_CROSSOVER_REQ {
     ULONG Version;

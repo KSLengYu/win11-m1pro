@@ -393,6 +393,17 @@ uint8_t ntasi_spksafe_gain_to_dvc(ntasi_fx_t gain_db, uint8_t base_dvc);
 #define NTASI_SPKSAFE_OUTPUT_AUTHORISED 0
 #endif
 
+/* Secondary compile-time gate permitting speakerguardd v2 (with verified
+ * 2-way crossover, excursion limiter, and proven live I/V sense on all six
+ * speakers) to raise the operating ceiling from -20.0 dB up to -3.0 dB.
+ * Shipped default is 0. */
+#ifndef NTASI_SPKSAFE_SGV2_UNLOCK_ALLOWED
+#define NTASI_SPKSAFE_SGV2_UNLOCK_ALLOWED 0
+#endif
+
+/* Hard floor under SGV2 unlock: 6 * 0.5 dB = -3.0 dB attenuation. */
+#define NTASI_SPKSAFE_SGV2_MIN_DVC 6u
+
 enum ntasi_spksafe_verdict {
     /* Output is not permitted.  All six amps must be at the locked DVC and in
      * MUTE or SHUTDOWN.  This is the power-on state and the trip state. */
@@ -504,6 +515,13 @@ bool ntasi_spksafe_render_permitted(const struct ntasi_spksafe_supervisor *sup,
 /* The DVC register value to program for one speaker right now. */
 uint8_t ntasi_spksafe_supervisor_dvc(const struct ntasi_spksafe_supervisor *sup,
                                      unsigned int speaker);
+
+/* Adjust the supervisor's active resting DVC floor at run time.
+ * Always clamped to >= NTASI_SPKSAFE_DVC_LOCKED unless authorised,
+ * >= NTASI_SPKSAFE_DVC_FLOOR (-20 dB) unless SGV2 unlock is also compiled in,
+ * and >= NTASI_SPKSAFE_SGV2_MIN_DVC (-3 dB) in all builds. */
+void ntasi_spksafe_supervisor_set_active_floor(struct ntasi_spksafe_supervisor *sup,
+                                               uint8_t floor_dvc);
 
 /*
  * True only when EVERY speaker's current sense has, at some point, reported

@@ -57,6 +57,68 @@ DEFINE_GUID(GUID_APPLE_MCA_SPEAKER_COMPONENT, 0x2f6c9d18, 0x47ab, 0x4e05, 0x9c, 
 #define NTASI_MCA_RPIN_BRIDGE      1u
 #define NTASI_MCA_RPIN_COUNT       2u
 
+#define NTASI_MCA_SPK_VOL_MIN_FIXED  (-64 * 65536) /* -64.0 dB */
+#define NTASI_MCA_SPK_VOL_MAX_FIXED  (0)           /*   0.0 dB */
+#define NTASI_MCA_SPK_VOL_STEP_FIXED (32768)       /*   0.5 dB */
+
+typedef struct _NTASI_MCA_SPK_OBJ_CTX {
+    PNTASI_MCA_ADAPTER Adapter;
+} NTASI_MCA_SPK_OBJ_CTX, *PNTASI_MCA_SPK_OBJ_CTX;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NTASI_MCA_SPK_OBJ_CTX, AppleMcaGetSpkObjContext)
+
+static NTSTATUS AppleMcaEvtSpkMuteAssign(ACXMUTE Mute, ULONG Channel, ULONG State)
+{
+    PNTASI_MCA_SPK_OBJ_CTX ctx = AppleMcaGetSpkObjContext(Mute);
+
+    UNREFERENCED_PARAMETER(Channel);
+    if (ctx == NULL || ctx->Adapter == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    return AppleMcaSafetySetSpeakerMute(ctx->Adapter, (State != 0u) ? TRUE : FALSE);
+}
+
+static NTSTATUS AppleMcaEvtSpkMuteRetrieve(ACXMUTE Mute, ULONG Channel, ULONG *State)
+{
+    PNTASI_MCA_SPK_OBJ_CTX ctx = AppleMcaGetSpkObjContext(Mute);
+
+    UNREFERENCED_PARAMETER(Channel);
+    if (State == NULL || ctx == NULL || ctx->Adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    *State = ctx->Adapter->SpeakerMuted ? 1u : 0u;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AppleMcaEvtSpkVolumeAssign(ACXVOLUME Volume, ULONG Channel, LONG Level)
+{
+    PNTASI_MCA_SPK_OBJ_CTX ctx = AppleMcaGetSpkObjContext(Volume);
+    LONG halfDb;
+
+    if (ctx == NULL || ctx->Adapter == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (Level < NTASI_MCA_SPK_VOL_MIN_FIXED) {
+        Level = NTASI_MCA_SPK_VOL_MIN_FIXED;
+    } else if (Level > NTASI_MCA_SPK_VOL_MAX_FIXED) {
+        Level = NTASI_MCA_SPK_VOL_MAX_FIXED;
+    }
+    halfDb = Level / NTASI_MCA_SPK_VOL_STEP_FIXED;
+    return AppleMcaSafetySetSpeakerVolume(ctx->Adapter, Channel, halfDb);
+}
+
+static NTSTATUS AppleMcaEvtSpkVolumeRetrieve(ACXVOLUME Volume, ULONG Channel, LONG *Level)
+{
+    PNTASI_MCA_SPK_OBJ_CTX ctx = AppleMcaGetSpkObjContext(Volume);
+    ULONG idx = (Channel == (ULONG)-1 || Channel >= 2u) ? 0u : Channel;
+
+    if (Level == NULL || ctx == NULL || ctx->Adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    *Level = ctx->Adapter->SpeakerVolHalfDb[idx] * NTASI_MCA_SPK_VOL_STEP_FIXED;
+    return STATUS_SUCCESS;
+}
+
 #define NTASI_MCA_MAX_RT_PACKETS 64u
 
 typedef struct _NTASI_MCA_RENDER_STREAM_CONTEXT {
@@ -902,6 +964,57 @@ NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter)
     if (!NT_SUCCESS(status))
         goto fail;
     circuitInit = NULL; /* AcxCircuitCreate consumed it. */
+
+    /* Hardware Mute + Volume elements wired to TAS2764 DVC (clamped by active safety floor). */
+    {
+        ACX_MUTE_CALLBACKS muteCallbacks;
+        ACX_MUTE_CONFIG muteConfig;
+        ACX_VOLUME_CALLBACKS volCallbacks;
+        ACX_VOLUME_CONFIG volConfig;
+        ACXMUTE muteElem = NULL;
+        ACXVOLUME volElem = NULL;
+        ACXELEMENT elements[2];
+        PNTASI_MCA_SPK_OBJ_CTX objCtx;
+
+        ACX_MUTE_CALLBACKS_INIT(&muteCallbacks);
+        muteCallbacks.EvtAcxMuteAssignState = AppleMcaEvtSpkMuteAssign;
+        muteCallbacks.EvtAcxMuteRetrieveState = AppleMcaEvtSpkMuteRetrieve;
+        ACX_MUTE_CONFIG_INIT(&muteConfig);
+        muteConfig.Name = &KSNODETYPE_MUTE;
+        muteConfig.ChannelsCount = 2u;
+        muteConfig.Callbacks = &muteCallbacks;
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, NTASI_MCA_SPK_OBJ_CTX);
+        attributes.ParentObject = circuit;
+        status = AcxMuteCreate(circuit, &attributes, &muteConfig, &muteElem);
+        if (!NT_SUCCESS(status))
+            return status;
+        objCtx = AppleMcaGetSpkObjContext(muteElem);
+        objCtx->Adapter = Adapter;
+
+        ACX_VOLUME_CALLBACKS_INIT(&volCallbacks);
+        volCallbacks.EvtAcxVolumeAssignLevel = AppleMcaEvtSpkVolumeAssign;
+        volCallbacks.EvtAcxVolumeRetrieveLevel = AppleMcaEvtSpkVolumeRetrieve;
+        ACX_VOLUME_CONFIG_INIT(&volConfig);
+        volConfig.Name = &KSNODETYPE_VOLUME;
+        volConfig.ChannelsCount = 2u;
+        volConfig.Minimum = NTASI_MCA_SPK_VOL_MIN_FIXED;
+        volConfig.Maximum = NTASI_MCA_SPK_VOL_MAX_FIXED;
+        volConfig.SteppingDelta = NTASI_MCA_SPK_VOL_STEP_FIXED;
+        volConfig.Callbacks = &volCallbacks;
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, NTASI_MCA_SPK_OBJ_CTX);
+        attributes.ParentObject = circuit;
+        status = AcxVolumeCreate(circuit, &attributes, &volConfig, &volElem);
+        if (!NT_SUCCESS(status))
+            return status;
+        objCtx = AppleMcaGetSpkObjContext(volElem);
+        objCtx->Adapter = Adapter;
+
+        elements[0] = (ACXELEMENT)muteElem;
+        elements[1] = (ACXELEMENT)volElem;
+        status = AcxCircuitAddElements(circuit, elements, RTL_NUMBER_OF(elements));
+        if (!NT_SUCCESS(status))
+            return status;
+    }
 
     status = AppleMcaCreateRenderFormatList(device, &formatList);
     if (!NT_SUCCESS(status))

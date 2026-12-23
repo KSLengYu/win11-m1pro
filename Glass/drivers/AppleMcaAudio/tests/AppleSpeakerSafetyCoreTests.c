@@ -1083,6 +1083,13 @@ static void test_j316s_constants(void)
         for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
             check(sup.dvc[i] == NTASI_TAS2764_DVC_LOCKED);
         }
+        ntasi_spksafe_supervisor_set_active_floor(&sup, 0u);
+        check(sup.base_dvc == NTASI_TAS2764_DVC_LOCKED);
+        for (i = 0; i < NTASI_SPKSAFE_SPEAKER_COUNT; i++) {
+            check(sup.dvc[i] == NTASI_TAS2764_DVC_LOCKED);
+        }
+        ntasi_spksafe_supervisor_set_active_floor(&sup, NTASI_SPKSAFE_SGV2_MIN_DVC);
+        check(sup.base_dvc >= NTASI_TAS2764_DVC_FLOOR);
     }
 }
 

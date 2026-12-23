@@ -20,8 +20,8 @@ concurrency:
 jobs:
   build:
     name: Build ${{ github.event.inputs.device || 'j316s-full-audio' }}
-    runs-on: macos-15
-    timeout-minutes: 35
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v5
@@ -53,10 +53,14 @@ jobs:
           key: mu-cryptopkg-binaries-${{ steps.pins.outputs.mu_basecore }}
 
       - name: Install build dependencies
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
-        run: brew install llvm lld acpica nasm
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang llvm lld acpica-tools nasm uuid-dev
+          for tool in clang llvm-lib llvm-rc lld-link iasl nasm; do
+            command -v "$tool"
+          done
 
       - name: Run Mu config and _LPI contract tests
         run: |
@@ -68,13 +72,90 @@ jobs:
         env:
           DEVICE: ${{ github.event.inputs.device || 'j316s-full-audio' }}
           WITHOUT: ${{ github.event.inputs.without }}
-          NTASI_MU_OUTPUT_ROOT: ${{ github.workspace }}/build-out
+          OUT_ROOT: ${{ github.workspace }}/build-out
         run: |
-          set -eu
+          set -euo pipefail
           cd mu
-          args=""
-          for feature in $WITHOUT; do args="$args --without $feature"; done
-          sh Tools/mu-build "$DEVICE" $args
+
+          python3 -m venv .venv-ci
+          .venv-ci/bin/python -m pip install --disable-pip-version-check -r pip-requirements.txt
+          .venv-ci/bin/python -m pip install --disable-pip-version-check 'setuptools<81'
+
+          spec=$(.venv-ci/bin/python Tools/features.py --resolve "$DEVICE" "" "$WITHOUT")
+          platform_pkg=$(printf '%s\n' "$spec" | sed -n 1p)
+          platform_name=$(printf '%s\n' "$spec" | sed -n 2p)
+          config_slug=$(printf '%s\n' "$spec" | sed -n 3p)
+          platform_fd=$(printf '%s\n' "$spec" | sed -n 4p)
+
+          toolchain_dir="$OUT_ROOT/clang-bin"
+          build_dir="$OUT_ROOT/Build"
+          conf_dir="$OUT_ROOT/Conf"
+          artifact_dir="$OUT_ROOT/artifacts"
+          log_file="$OUT_ROOT/build.log"
+          mkdir -p "$toolchain_dir" "$build_dir" "$conf_dir" "$artifact_dir"
+
+          for tool in clang llvm-lib llvm-rc lld-link; do
+            ln -sfn "$(command -v "$tool")" "$toolchain_dir/$tool"
+          done
+
+          ln -sfn "$build_dir" Build
+          ln -sfn "$conf_dir" Conf
+          cleanup() {
+            rm -f Build Conf
+          }
+          trap cleanup EXIT
+
+          export PATH="$PWD/.venv-ci/bin:$toolchain_dir:$PATH"
+          export CLANG_BIN="$toolchain_dir/"
+          export CLANG_HOST_BIN="/usr/bin/"
+          export UNIX_IASL_BIN="$(command -v iasl)"
+          export CONF_PATH="$conf_dir"
+          export NTASI_MU_DEVICE="$DEVICE"
+          export NTASI_MU_WITH=""
+          export NTASI_MU_WITHOUT="$WITHOUT"
+          export NTASI_DEPLOY_EVIDENCE_ECHO=0
+
+          platform_build="Platform/$platform_pkg/PlatformBuild.py"
+          stuart_setup -c "$platform_build" TOOL_CHAIN_TAG=CLANGPDB TARGET=DEBUG 2>&1 | tee "$log_file"
+          stuart_update -c "$platform_build" TOOL_CHAIN_TAG=CLANGPDB TARGET=DEBUG 2>&1 | tee -a "$log_file"
+
+          repair_hii() {
+            found=0
+            for rc in $(find "$build_dir" -name '*hii.rc' 2>/dev/null); do
+              lib="$(dirname "$rc")/$(basename "$rc" .rc).lib"
+              test -f "$lib" && continue
+              (cd "$(dirname "$rc")" && "$toolchain_dir/llvm-rc" "/Fo$(basename "$lib")" "$(basename "$rc")") || return 1
+              found=1
+            done
+            return $((1 - found))
+          }
+
+          if ! stuart_build -c "$platform_build" TOOL_CHAIN_TAG=CLANGPDB TARGET=DEBUG 2>&1 | tee -a "$log_file"; then
+            if grep -q 'Exactly one input file' "$log_file" && repair_hii; then
+              stuart_build -c "$platform_build" TOOL_CHAIN_TAG=CLANGPDB TARGET=DEBUG 2>&1 | tee -a "$log_file"
+            else
+              tail -n 120 "$log_file"
+              exit 1
+            fi
+          fi
+
+          fd="$build_dir/$platform_name-AARCH64/DEBUG_CLANGPDB/FV/$platform_fd"
+          test -f "$fd"
+          cp "$fd" "$artifact_dir/$platform_fd"
+          rm -f Build Conf
+          trap - EXIT
+
+          toolchain_id=$( (clang --version; lld-link --version; python3 --version) | sha256sum | awk '{print $1}' )
+          .venv-ci/bin/python Tools/seal.py \
+            --source-root "$PWD" \
+            --output-root "$OUT_ROOT" \
+            --device "$DEVICE" \
+            --config "$config_slug" \
+            --with "" \
+            --without "$WITHOUT" \
+            --fd "$artifact_dir/$platform_fd" \
+            --build-log "$log_file" \
+            --toolchain "sha256:$toolchain_id"
 
       - name: Verify FD image, checksum, and override proof
         run: |
@@ -106,8 +187,8 @@ jobs:
         with:
           name: mu-j316s-${{ github.event.inputs.device || 'j316s-full-audio' }}
           path: |
-            build-out/**/artifacts/*.fd
-            build-out/**/artifacts/*.sha256
-            build-out/**/artifacts/manifest.json
+            build-out/artifacts/*.fd
+            build-out/artifacts/*.sha256
+            build-out/artifacts/manifest.json
             build-out/**/OVERRIDE_PROOF.txt
           if-no-files-found: error

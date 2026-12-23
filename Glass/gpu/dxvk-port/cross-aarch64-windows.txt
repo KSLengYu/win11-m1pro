@@ -1,0 +1,47 @@
+# Meson cross-file: build DXVK (D3D8/9/10/11 + DXGI) for Windows on ARM64
+# (aarch64-w64-mingw32) using the llvm-mingw toolchain.
+#
+# Modeled on gpu/honeykrisp-port/cross-aarch64-windows.txt (same toolchain,
+# same host_machine block). DXVK ships its own single-arch cross files
+# (build-win64.txt for x86_64-w64-mingw32-gcc, build-win32.txt for
+# i686-w64-mingw32-gcc) as templates for a *different* toolchain (plain
+# mingw-w64-gcc) and a *different* arch (x86); there is no aarch64 template
+# upstream (INFERENCE from directx-layer-plan.md §3.1 — no upstream CI for
+# aarch64-windows). This file adapts the shape of build-win64.txt to our
+# llvm-mingw cross (clang, not gcc; llvm-ar/llvm-ranlib, not binutils) and the
+# aarch64 [host_machine] block from the honeykrisp cross-file.
+#
+#   meson setup build-win-arm64 \
+#     --cross-file windows-on-apple-silicon/gpu/dxvk-port/cross-aarch64-windows.txt \
+#     -Denable_d3d8=false ...
+#
+# Toolchain: github.com/mstorsjo/llvm-mingw release 20260616 (clang 22.1.8),
+# installed at $TOOLCHAINS/llvm-mingw (symlink to the dated dir).
+# Verified: emits PE32+ Aarch64 for MS Windows (same toolchain proven by the
+# honeykrisp ICD cross-build, gpu/honeykrisp-port/BUILD-STATUS.md).
+
+[binaries]
+c       = '$TOOLCHAINS/llvm-mingw/bin/aarch64-w64-mingw32-clang'
+cpp     = '$TOOLCHAINS/llvm-mingw/bin/aarch64-w64-mingw32-clang++'
+ar      = '$TOOLCHAINS/llvm-mingw/bin/llvm-ar'
+strip   = '$TOOLCHAINS/llvm-mingw/bin/llvm-strip'
+ranlib  = '$TOOLCHAINS/llvm-mingw/bin/llvm-ranlib'
+windres = '$TOOLCHAINS/llvm-mingw/bin/aarch64-w64-mingw32-windres'
+dlltool = '$TOOLCHAINS/llvm-mingw/bin/llvm-dlltool'
+# glslangValidator compiles DXVK's internal GLSL helper shaders (blit/clear/
+# resolve/HUD) to SPIR-V headers at build time — it is a *build-machine*
+# (macOS/host) tool, not part of the Windows cross target, and is invoked via
+# meson's generator()/find_program() using the unprefixed PATH lookup below.
+# Installed with `brew install glslang` for this port (host-only dependency,
+# does not touch the Windows artifact).
+
+[host_machine]
+system     = 'windows'
+cpu_family = 'aarch64'
+cpu        = 'aarch64'
+endian     = 'little'
+
+[properties]
+# Codegen/host tools (glslangValidator, dxbc-spirv codegen if any) run
+# natively; the target is Windows ARM64.
+needs_exe_wrapper = true

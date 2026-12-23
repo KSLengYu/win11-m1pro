@@ -1,0 +1,22 @@
+LIBRARY dxgi.dll
+EXPORTS
+    ApplyCompatResolutionQuirking = win_dxgi.ApplyCompatResolutionQuirking @1
+    CompatString = win_dxgi.CompatString @2
+    CompatValue = win_dxgi.CompatValue @3
+    DXGIDumpJournal = win_dxgi.DXGIDumpJournal @4
+    PIXBeginCapture = win_dxgi.PIXBeginCapture @5
+    PIXEndCapture = win_dxgi.PIXEndCapture @6
+    PIXGetCaptureState = win_dxgi.PIXGetCaptureState @7
+    SetAppCompatStringPointer = win_dxgi.SetAppCompatStringPointer @8
+    UpdateHMDEmulationStatus = win_dxgi.UpdateHMDEmulationStatus @9
+    CreateDXGIFactory @10
+    CreateDXGIFactory1 @11
+    CreateDXGIFactory2 @12
+    DXGID3D10CreateDevice = win_dxgi.DXGID3D10CreateDevice @13
+    DXGID3D10CreateLayeredDevice = win_dxgi.DXGID3D10CreateLayeredDevice @14
+    DXGID3D10GetLayeredDeviceSize = win_dxgi.DXGID3D10GetLayeredDeviceSize @15
+    DXGID3D10RegisterLayers = win_dxgi.DXGID3D10RegisterLayers @16
+    DXGIDeclareAdapterRemovalSupport = win_dxgi.DXGIDeclareAdapterRemovalSupport @17
+    DXGIDisableVBlankVirtualization = win_dxgi.DXGIDisableVBlankVirtualization @18
+    DXGIGetDebugInterface1 = win_dxgi.DXGIGetDebugInterface1 @19
+    DXGIReportAdapterConfiguration = win_dxgi.DXGIReportAdapterConfiguration @20

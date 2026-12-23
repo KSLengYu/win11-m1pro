@@ -1,0 +1,496 @@
+From 6b0f8e0e55ddc46aae281124d9827b531f5a2230 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 23 Jul 2026 15:09:56 -0400
+Subject: [PATCH 5/6] asahi: add agx_device_win.c, the Windows winsys backend
+
+New agx_device_win_ops (agx_device_ops_t) talking DeviceIoControl to the
+AGX Windows KMD through kmd-uapi-core's pinned ioctl surface
+(ntagx_ioctl() -> ntasi_kmd_uapi_cmd_to_ctl() -> DeviceIoControl), plus
+agx_win_open_device() (mirrors agx_virtio_open_device()'s contract: preset
+dev->ops/dev->hdev, caller runs agx_open_device() next). Every op clones
+the shape of its Linux/virtio counterpart 1:1 (drm_asahi_* wire structs
+are pinned byte-identical to kmd_uapi.h's ntasi_kmd_uapi_* mirrors,
+cross-checked here via _Static_assert); bo_mmap/bo_munmap/bo_free have no
+Linux body to clone and use three new Windows-only ioctls instead
+(GEM_MMAP/GEM_MUNMAP/GEM_CLOSE, kmd_uapi.h ids 21/22/20).
+
+Adds struct agx_device::hdev (void *, next to int fd; fd stays -1 on
+Windows). Not yet wired into any meson target (Step 8) or called from
+hk_*.c (Step 7); agx_open_device()'s own dev->ops-clobbering version probe
+(SS2.1 row ":511-535") is a known, explicitly flagged follow-up, not
+fixed here.
+
+This is Step 5 of docs/gpu/honeykrisp-h1-execution.md (H1 SS1, SS5.4).
+
+NOT build-verified: no llvm-mingw/MSVC toolchain on this host, and
+agx_device.h's generated-header chain (agx_pack.h, util/format/
+u_format_gen.h, ...) needs a meson configure this host cannot run.
+Verified: -fsyntax-only against the win-include overlay + kmd-uapi-core
+succeeds up to that generated-header wall; a diagnostic shape-check
+harness (real kmd_uapi.h/.c + real overlay-shadowed upstream asahi_drm.h
++ a stub <windows.h>) compiles, links, and runs clean -- see the H1 patch
+series verification notes for exactly what this does and does not prove.
+---
+ src/asahi/lib/agx_device_win.c | 356 +++++++++++++++++++++++++++++++++
+ src/asahi/lib/agx_device_win.h |  87 ++++++++
+ 2 files changed, 443 insertions(+)
+ create mode 100644 src/asahi/lib/agx_device_win.c
+ create mode 100644 src/asahi/lib/agx_device_win.h
+
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+new file mode 100644
+index 0000000..63fee1b
+--- /dev/null
++++ b/src/asahi/lib/agx_device_win.c
+@@ -0,0 +1,356 @@
++/*
++ * Copyright 2026 the Asahi Linux contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * honeykrisp-h1-execution.md SS1: the Windows winsys backend for
++ * agx_device_ops_t. Every op below clones the shape of its Linux
++ * counterpart in agx_device.c (bo_alloc <-> agx_bo_alloc, bo_bind <->
++ * agx_drm_bo_bind, get_params <-> agx_get_params, submit <-> agx_submit,
++ * bo_bind_object <-> agx_bo_bind_object, bo_unbind_object <->
++ * agx_bo_unbind_object, simple_ioctl <-> asahi_simple_ioctl) with exactly
++ * one substitution throughout: `drmIoctl(dev->fd, CMD, &req)` becomes
++ * `ntagx_ioctl(dev->hdev, CMD, &req)`. This is safe because `struct
++ * drm_asahi_*` (the real, MIT, unmodified uapi structs, reached here via the
++ * win-include overlay's shadow of drm-uapi/asahi_drm.h, SS5.3) and `struct
++ * ntasi_kmd_uapi_*` (kmd-uapi-core/kmd_uapi.h) are pinned byte-identical
++ * (cross-checked below), and DRM_IOCTL_ASAHI_* literals recognized by
++ * ntasi_kmd_uapi_cmd_to_ctl() are numerically identical to the
++ * NTASI_KMD_UAPI_IOCTL_* constants built from the same (dir, id, sizeof)
++ * triple (kmd_uapi.h PART 1 / SS5.4) -- so every existing call site's wire
++ * struct just works unmodified.
++ *
++ * Three ops have no Linux/virtio body to clone (new, OUR DESIGN,
++ * Windows-only ioctls -- honeykrisp-h1-execution.md SS1, SS5.4):
++ *   - bo_mmap: Linux does GEM_MMAP_OFFSET + a separate mmap(2); Windows maps
++ *     the BO's MDL into the caller in one round trip
++ *     (NTASI_KMD_UAPI_IOCTL_GEM_MMAP, kmd_uapi.h id 21).
++ *   - bo_munmap / bo_free: Linux's munmap(2) / DRM_IOCTL_GEM_CLOSE are
++ *     DRM-core/OS primitives with no NT equivalent reachable via
++ *     DeviceIoControl; Windows uses NTASI_KMD_UAPI_IOCTL_GEM_MUNMAP /
++ *     GEM_CLOSE (ids 22 / 20) instead.
++ *
++ * KNOWN INHERITED GAP (not introduced here, not yet fixed): win_bo_alloc()
++ * below clones agx_bo_alloc()'s pthread_mutex_lock/unlock(&dev->bo_map_lock)
++ * calls verbatim, per "clone the body". `bo_map_lock`'s pthread_mutex_t ->
++ * simple_mtx_t swap (honeykrisp-h1-execution.md SS2.1 "pthread inventory")
++ * is scoped to a later header-hygiene step, not this file; until that
++ * lands, this file has the same pthread portability gap agx_device.h/.c
++ * already has under a real mingw target.
++ *
++ * NOT build-verified: no llvm-mingw/MSVC toolchain is installed on this
++ * host (checked: `aarch64-w64-mingw32-clang`/`-gcc` absent). See the H1
++ * patch series verification notes for exactly what WAS checked (syntax-only
++ * against the win-include overlay where reachable; narrowed, explicitly-
++ * labeled shape checks elsewhere; a full TU compile needs both a real mingw
++ * sysroot for <windows.h> and a meson configure for agx_device.h's other
++ * generated-header dependencies, e.g. agx_pack.h).
++ */
++
++#include "agx_device_win.h"
++
++#include <windows.h>
++
++#include <assert.h>
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "kmd_uapi.h"
++#include "util/macros.h"
++
++/*
++ * Cross-check the "byte-identical mirror" claim this file relies on
++ * (kmd_uapi.h's own header comment, VERIFIED against the real asahi_drm.h
++ * for every field used by this port -- see the H1 patch series notes) for
++ * every struct this file passes through ntagx_ioctl() as a `struct
++ * drm_asahi_*` but which the DeviceIoControl transport underneath sizes via
++ * `struct ntasi_kmd_uapi_*` (kmd_uapi.c's cmd table). If a future
++ * asahi_drm.h changes any of these layouts without re-pinning kmd_uapi.h,
++ * this is where it fails to compile instead of silently mis-marshalling.
++ */
++_Static_assert(sizeof(struct drm_asahi_gem_create) ==
++                  sizeof(struct ntasi_kmd_uapi_gem_create),
++               "drm_asahi_gem_create / ntasi_kmd_uapi_gem_create");
++_Static_assert(sizeof(struct drm_asahi_vm_bind) ==
++                  sizeof(struct ntasi_kmd_uapi_vm_bind),
++               "drm_asahi_vm_bind / ntasi_kmd_uapi_vm_bind");
++_Static_assert(sizeof(struct drm_asahi_gem_bind_object) ==
++                  sizeof(struct ntasi_kmd_uapi_gem_bind_object),
++               "drm_asahi_gem_bind_object / ntasi_kmd_uapi_gem_bind_object");
++_Static_assert(sizeof(struct drm_asahi_get_params) ==
++                  sizeof(struct ntasi_kmd_uapi_get_params),
++               "drm_asahi_get_params / ntasi_kmd_uapi_get_params");
++_Static_assert(sizeof(struct drm_asahi_submit) ==
++                  sizeof(struct ntasi_kmd_uapi_submit),
++               "drm_asahi_submit / ntasi_kmd_uapi_submit");
++_Static_assert(sizeof(struct drm_asahi_vm_create) ==
++                  sizeof(struct ntasi_kmd_uapi_vm_create),
++               "drm_asahi_vm_create / ntasi_kmd_uapi_vm_create");
++_Static_assert(sizeof(struct drm_asahi_queue_create) ==
++                  sizeof(struct ntasi_kmd_uapi_queue_create),
++               "drm_asahi_queue_create / ntasi_kmd_uapi_queue_create");
++_Static_assert(sizeof(struct drm_asahi_queue_destroy) ==
++                  sizeof(struct ntasi_kmd_uapi_queue_destroy),
++               "drm_asahi_queue_destroy / ntasi_kmd_uapi_queue_destroy");
++_Static_assert(sizeof(struct drm_asahi_get_time) ==
++                  sizeof(struct ntasi_kmd_uapi_get_time),
++               "drm_asahi_get_time / ntasi_kmd_uapi_get_time");
++
++/*
++ * honeykrisp-h1-execution.md SS5.4: pinned Linux ioctl number -> NT
++ * DeviceIoControl CTL_CODE + {in,out}_size, then the actual DeviceIoControl
++ * call. Declared non-static in agx_device_win.h so agx_sync_win.c's
++ * util_sync_provider_ntagx can reuse it (plan SS3.1: "keep with the winsys
++ * so it can use ntagx_ioctl").
++ */
++int
++ntagx_ioctl(void *hdev, uint32_t drm_cmd, void *req)
++{
++   uint32_t ctl, in_size, out_size;
++
++   if (ntasi_kmd_uapi_cmd_to_ctl(drm_cmd, &ctl, &in_size, &out_size)) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   DWORD bytes_returned = 0;
++   BOOL ok = DeviceIoControl((HANDLE)hdev, (DWORD)ctl, req, in_size, req,
++                              out_size, &bytes_returned, NULL);
++   if (!ok)
++      return -1;
++
++   return 0;
++}
++
++static struct agx_bo *
++win_bo_alloc(struct agx_device *dev, size_t size, size_t align,
++             enum agx_bo_flags flags)
++{
++   struct agx_bo *bo;
++   unsigned handle = 0;
++
++   /* executable implies low va */
++   assert(!(flags & AGX_BO_EXEC) || (flags & AGX_BO_LOW_VA));
++
++   struct drm_asahi_gem_create gem_create = {.size = size};
++
++   if (flags & AGX_BO_WRITEBACK)
++      gem_create.flags |= DRM_ASAHI_GEM_WRITEBACK;
++
++   if (!(flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE))) {
++      gem_create.flags |= DRM_ASAHI_GEM_VM_PRIVATE;
++      gem_create.vm_id = dev->vm_id;
++   }
++
++   int ret = ntagx_ioctl(dev->hdev, DRM_IOCTL_ASAHI_GEM_CREATE, &gem_create);
++   if (ret) {
++      fprintf(stderr, "DRM_IOCTL_ASAHI_GEM_CREATE failed\n");
++      return NULL;
++   }
++
++   handle = gem_create.handle;
++
++   pthread_mutex_lock(&dev->bo_map_lock);
++   bo = agx_lookup_bo(dev, handle);
++   dev->max_handle = MAX2(dev->max_handle, handle);
++   pthread_mutex_unlock(&dev->bo_map_lock);
++
++   /* Fresh handle */
++   assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
++
++   bo->dev = dev;
++   bo->size = gem_create.size;
++   bo->align = align;
++   bo->flags = flags;
++   bo->handle = bo->uapi_handle = handle;
++   bo->prime_fd = -1;
++
++   enum agx_va_flags va_flags = flags & AGX_BO_LOW_VA ? AGX_VA_USC : 0;
++   bo->va = agx_va_alloc(dev, size, bo->align, va_flags, 0);
++   if (!bo->va) {
++      fprintf(stderr, "Failed to allocate BO VMA\n");
++      agx_bo_free(dev, bo);
++      return NULL;
++   }
++
++   uint32_t bind = DRM_ASAHI_BIND_READ;
++   if (!(flags & AGX_BO_READONLY)) {
++      bind |= DRM_ASAHI_BIND_WRITE;
++   }
++
++   ret = agx_bo_bind(dev, bo, bo->va->addr, bo->size, 0, bind);
++   if (ret) {
++      agx_bo_free(dev, bo);
++      return NULL;
++   }
++
++   return bo;
++}
++
++static int
++win_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
++            uint32_t count)
++{
++   struct drm_asahi_vm_bind vm_bind = {
++      .num_binds = count,
++      .vm_id = dev->vm_id,
++      .userptr = (uintptr_t)ops,
++      .stride = sizeof(*ops),
++   };
++
++   int ret = ntagx_ioctl(dev->hdev, DRM_IOCTL_ASAHI_VM_BIND, &vm_bind);
++   if (ret) {
++      fprintf(stderr, "DRM_IOCTL_ASAHI_VM_BIND failed\n");
++   }
++
++   return ret;
++}
++
++/*
++ * OUR DESIGN (honeykrisp-h1-execution.md SS1 "bo_mmap" row): no Linux body
++ * to clone -- GEM_MMAP_OFFSET + mmap(2) doesn't exist on Windows (os_mmap()
++ * is `#error Unsupported OS` there, VERIFIED src/util/os_mman.h). The KMD
++ * maps the BO's MDL into the caller in one round trip, honoring a placed
++ * (fixed_addr != NULL) request the way agx_bo_map_placed()
++ * (agx_device.h) requires.
++ */
++static void
++win_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr)
++{
++   assert(bo->_map == NULL && "not double mapped");
++
++   struct ntasi_kmd_uapi_gem_mmap gem_mmap = {
++      .handle = bo->uapi_handle,
++      .fixed_va = (uint64_t)(uintptr_t)fixed_addr,
++   };
++
++   int ret = ntagx_ioctl(dev->hdev, NTASI_KMD_UAPI_IOCTL_GEM_MMAP, &gem_mmap);
++   if (ret) {
++      bo->_map = NULL;
++      fprintf(stderr, "NTASI_KMD_UAPI_IOCTL_GEM_MMAP failed: handle=%u\n",
++              bo->uapi_handle);
++      return;
++   }
++
++   bo->_map = (void *)(uintptr_t)gem_mmap.user_va;
++}
++
++static ssize_t
++win_get_params(struct agx_device *dev, void *buf, size_t size)
++{
++   struct drm_asahi_get_params get_param = {
++      .param_group = 0,
++      .pointer = (uint64_t)(uintptr_t)buf,
++      .size = size,
++   };
++
++   memset(buf, 0, size);
++
++   int ret = ntagx_ioctl(dev->hdev, DRM_IOCTL_ASAHI_GET_PARAMS, &get_param);
++   if (ret) {
++      fprintf(stderr, "DRM_IOCTL_ASAHI_GET_PARAMS failed\n");
++      return -EINVAL;
++   }
++
++   return get_param.size;
++}
++
++static int
++win_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
++           struct agx_submit_virt *virt)
++{
++   /* `virt` is unused, matching agx_submit()'s Linux/drm body exactly --
++    * the win backend has no vdrm concept to route it through. */
++   (void)virt;
++   return ntagx_ioctl(dev->hdev, DRM_IOCTL_ASAHI_SUBMIT, submit);
++}
++
++static int
++win_bo_bind_object(struct agx_device *dev,
++                    struct drm_asahi_gem_bind_object *bind)
++{
++   int ret = ntagx_ioctl(dev->hdev, DRM_IOCTL_ASAHI_GEM_BIND_OBJECT, bind);
++   if (ret) {
++      fprintf(stderr, "DRM_IOCTL_ASAHI_GEM_BIND_OBJECT failed: handle=%u\n",
++              bind->handle);
++   }
++
++   return ret;
++}
++
++static int
++win_bo_unbind_object(struct agx_device *dev, uint32_t object_handle)
++{
++   struct drm_asahi_gem_bind_object gem_bind = {
++      .op = DRM_ASAHI_BIND_OBJECT_OP_UNBIND,
++      .object_handle = object_handle,
++   };
++
++   int ret =
++      ntagx_ioctl(dev->hdev, DRM_IOCTL_ASAHI_GEM_BIND_OBJECT, &gem_bind);
++   if (ret) {
++      fprintf(stderr,
++              "DRM_IOCTL_ASAHI_GEM_BIND_OBJECT (unbind) failed: "
++              "object_handle=%u\n",
++              object_handle);
++   }
++
++   return ret;
++}
++
++/*
++ * honeykrisp-h1-execution.md SS1/SS2.1: passthrough for the four
++ * asahi_simple_ioctl() callers (VM_CREATE, QUEUE_CREATE, QUEUE_DESTROY,
++ * GET_TIME) once they are promoted to `dev->ops.simple_ioctl(...)`.
++ */
++static int
++win_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
++{
++   return ntagx_ioctl(dev->hdev, cmd, req);
++}
++
++/*
++ * OUR DESIGN (honeykrisp-h1-execution.md SS1 "bo_munmap"/"bo_free" rows):
++ * no Linux body to clone -- munmap(2) and DRM_IOCTL_GEM_CLOSE are DRM-core/
++ * OS primitives with no NT DeviceIoControl equivalent, so these route
++ * through the two Windows-only ids (22, 20) instead.
++ */
++static void
++win_bo_munmap(struct agx_device *dev, struct agx_bo *bo)
++{
++   struct ntasi_kmd_uapi_gem_munmap req = {.handle = bo->uapi_handle};
++
++   ntagx_ioctl(dev->hdev, NTASI_KMD_UAPI_IOCTL_GEM_MUNMAP, &req);
++}
++
++static void
++win_bo_free(struct agx_device *dev, uint32_t handle)
++{
++   struct ntasi_kmd_uapi_gem_close req = {.handle = handle};
++
++   ntagx_ioctl(dev->hdev, NTASI_KMD_UAPI_IOCTL_GEM_CLOSE, &req);
++}
++
++const agx_device_ops_t agx_device_win_ops = {
++   .bo_alloc = win_bo_alloc,
++   .bo_bind = win_bo_bind,
++   .bo_mmap = win_bo_mmap,
++   .get_params = win_get_params,
++   .submit = win_submit,
++   .bo_bind_object = win_bo_bind_object,
++   .bo_unbind_object = win_bo_unbind_object,
++   .simple_ioctl = win_simple_ioctl,
++   .bo_munmap = win_bo_munmap,
++   .bo_free = win_bo_free,
++};
++
++bool
++agx_win_open_device(struct agx_device *dev, void *hdev)
++{
++   dev->hdev = hdev;
++   dev->is_virtio = false;
++   dev->ops = agx_device_win_ops;
++   return true; /* caller then runs agx_open_device() */
++}
+diff --git a/src/asahi/lib/agx_device_win.h b/src/asahi/lib/agx_device_win.h
+new file mode 100644
+index 0000000..2603782
+--- /dev/null
++++ b/src/asahi/lib/agx_device_win.h
+@@ -0,0 +1,87 @@
++/*
++ * Copyright 2026 the Asahi Linux contributors
++ * SPDX-License-Identifier: MIT
++ */
++#pragma once
++
++/*
++ * honeykrisp-h1-execution.md SS1, SS5.4. Windows winsys backend for
++ * agx_device_ops_t -- the counterpart of agx_device_virtio.h, but talking
++ * DeviceIoControl to the AGX Windows KMD instead of vdrm to a virtio-gpu
++ * host, over the ioctl surface pinned in kmd-uapi-core/kmd_uapi.h.
++ *
++ * NOT build-verified: this header (and its .c) can only be *compiled* with a
++ * real llvm-mingw or MSVC toolchain (aarch64-w64-mingw32-clang or cl.exe),
++ * neither of which is installed on this host. See the H1 patch series
++ * verification notes for exactly what WAS checked (syntax-only, narrowed
++ * shape checks) on this macOS/no-mingw host.
++ */
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "agx_device.h"
++
++/* Forward decl only (pointer use below) -- avoids pulling
++ * "util/u_sync_provider.h" into every agx_device_win.h consumer just for
++ * util_sync_provider_ntagx()'s return type. */
++struct util_sync_provider;
++
++/*
++ * Install the Windows ops table on `dev` and stash the winsys device handle
++ * (an NT HANDLE from CreateFileW, opaque here as `void *` so this header
++ * stays includable without <windows.h>) in dev->hdev. Mirrors
++ * agx_virtio_open_device()'s contract exactly: the caller runs
++ * agx_open_device(memctx, dev) next to do the rest of the (backend-agnostic)
++ * device bring-up (GET_PARAMS, VM_CREATE, zero/scratch/printf BOs, ...).
++ *
++ * KNOWN GAP (flagged, honeykrisp-h1-execution.md SS2.1 row ":511-535"):
++ * agx_open_device() itself still unconditionally does
++ * `dev->ops = agx_device_drm_ops;` near its top and then a drmGetVersion()
++ * probe that overwrites dev->ops again -- both HAVE_LIBDRM/Linux-only code
++ * that has not yet been guarded behind `if (dev->ops.get_params == NULL)`
++ * (that restructuring, plus the HAVE_LIBDRM guards making drmGetVersion()
++ * itself compile out on Windows, is scoped to a later header-hygiene step,
++ * not part of this file). Until that lands, a caller of
++ * agx_win_open_device() followed by agx_open_device() would have its preset
++ * dev->ops clobbered on a build where agx_device.c's Linux paths are also
++ * compiled in -- not a concern yet since this file is not wired into any
++ * meson target (Step 8), but recorded here so Steps 7-9 don't rediscover it
++ * from scratch.
++ */
++bool agx_win_open_device(struct agx_device *dev, void *hdev);
++
++/*
++ * honeykrisp-h1-execution.md SS5.4: DeviceIoControl transport shared by
++ * every op body in agx_device_win.c and by agx_sync_win.c's
++ * util_sync_provider_ntagx (kept non-static here, unlike the plan's
++ * illustrative skeleton, precisely so the sync provider -- "keep with the
++ * winsys so it can use ntagx_ioctl", plan SS3.1 -- doesn't need its own
++ * copy).
++ *
++ * `drm_cmd` is one of the DRM_IOCTL_ASAHI_* pinned literals (PART 1) or one
++ * of kmd_uapi.h's NTASI_KMD_UAPI_IOCTL_* Windows-extension literals
++ * (PART 2, syncobj family + GEM_CLOSE/GEM_MMAP/GEM_MUNMAP) -- anything
++ * ntasi_kmd_uapi_cmd_to_ctl() recognizes. `req` is the same wire struct
++ * pointer every agx_device_ops_t body already builds for the Linux/virtio
++ * backends (struct drm_asahi_* or struct ntasi_kmd_uapi_* as appropriate);
++ * its `in_size`/`out_size` are derived generically from `drm_cmd`'s own
++ * dir+size bits, so callers never pass sizes explicitly.
++ *
++ * Returns 0 on success; on failure returns -1 (unrecognized drm_cmd) or
++ * -1 with `errno`/GetLastError() context left for the caller to log, same
++ * calling convention as drmIoctl().
++ */
++int ntagx_ioctl(void *hdev, uint32_t drm_cmd, void *req);
++
++/*
++ * honeykrisp-h1-execution.md SS3.1: the Windows util_sync_provider
++ * (agx_sync_win.c), the counterpart of util_sync_provider_drm
++ * (src/util/u_sync_provider.h). Declared here rather than in the shared,
++ * driver-agnostic u_sync_provider.h -- unlike util_sync_provider_drm, this
++ * constructor is asahi/Windows-specific (it talks kmd-uapi-core's ioctl
++ * surface, not generic libdrm), so it belongs with the winsys it is part
++ * of, matching where the plan keeps the .c file itself ("keep with the
++ * winsys so it can use ntagx_ioctl", plan SS3.1).
++ */
++struct util_sync_provider *util_sync_provider_ntagx(void *hdev);
+--
+2.50.1 (Apple Git-155)

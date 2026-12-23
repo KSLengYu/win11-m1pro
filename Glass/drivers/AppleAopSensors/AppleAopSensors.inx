@@ -1,0 +1,61 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = $DRIVERVER$
+CatalogFile = AppleAopSensors.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAopSensors.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleAopSensors.DeviceDesc% = AppleAopSensors_Install, ACPI\AURA8156
+
+[AppleAopSensors_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[AppleAopSensors_Install.NT.HW]
+AddReg = AppleAopSensors_VhfLowerFilter
+
+[AppleAopSensors_VhfLowerFilter]
+HKR,,"LowerFilters",0x00010000,"vhf"
+
+[DriverCopyFiles]
+AppleAopSensors.sys
+
+[AppleAopSensors_Install.NT.Services]
+AddService = AppleAopSensors, %SPSVCINST_ASSOCSERVICE%, AppleAopSensors_Service
+
+[AppleAopSensors_Service]
+DisplayName    = %AppleAopSensors.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\AppleAopSensors.sys
+
+[AppleAopSensors_Install.NT.Wdf]
+KmdfService = AppleAopSensors, AppleAopSensors_Wdf
+
+[AppleAopSensors_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE     = 0x00000002
+ProviderName               = "Aurora Silicon"
+ManufacturerName           = "Aurora Silicon"
+DiskName                   = "Aurora Silicon Apple AOP Sensors Hub"
+AppleAopSensors.DeviceDesc = "Apple AOP Sensors Hub"
+AppleAopSensors.ServiceDesc = "Apple AOP Coprocessor Sensors Driver"

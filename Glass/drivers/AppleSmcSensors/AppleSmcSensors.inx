@@ -1,0 +1,62 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 12/14/2026,1.0.6.0
+CatalogFile = AppleSmcSensors.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleSmcSensors.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleSmcSensors.DeviceDesc% = AppleSmcSensors_Install, ACPI\AURA8155
+%AppleSmcSensors.DeviceDesc% = AppleSmcSensors_Install, ROOT\APPLESMCSENSORS
+
+[AppleSmcSensors_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[AppleSmcSensors_Install.NT.HW]
+AddReg = AppleSmcSensors_VhfLowerFilter
+
+[AppleSmcSensors_VhfLowerFilter]
+HKR,,"LowerFilters",0x00010000,"vhf"
+
+[DriverCopyFiles]
+AppleSmcSensors.sys
+
+[AppleSmcSensors_Install.NT.Services]
+AddService = AppleSmcSensors, %SPSVCINST_ASSOCSERVICE%, AppleSmcSensors_Service
+
+[AppleSmcSensors_Service]
+DisplayName = %AppleSmcSensors.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleSmcSensors.sys
+
+[AppleSmcSensors_Install.NT.Wdf]
+KmdfService = AppleSmcSensors, AppleSmcSensors_Wdf
+
+[AppleSmcSensors_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple SMC Sensors Driver"
+AppleSmcSensors.DeviceDesc = "Apple SMC Sensors Hub (Thermal, Power, Lid)"
+AppleSmcSensors.ServiceDesc = "Apple SMC Sensors KMDF/VHF Driver"

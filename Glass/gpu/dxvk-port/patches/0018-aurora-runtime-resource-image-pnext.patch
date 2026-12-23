@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sun, 22 Nov 2026 16:55:00 -0500
+Subject: [PATCH] dxvk: tag runtime-owned image create info for plain layout
+
+Patch 0007 attached the Aurora runtime-owned record (0x7ff84159) only to
+VkMemoryAllocateInfo::pNext so DXVK would use a dedicated WDDM allocation
+without calling vkGetMemoryWin32HandleKHR.  Because Triton strips
+D3D11_RESOURCE_MISC_SHARED before calling CreateTexture2D, VkImageCreateInfo
+carried no external-memory marker on the creator side, so Honeykrisp enabled
+M5 lossless color compression on every shared app surface (Windows Terminal,
+Explorer, XAML/DirectComposition).  Cross-process openers (DWM) import the
+same allocation through CreateTexture2DFromD3DKMTAllocation, which carries
+VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO and therefore creates an
+uncompressed twiddled image over compressed bytes + metadata.
+
+Chain a separate stack instance of the 0x7ff84159 record onto
+VkImageCreateInfo::pNext whenever m_info.auroraRuntimeResource is set, before
+auroraLinearInfo so tight-linear primaries still keep auroraLinearInfo at the
+chain head.  Honeykrisp treats 0x7ff84159 on VkImageCreateInfo identically to
+external memory and keeps runtime-owned shared images uncompressed on both
+creator and opener.
+---
+ src/dxvk/dxvk_image.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index b757323..6d32dce 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -309,6 +309,13 @@ namespace dxvk {
+       VkStructureType(0x7ff84159u), nullptr, 1u, 0u,
+     };
+ 
++    // Companion VkImageCreateInfo marker (separate pNext chain from
++    // auroraRuntimeInfo on VkMemoryAllocateInfo) so Honeykrisp keeps shared
++    // runtime-owned images uncompressed to match cross-process openers.
++    VkAuroraRuntimeResourceAllocateInfo auroraRuntimeImageInfo = {
++      VkStructureType(0x7ff84159u), nullptr, 1u, 0u,
++    };
++
+     // Set up view format list so that drivers can better enable
+     // compression. Skip for planar formats due to validation errors.
+     VkImageFormatListCreateInfo formatList = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
+@@ -374,6 +381,12 @@ namespace dxvk {
+     if (m_info.transient)
+       allocationInfo.mode.set(DxvkAllocationMode::NoDedicated);
+ 
++    // Mark VkImageCreateInfo before auroraLinearInfo so tight-linear primaries
++    // still keep auroraLinearInfo at the pNext head.
++    if (m_info.auroraRuntimeResource)
++      auroraRuntimeImageInfo.pNext =
++        std::exchange(imageInfo.pNext, &auroraRuntimeImageInfo);
++
+     // Make the private record the chain head so Honeykrisp can consume and
+     // unlink it before Mesa's generic Vulkan image initialization sees it.
+     if (m_info.auroraLinearRowPitch)
+--
+2.50.1

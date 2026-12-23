@@ -1,0 +1,270 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Net
+ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
+; Production contract:
+; - complete association from firmware events, then report ASSOCIATION_RESULT,
+;   link state, M3, and CONNECT_COMPLETE;
+; - keep CONNECT_COMPLETE before EAPOL key installation;
+; - synthesize association IEs only when firmware does not provide them;
+; - translate between Native Wi-Fi frames and firmware Ethernet frames;
+; - use one TX queue and serialize PTK/GTK firmware writes.
+DriverVer = 12/22/2026,0.151.0.2
+CatalogFile = AppleBcmWifi.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleBcmWifi.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%Bcm4388Qemu.DeviceDesc% = Synthetic_Install, PCI\VEN_14E4&DEV_4434&SUBSYS_00011B36
+%Bcm4378.DeviceDesc% = Physical_Install_4378, PCI\VEN_14E4&DEV_4425
+%Bcm4387.DeviceDesc% = Physical_Install_4387, PCI\VEN_14E4&DEV_4433
+%Bcm4388.DeviceDesc% = Physical_Install, PCI\VEN_14E4&DEV_4434
+
+; ---------------------------------------------------------------------------
+; WiFiCx / vWiFi bus plumbing.
+;
+; This driver calls WifiDeviceInitConfig() and WifiDeviceInitialize() in
+; EvtDeviceAdd, i.e. it is a WiFiCx client. Verified in the built image: it
+; imports WdfVersionBindClass from WDFLDR.SYS and carries the wide class names
+; "NetAdapterCx" (2.5) and "WifiCx" (1.2) alongside "KmdfLibrary" (1.33).
+;
+; A WiFiCx/WDI miniport does not stand alone -- it must pull in the virtual
+; WiFi bus so the WLAN stack has the vwifibus PDO/filter to build its
+; NativeWiFi and Wi-Fi Direct interfaces on. That is done with Include/Needs
+; against the inbox netvwifibus.inf, and it was missing entirely from this
+; INF, which matches the measurement: EvtDeviceAdd failed and
+; EvtDevicePrepareHardware never ran, so no start telemetry was ever written.
+;
+; ANCHOR for the section names (not transcribed from documentation): the WDK
+; on this build host ships the OneCoreUAP component manifest at
+; CoreSystem/10.0.26100.0/arm64/OneCoreUAP.ias, whose line 148 reads
+;
+;   netvwifibus.inf,VWiFiBus:15,VWiFiBus.CopyFiles:1,VWiFiBus.PnPFilterRegistration:3
+;
+; i.e. the inbox netvwifibus.inf really does export [VWiFiBus] (referenced by
+; 15 inbox INFs, with the CopyFiles/AddReg/Services/HW decorations all
+; present -- the :15 bitmask) and [VWiFiBus.CopyFiles] (CopyFiles only, :1).
+; Needs = VWiFiBus.CopyFiles in the install section and Needs =
+; VWiFiBus.Services in the .Services section is the pairing those two entries
+; describe.
+;
+; VWiFiBus.PnPFilterRegistration is deliberately NOT referenced here: only 3 of
+; the 15 inbox consumers use it, this driver registers no PnP filter, and
+; adding a Needs we do not satisfy would fail the install outright.
+; ---------------------------------------------------------------------------
+
+[Physical_Install.NT]
+Include = netvwifibus.inf
+Needs = VWiFiBus.CopyFiles
+CopyFiles = DriverCopyFiles
+AddReg = NativeWifiNdiReg
+Characteristics = 0x84
+BusType = 5
+*IfType = 71
+*MediaType = 16
+*PhysicalMediaType = 9
+NumberOfNetworkInterfaces = 1
+*IfConnectorPresent = 1
+*ConnectionType = 1
+*DirectionType = 0
+*AccessType = 2
+*HardwareLoopback = 0
+
+[Physical_Install.NT.HW]
+AddReg = PhysicalTransportPolicy, Device_InterruptPolicy, Device_FirmwarePolicy
+
+[Physical_Install_4378.NT]
+Include = netvwifibus.inf
+Needs = VWiFiBus.CopyFiles
+CopyFiles = DriverCopyFiles
+AddReg = NativeWifiNdiReg
+Characteristics = 0x84
+BusType = 5
+*IfType = 71
+*MediaType = 16
+*PhysicalMediaType = 9
+NumberOfNetworkInterfaces = 1
+*IfConnectorPresent = 1
+*ConnectionType = 1
+*DirectionType = 0
+*AccessType = 2
+*HardwareLoopback = 0
+
+[Physical_Install_4378.NT.HW]
+AddReg = PhysicalTransportPolicy_4378, Device_InterruptPolicy, Device_FirmwarePolicy
+
+[Physical_Install_4378.NT.Services]
+Include = netvwifibus.inf
+Needs = VWiFiBus.Services
+AddService = AppleBcmWifi, %SPSVCINST_ASSOCSERVICE%, Service_Install
+
+[Physical_Install_4378.NT.Wdf]
+KmdfService = AppleBcmWifi, KmdfSection
+
+[Physical_Install_4387.NT]
+Include = netvwifibus.inf
+Needs = VWiFiBus.CopyFiles
+CopyFiles = DriverCopyFiles
+AddReg = NativeWifiNdiReg
+Characteristics = 0x84
+BusType = 5
+*IfType = 71
+*MediaType = 16
+*PhysicalMediaType = 9
+NumberOfNetworkInterfaces = 1
+*IfConnectorPresent = 1
+*ConnectionType = 1
+*DirectionType = 0
+*AccessType = 2
+*HardwareLoopback = 0
+
+[Physical_Install_4387.NT.HW]
+AddReg = PhysicalTransportPolicy_4387, Device_InterruptPolicy, Device_FirmwarePolicy
+
+[Physical_Install_4387.NT.Services]
+Include = netvwifibus.inf
+Needs = VWiFiBus.Services
+AddService = AppleBcmWifi, %SPSVCINST_ASSOCSERVICE%, Service_Install
+
+[Physical_Install_4387.NT.Wdf]
+KmdfService = AppleBcmWifi, KmdfSection
+
+[Synthetic_Install.NT]
+Include = netvwifibus.inf
+Needs = VWiFiBus.CopyFiles
+CopyFiles = DriverCopyFiles
+AddReg = NativeWifiNdiReg
+Characteristics = 0x84
+BusType = 5
+*IfType = 71
+*MediaType = 16
+*PhysicalMediaType = 9
+NumberOfNetworkInterfaces = 1
+*IfConnectorPresent = 1
+*ConnectionType = 1
+*DirectionType = 0
+*AccessType = 2
+*HardwareLoopback = 0
+
+[Synthetic_Install.NT.HW]
+AddReg = SyntheticTransportPolicy, Device_InterruptPolicy
+
+; The native-802.11 Ndi bind-media declaration -- the load-bearing line for
+; WlanSvc visibility. WITHOUT it the interface advertises NO bind-media, so the
+; NDIS bind engine (NetSetupSvc) computes ZERO nwifi (Native WiFi LWF) bindings:
+; the mandatory filter never attaches, the operational WiFiCx adapter never
+; reaches WlanSvc, and "netsh wlan show interfaces" reports no wireless interface
+; even though every driver layer is up (firmware, CLM, caps, queues). LowerRange
+; "wlan" is exactly what nwifi's FilterMediaTypes matches (netnwifi.inf). Every
+; native-802.11 miniport and the Microsoft WiFiCx sample ship this verbatim; it
+; must live in the MAIN install section (HKR -> the class/software key), not .HW.
+; The bind-media is stamped into NetworkSetup2 at INSTALL time, so a fresh
+; (re)install of the package is required for it to take -- a runtime registry
+; add to Ndi does not re-trigger the stamp.
+[NativeWifiNdiReg]
+HKR, Ndi,            Service,    0, "AppleBcmWifi"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "wlan,ethernet"
+
+[PhysicalTransportPolicy]
+HKR,,"SyntheticTransport",0x00010001,0
+
+[PhysicalTransportPolicy_4378]
+HKR,,"SyntheticTransport",0x00010001,0
+HKR,,"DartBypass",0x00010001,1
+
+[PhysicalTransportPolicy_4387]
+HKR,,"SyntheticTransport",0x00010001,0
+HKR,,"DartBypass",0x00010001,1
+
+[SyntheticTransportPolicy]
+HKR,,"SyntheticTransport",0x00010001,1
+
+; ---------------------------------------------------------------------------
+; Firmware manifest location.
+;
+; MEASURED 2026-07-31: with AppleDart.sys finally binding, the physical path
+; got all the way to AppleBcmWifi.c's "no verified firmware package is staged"
+; check and returned STATUS_DEVICE_CONFIGURATION_ERROR (0xC0000182) -- which is
+; exactly what Device Manager reported. That check is reached only AFTER the
+; DART client is acquired, so it is distinguishable from every DART failure
+; (those are rewritten to STATUS_DEVICE_NOT_READY, 0xC00000A3).
+;
+; The driver reads "ManifestPath" from PLUGPLAY_REGKEY_DEVICE, i.e. the device
+; hardware key -- which is what an HKR in an .HW section writes -- and treats
+; an ABSENT value as "no package staged yet" (a non-failure), not as an error.
+; So the value was never set anywhere and bring-up could never proceed past
+; firmware download. This section is what sets it.
+;
+; The value is an NT-form object-manager path, NOT a Win32 path:
+; AppleBcmWifiLoadManifest() feeds it straight to ZwCreateFile and explicitly
+; "does not attempt DOS-to-NT path translation" (AppleBcmWifi.c). The same is
+; true of every "path" inside the manifest itself, which is why the device
+; manifest is generated by tools/make-j414s-wireless-device-manifest.py rather
+; than being the relative-path manifest that
+; tools/validate-apple-bcm-wireless-firmware.py checks offline.
+;
+; Only the physical path gets this: the synthetic transport never downloads
+; firmware.
+; ---------------------------------------------------------------------------
+
+[Device_FirmwarePolicy]
+HKR,,"ManifestPath",0x00000000,"\??\C:\NTASI\wireless\manifest.json"
+
+[Device_InterruptPolicy]
+HKR,"Interrupt Management\MessageSignaledInterruptProperties","MSISupported",0x00010001,1
+HKR,"Interrupt Management\MessageSignaledInterruptProperties","MessageNumberLimit",0x00010001,1
+HKR,"Interrupt Management\Affinity Policy","DevicePolicy",0x00010001,3
+
+[DriverCopyFiles]
+AppleBcmWifi.sys
+
+[Physical_Install.NT.Services]
+Include = netvwifibus.inf
+Needs = VWiFiBus.Services
+AddService = AppleBcmWifi, %SPSVCINST_ASSOCSERVICE%, Service_Install
+
+[Synthetic_Install.NT.Services]
+Include = netvwifibus.inf
+Needs = VWiFiBus.Services
+AddService = AppleBcmWifi, %SPSVCINST_ASSOCSERVICE%, Service_Install
+
+[Service_Install]
+DisplayName = %ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleBcmWifi.sys
+
+[Physical_Install.NT.Wdf]
+KmdfService = AppleBcmWifi, KmdfSection
+
+[Synthetic_Install.NT.Wdf]
+KmdfService = AppleBcmWifi, KmdfSection
+
+[KmdfSection]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple Broadcom Wi-Fi driver"
+Bcm4378.DeviceDesc = "Apple BCM4378 Wi-Fi"
+Bcm4387.DeviceDesc = "Apple BCM4387 Wi-Fi"
+Bcm4388.DeviceDesc = "Apple BCM4388 Wi-Fi"
+Bcm4388Qemu.DeviceDesc = "Apple BCM4388 Wi-Fi synthetic test transport"
+ServiceDesc = "Apple Broadcom PCIe Wi-Fi transport"

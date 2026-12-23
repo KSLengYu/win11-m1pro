@@ -1,0 +1,318 @@
+From cc6be9a212224b13c4ae95f4201aa43f98eb9ba1 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 23 Jul 2026 18:58:28 -0400
+Subject: [PATCH] asahi/win: add NTAGX_SHIM_BACKEND test backend (shim-backed
+ ICD)
+
+Additive-only, off by default. When the compile-time macro
+NTAGX_SHIM_BACKEND is defined (armed by passing
+-Dc_args=-DNTAGX_SHIM_BACKEND at `meson setup`, never on by accident),
+agx_device_win.c's ntagx_ioctl() routes into src/ntagx-shim's
+in-process, GPU-free fake KMD (ntagx_shim_ioctl()) instead of
+DeviceIoControl, so the honeykrisp ICD can complete instance creation,
+enumerate a (clearly fake) physical device, and answer property
+queries on a machine with NO Apple GPU and NO kernel driver installed
+at all -- proving the winsys -> ioctl -> syncobj path end-to-end
+without hardware.
+
+Every new line is guarded by #ifdef NTAGX_SHIM_BACKEND; the #else
+(real DeviceIoControl) path is untouched, so a build that does not
+pass that exact c_args token is byte-identical in behavior to the
+unpatched file.
+
+agx_device_win.c:
+  - ntagx_ioctl() gains a shim-backend branch that calls
+    ntagx_shim_ioctl() directly, passing `drm_cmd` through completely
+    unchanged (never translated to a Windows CTL_CODE), per
+    ntagx_shim.h's documented "INTEGRATION SHAPE" for an in-process
+    caller.
+  - agx_win_open_device() gains a shim-backend branch that opens a
+    single, process-wide, file-local `struct ntagx_shim_device`
+    (ntagx_shim_open()) the first time it's called, and registers an
+    atexit() hook (ntagx_shim_close()) for teardown -- there is no
+    other close chokepoint reachable from this file, since
+    agx_close_device() (agx_device.c) is shared Linux+Windows code
+    this patch does not touch. The real NT HANDLE the caller passed
+    in (from hk_physical_device.c's CreateFileA(), unmodified) is left
+    completely alone in dev->hdev and is still closed normally by the
+    real CloseHandle() at teardown -- this patch only replaces what
+    happens on the *ioctl* side of that handle.
+
+src/asahi/lib/meson.build:
+  - When '-DNTAGX_SHIM_BACKEND' is present in the project's c_args
+    (the same c_args that arms the macro itself, so the two decisions
+    can never disagree), add src/ntagx-shim/ntagx_shim.c and
+    src/kmd-syncobj-core/kmd_syncobj.c (the syncobj state machine
+    ntagx_shim.c wraps; not otherwise linked into this target) to the
+    Windows file list.
+
+src/asahi/vulkan/meson.build:
+  - Give the shim-backend build a distinct artifact name,
+    vulkan_asahi_shim.dll instead of vulkan_asahi.dll, derived from
+    the same c_args token, so it can never be confused with the real
+    driver. The generated ICD manifest's library_path follows
+    automatically (icd_file_name reuses the same variable).
+
+Captured as gpu/honeykrisp-port/patches/0009-shim-backend.patch;
+staged as gpu/stage-win-arm64-shim/ (README documents what this
+proves and what it does not -- no rendering, ever).
+---
+ src/asahi/lib/agx_device_win.c | 134 +++++++++++++++++++++++++++++++++
+ src/asahi/lib/meson.build      |  25 ++++++
+ src/asahi/vulkan/meson.build   |  13 +++-
+ 3 files changed, 170 insertions(+), 2 deletions(-)
+
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+index 13c9775..dd91175 100644
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -46,6 +46,53 @@
+  * labeled shape checks elsewhere; a full TU compile needs both a real mingw
+  * sysroot for <windows.h> and a meson configure for agx_device.h's other
+  * generated-header dependencies, e.g. agx_pack.h).
++ *
++ * ---------------------------------------------------------------------
++ * NTAGX_SHIM_BACKEND -- TEST BACKEND, OFF BY DEFAULT, ADDITIVE ONLY.
++ * ---------------------------------------------------------------------
++ * gpu/honeykrisp-port/patches/0009-shim-backend.patch. When (and only
++ * when) the compile-time macro `NTAGX_SHIM_BACKEND` is defined (passed via
++ * `-Dc_args=-DNTAGX_SHIM_BACKEND` at `meson setup`, never on by accident),
++ * this file's ntagx_ioctl() calls straight into src/ntagx-shim's in-process,
++ * GPU-free fake KMD (`ntagx_shim_ioctl()`) instead of DeviceIoControl, so
++ * the honeykrisp ICD can be initialized on a machine with NO Apple GPU and
++ * NO kernel driver at all -- see gpu/stage-win-arm64-shim/README.md for
++ * what this proves (loader -> instance -> a fake enumerated device ->
++ * queried properties) and what it does not (no rendering, ever: SUBMIT
++ * with a real command stream deliberately returns NTAGX_SHIM_ERR_NO_GPU,
++ * see src/ntagx-shim/README.md).
++ *
++ * EVERY line below guarded by `#ifdef NTAGX_SHIM_BACKEND` is new; nothing
++ * in the `#else`/default path (real DeviceIoControl, below) is touched by
++ * this patch -- a build that does not pass that exact c_args token gets
++ * byte-identical behavior to the unpatched file.
++ *
++ * WHY A SINGLE STATIC DEVICE, NOT A HEAP OBJECT KEYED BY `hdev`: this
++ * backend exists solely to smoke-test ONE physical device coming up (this
++ * task's charter: "enumerate a device, create a queue, push empty
++ * submits"), matching ntagx-shim's own single-process model and its
++ * header's documented usage ("this struct itself is never malloc()'d by
++ * this module ... a caller can stack/static-allocate it", ntagx_shim.h).
++ * `ntagx_ioctl()`'s `hdev` argument is deliberately IGNORED under this
++ * backend (see below) in favor of this file-local handle, rather than
++ * threaded through as the shim device identity, for one concrete reason:
++ * `hdev` on every real call site in this port is ultimately whatever
++ * `hk_create_win_physical_device()` (hk_physical_device.c, unmodified by
++ * this patch) got back from a real `CreateFileA(path, ...)` -- a real NT
++ * HANDLE to whatever `NTAGX_DEVICE_PATH` names. That real handle is left
++ * completely alone: `dev->hdev` still stores it, `agx_close_device()`
++ * (agx_device.c, unmodified) still calls the real `CloseHandle()` on it at
++ * teardown, exactly as the non-shim path does. This means DEVICE OPEN, in
++ * the "get a real OS handle from a real Win32 API with no kernel driver
++ * involved" sense, still genuinely happens on the M1 -- the operator just
++ * points `NTAGX_DEVICE_PATH` at any path Windows always has and a kernel
++ * driver is never consulted for (this repo's stage-win-arm64-shim/README.md
++ * documents `NUL`, the reserved null-device name every Windows install
++ * resolves without any driver). What THIS backend replaces is what happens
++ * on the *ioctl* side of that handle -- exactly the seam this task is
++ * about -- via the shim's own open/close (`ntagx_shim_open()` /
++ * `ntagx_shim_close()`, called from `agx_win_open_device()` below and an
++ * `atexit()` hook, respectively), never DeviceIoControl.
+  */
+
+ #include "agx_device_win.h"
+@@ -55,11 +102,16 @@
+ #include <assert.h>
+ #include <errno.h>
+ #include <stdio.h>
++#include <stdlib.h> /* atexit(), NTAGX_SHIM_BACKEND close hook only */
+ #include <string.h>
+
+ #include "kmd_uapi.h"
+ #include "util/macros.h"
+
++#ifdef NTAGX_SHIM_BACKEND
++#include "ntagx_shim.h" /* src/ntagx-shim -- TEST BACKEND ONLY, see file header */
++#endif
++
+ /*
+  * Cross-check the "byte-identical mirror" claim this file relies on
+  * (kmd_uapi.h's own header comment, VERIFIED against the real asahi_drm.h
+@@ -98,6 +150,40 @@ _Static_assert(sizeof(struct drm_asahi_get_time) ==
+                   sizeof(struct ntasi_kmd_uapi_get_time),
+                "drm_asahi_get_time / ntasi_kmd_uapi_get_time");
+
++#ifdef NTAGX_SHIM_BACKEND
++/*
++ * TEST BACKEND ONLY (see file header). A single, process-wide fake KMD
++ * device backing every ntagx_ioctl() call while NTAGX_SHIM_BACKEND is
++ * defined -- OUR DESIGN, not part of ntagx-shim itself (that module is
++ * deliberately caller-agnostic about storage; this is this consumer's
++ * choice of storage, static rather than heap, per the file header's "WHY A
++ * SINGLE STATIC DEVICE" note). Zero-initialized by the loader before any
++ * code runs, exactly as ntagx_shim_open() expects ("caller-owned storage,
++ * zeroed and initialized here" -- ntagx_shim.h -- ntagx_shim_open() also
++ * memset()s it itself, so even a non-zero-BSS environment would be safe).
++ */
++static struct ntagx_shim_device ntagx_shim_backend_dev;
++static ntagx_shim_handle_t ntagx_shim_backend_handle;
++static bool ntagx_shim_backend_opened;
++
++static void
++ntagx_shim_backend_atexit(void)
++{
++   /* The "device close" half of "device open/close use the shim's
++    * open/close" (this task's charter): there is no other close
++    * chokepoint reachable from this file (agx_close_device(), agx_device.c,
++    * is shared Linux+Windows code this patch does not touch -- it already
++    * does the right thing for the *real* NT HANDLE this backend leaves
++    * alone, see file header) so a process-exit hook is the correct place
++    * for it -- process teardown is when the Vulkan loader / a smoke-test
++    * binary like vulkaninfo running against this backend actually ends. */
++   if (ntagx_shim_backend_opened) {
++      ntagx_shim_close(ntagx_shim_backend_handle);
++      ntagx_shim_backend_opened = false;
++   }
++}
++#endif /* NTAGX_SHIM_BACKEND */
++
+ /*
+  * honeykrisp-h1-execution.md SS5.4: pinned Linux ioctl number -> NT
+  * DeviceIoControl CTL_CODE + {in,out}_size, then the actual DeviceIoControl
+@@ -108,6 +194,31 @@ _Static_assert(sizeof(struct drm_asahi_get_time) ==
+ int
+ ntagx_ioctl(void *hdev, uint32_t drm_cmd, void *req)
+ {
++#ifdef NTAGX_SHIM_BACKEND
++   /* TEST BACKEND (see file header): route straight into the in-process
++    * fake KMD instead of DeviceIoControl. `hdev` is intentionally UNUSED
++    * here -- see the file header "WHY A SINGLE STATIC DEVICE" note; `cmd`
++    * is passed through completely unchanged (never translated to a
++    * Windows CTL_CODE), exactly as ntagx_shim.h's "INTEGRATION SHAPE"
++    * section specifies for an in-process caller. */
++   (void)hdev;
++
++   if (!ntagx_shim_backend_opened) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   int rc = ntagx_shim_ioctl(ntagx_shim_backend_handle, drm_cmd, req);
++   if (rc != NTAGX_SHIM_OK) {
++      /* Same calling convention as the real DeviceIoControl path below:
++       * -1 on any failure, no attempt to smuggle the shim's more granular
++       * `enum ntagx_shim_status` back through this int (callers up the
++       * stack only ever check `ret != 0`, matching drmIoctl()). */
++      errno = EINVAL;
++      return -1;
++   }
++   return 0;
++#else
+    uint32_t ctl, in_size, out_size;
+
+    if (ntasi_kmd_uapi_cmd_to_ctl(drm_cmd, &ctl, &in_size, &out_size)) {
+@@ -122,6 +233,7 @@ ntagx_ioctl(void *hdev, uint32_t drm_cmd, void *req)
+       return -1;
+
+    return 0;
++#endif
+ }
+
+ static struct agx_bo *
+@@ -352,5 +464,27 @@ agx_win_open_device(struct agx_device *dev, void *hdev)
+    dev->hdev = hdev;
+    dev->is_virtio = false;
+    dev->ops = agx_device_win_ops;
++
++#ifdef NTAGX_SHIM_BACKEND
++   /* TEST BACKEND (see file header): the "device open" half of "device
++    * open/close use the shim's open/close". `dev->hdev` above is left as
++    * the real NT HANDLE the caller passed in (untouched, still closed by
++    * agx_close_device()'s real CloseHandle() at teardown) -- what actually
++    * answers every ioctl from here on is ntagx_shim_backend_dev via
++    * ntagx_ioctl(), opened here exactly once per process. A second
++    * hk_create_win_physical_device() call in the same process (not a path
++    * this task's smoke test exercises) would reuse the same fake device
++    * rather than erroring, a deliberate simplification of this
++    * process-wide test backend, not a claim about real multi-device
++    * support. */
++   if (!ntagx_shim_backend_opened) {
++      if (ntagx_shim_open(&ntagx_shim_backend_dev, &ntagx_shim_backend_handle) !=
++          NTAGX_SHIM_OK)
++         return false;
++      ntagx_shim_backend_opened = true;
++      atexit(ntagx_shim_backend_atexit);
++   }
++#endif
++
+    return true; /* caller then runs agx_open_device() */
+ }
+diff --git a/src/asahi/lib/meson.build b/src/asahi/lib/meson.build
+index 00cd118..a64a876 100644
+--- a/src/asahi/lib/meson.build
++++ b/src/asahi/lib/meson.build
+@@ -54,6 +54,31 @@ if host_machine.system() == 'windows'
+   # used so far by agx_sync_win.c.
+   kmd_uapi_core_dir = '$WINASI/src/kmd-uapi-core'
+   libasahi_lib_files += files(kmd_uapi_core_dir / 'kmd_uapi.c')
++
++  # gpu/honeykrisp-port/patches/0009-shim-backend.patch: TEST BACKEND ONLY,
++  # additive, a no-op for every build that doesn't pass the exact c_args
++  # token below. When '-DNTAGX_SHIM_BACKEND' is present in this project's
++  # c_args (passed at `meson setup`, e.g. via -Dc_args -- the same
++  # mechanism that already arms the macro itself for every C translation
++  # unit, so this check and the #ifdef in agx_device_win.c can never
++  # disagree), agx_device_win.c's ntagx_ioctl() routes through
++  # src/ntagx-shim's in-process fake KMD instead of DeviceIoControl (see
++  # that file's header comment). This block wires in the two extra source
++  # files that backend needs: ntagx_shim.c itself, plus
++  # kmd-syncobj-core/kmd_syncobj.c (the syncobj state machine ntagx_shim.c
++  # wraps -- NOT otherwise linked into this target, per the kmd_uapi.c
++  # comment above, "nothing under src/asahi currently calls a
++  # kmd_syncobj_* symbol"). Real/default Windows ICD builds never pass
++  # this token, so this whole block is dead code for them: same file list
++  # as before this patch.
++  if '-DNTAGX_SHIM_BACKEND' in get_option('c_args')
++    kmd_syncobj_core_dir = '$WINASI/src/kmd-syncobj-core'
++    ntagx_shim_dir = '$WINASI/src/ntagx-shim'
++    libasahi_lib_files += files(
++      kmd_syncobj_core_dir / 'kmd_syncobj.c',
++      ntagx_shim_dir / 'ntagx_shim.c',
++    )
++  endif
+ else
+   libasahi_lib_files += files('agx_device_virtio.c')
+ endif
+diff --git a/src/asahi/vulkan/meson.build b/src/asahi/vulkan/meson.build
+index 0113571..777e4ad 100644
+--- a/src/asahi/vulkan/meson.build
++++ b/src/asahi/vulkan/meson.build
+@@ -130,8 +130,17 @@ libhk = static_library(
+   gnu_symbol_visibility : 'hidden',
+ )
+
++# gpu/honeykrisp-port/patches/0009-shim-backend.patch: give the
++# shim-backend test build a DISTINCT artifact name (task requirement --
++# "so it can never be confused with the real driver"), derived from the
++# exact same c_args token src/asahi/lib/meson.build already checks for
++# this backend, so the two decisions cannot disagree. A no-op ('vulkan_asahi',
++# unchanged) for every real/default build.
++vulkan_asahi_name = '-DNTAGX_SHIM_BACKEND' in get_option('c_args') \
++  ? 'vulkan_asahi_shim' : 'vulkan_asahi'
++
+ libvulkan_asahi = shared_library(
+-  'vulkan_asahi',
++  vulkan_asahi_name,
+   link_whole : [libhk],
+   link_args: [ld_args_build_id],
+   gnu_symbol_visibility : 'hidden',
+@@ -152,7 +161,7 @@ libvulkan_asahi = shared_library(
+   install : true,
+ )
+
+-icd_file_name = libname_prefix + 'vulkan_asahi.' + libname_suffix
++icd_file_name = libname_prefix + vulkan_asahi_name + '.' + libname_suffix
+
+ asahi_icd = custom_target(
+   input : [vk_icd_gen, vk_api_xml],
+--
+2.50.1 (Apple Git-155)

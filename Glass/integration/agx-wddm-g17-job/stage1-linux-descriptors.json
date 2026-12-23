@@ -1,0 +1,16 @@
+{
+ "about": "SHA-256 of TA (0x9c0) || fragment (0x2240) as the unchanged Linux e50ba38 Rust encodes them (integration/agx-wddm-g17-translate, op \"job\": drm.rs submit path, graphics_job.rs from_memory at the job E2E's placements, render.rs records, graphics_job.rs overrides for the generation). shape: triangle = agxw_g17_job.c's triangle_command (sample_size_B 0, tib 0); cube = the same with sample_size_B 8 (tib 4). integration/agx-wddm-g17-job/stage1.c's production descriptors must hash to these; the translate harness's Rust and C must produce them. drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md failure mode 12.",
+ "linux_revision": "e50ba38b24140fc0751b811ea093c8f843bcec76",
+ "descriptors": {
+  "triangle.g1": "175bccd5c5b1b71824285674a98feaf202c2aa0fe628dc3992851017783610a8",
+  "triangle.g2": "19d13e4f4f020be5445ab5639190b3e0caffb4618e7c4298830e78c36620464c",
+  "triangle.g3": "8f8b833a5fbecf8e46d0341cd97ad01e9b6c009226b761293a0e83a14640b191",
+  "triangle.g4": "82574903427465ab203b2d7dfcffe5bdb124570c5aa7ac0e44465b4a227cc893",
+  "triangle.g5": "5c4e8d44b47d4824d97045b89542b98261d975cb4a31021421f670a3ae66df84",
+  "cube.g1": "c33e9fc2cea927764fd6f07f95f199bd884d068e9e2ba639885ac0e03f596492",
+  "cube.g2": "9564cf112418c4ee139ac6fd7ac5178085ffb97b168a9097d9e3196aabfa9e36",
+  "cube.g3": "df7a99283e713a731faf96046c0efe329495c28045ad35f180d4eed0ff97ac8d",
+  "cube.g4": "18708de5eba1ccd28e18ac873a5c812ffc98a72750748fd4a0979b16c3e5f134",
+  "cube.g5": "fd05558f00cdfdbcdd06a54a41a4fc97dfc3fa5bcdded767e17f4546313048d1"
+ }
+}

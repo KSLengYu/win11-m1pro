@@ -1,0 +1,127 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleSdHost -- J414s GL9755 SD host controller function driver.
+;
+; This package and the AppleSdhc diagnostic package are mutually exclusive.
+; A hardware-ID match and associated-service flag bind AppleSdHost instead of
+; inbox sdbus. AppleSdHost still imports sdport as every SD miniport does.
+;
+; The device needs MSI to pass PCI resource arbitration. sdport then rejects a
+; valid group-zero raw MSI descriptor before calling the miniport. The package
+; upper filter changes that raw group only while START runs and never changes
+; the translated MSI descriptor. m1n1 applies the GL9755 card-detect and
+; write-protect polarity before Windows owns PCI config space.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = SDHost
+ClassGuid = {a0a588a4-c46f-4b37-b7ea-c82fe89870c6}
+Provider = %ProviderName%
+DriverVer = 12/15/2026,0.51.0.0
+CatalogFile = AppleSdHost.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+AppleSdHost_CopyFiles = 13
+AppleSdHostFilter_CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleSdHost.sys = 1,,
+AppleSdHostFilter.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleSdHost.DeviceDesc% = AppleSdHost_Install, PCI\VEN_17A0&DEV_9755
+
+[AppleSdHost_Install.NT]
+CopyFiles = AppleSdHost_CopyFiles, AppleSdHostFilter_CopyFiles
+AddReg = AppleSdHost_Breadcrumb_Driver
+
+[AppleSdHost_CopyFiles]
+AppleSdHost.sys
+
+[AppleSdHostFilter_CopyFiles]
+AppleSdHostFilter.sys
+
+[AppleSdHost_Install.NT.HW]
+AddReg = AppleSdHost_DeviceParameters
+AddReg = AppleSdHost_Filter
+AddReg = AppleSdHost_Breadcrumb_HW
+
+[AppleSdHost_DeviceParameters]
+; Match the slot description used by the inbox package.
+HKR,,"UINumberDescFormat",,%SDHostSlot%
+;
+; Do not add an affinity policy. Hardware already receives a valid translated
+; single-processor MSI, while forcing DevicePolicy 2 or 3 causes code 12.
+HKR,"Interrupt Management\MessageSignaledInterruptProperties","MSISupported",0x00010001,1
+HKR,"Interrupt Management\MessageSignaledInterruptProperties","MessageNumberLimit",0x00010001,1
+
+[AppleSdHost_Filter]
+HKR,,"UpperFilters",0x00010000,"AppleSdHostFilter"
+
+[AppleSdHost_Install.NT.Services]
+AddService = AppleSdHost, 2, AppleSdHost_Service
+AddService = AppleSdHostFilter, , AppleSdHostFilter_Service
+
+[AppleSdHost_Service]
+DisplayName = %AppleSdHost.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleSdHost.sys
+LoadOrderGroup = System Bus Extender
+AddReg = AppleSdHost_ServiceParameters
+
+[AppleSdHost_ServiceParameters]
+; Zero disables the only completion path, so the driver clamps this to 1..50 ms.
+HKR,"Parameters","NtasiSdHostPollIntervalMs",0x00010001,1
+;
+; SDPORT validates every client-issued command against tables stored under the
+; active host miniport's service key. Keep these byte-for-byte equivalent to
+; the inbox sdbus service contract. Without them, enumeration completes through
+; CMD7, then SDSTOR's first child-start request is rejected with
+; STATUS_ACCESS_DENIED before it reaches the miniport.
+HKR,"Parameters","SdCmdFlags",1,    05,01, 06,01, 08,11, 09,19, 0A,19, 0D,11, \
+                                        10,01, 11,01, 12,01, 17,01, 18,05, 19,05, \
+                                        1A,01, 1B,01, 1C,01, \
+                                        20,05, 21,05, 26,05, \
+                                        2A,01, \
+                                        34,02, 35,02, \
+                                        37,01, 38,01, \
+                                        22,01, 23,05, 24,01, 25,01
+HKR,"Parameters","SdAppCmdFlags",1, 06,01, 0D,01, 16,01, 17,01, 33,01, \
+                                        12,01, 19,01, 1A,01, 26,01, 2B,01, \
+                                        2C,01, 2D,01, 2E,01, 2F,01, 30,01, 31,01, 33,01
+
+[AppleSdHostFilter_Service]
+DisplayName = %AppleSdHostFilter.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+; The filter is shared infrastructure, not revisioned miniport payload. Keep a
+; stable image identity so updating AppleSdHost does not make PnP reload the
+; same filter service from a different DriverStore path (status 0xC000038E).
+ServiceBinary = %12%\AppleSdHostFilter.sys
+LoadOrderGroup = System Bus Extender
+
+[AppleSdHost_Breadcrumb_Driver]
+HKR,,"NtasiSdHostInstallSection",0x00010001,0x00010000
+HKLM,"SOFTWARE\NTASP\AppleSdHost","PackageVersion",0x00010001,0x00010000
+
+[AppleSdHost_Breadcrumb_HW]
+HKR,,"NtasiSdHostHwSection",0x00010001,0x00010000
+
+[Strings]
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple SD host controller"
+SDHostSlot = "SD Host Slot %1!u!"
+AppleSdHost.DeviceDesc = "Genesys Logic GL9755 SD Host Controller (Aurora Silicon)"
+AppleSdHost.ServiceDesc = "Aurora Silicon SD host controller miniport"
+AppleSdHostFilter.ServiceDesc = "Aurora Silicon SD host resource filter"

@@ -1,0 +1,136 @@
+# The kernel image's import list (tools/one-tree/build-package.py refuses an AppleAgxWddm.sys that imports anything
+# not on it). Coordinator ruling 2026-11-21: the import check stays in the build and fails it on any unlisted import.
+#
+# Format: one import per line, "<dll, lower case>!<symbol>", then optionally "  # note". Blank lines and lines
+# starting with # are ignored. An import by ordinal is never accepted.
+#
+# The base set is every import of the last kernel image that loaded on the J813: package H2's AppleAgxWddm.sys,
+# sha256 67e488733e32dacecb37e40ad472d02ef116043247f541cb001b6f37e900a3f3 (code of commit 0240a506), bound to
+# ACPI\AURA8171 since boot 166; 110 imports, read with llvm-readobj --coff-imports (LLVM 23.1.6).
+# A name added after that is listed under "Accepted, named" with its evidence and its first load.
+
+# Base set: H2
+ntoskrnl.exe!DbgPrintEx
+ntoskrnl.exe!ExAcquireFastMutex
+ntoskrnl.exe!ExAcquirePushLockExclusiveEx
+ntoskrnl.exe!ExAcquirePushLockSharedEx
+ntoskrnl.exe!ExAcquireRundownProtection
+ntoskrnl.exe!ExAllocatePool2
+ntoskrnl.exe!ExAllocatePoolWithTag
+ntoskrnl.exe!ExAllocateTimer
+ntoskrnl.exe!ExCancelTimer
+ntoskrnl.exe!ExDeleteTimer
+ntoskrnl.exe!ExFreePoolWithTag
+ntoskrnl.exe!ExInitializePushLock
+ntoskrnl.exe!ExInitializeRundownProtection
+ntoskrnl.exe!ExQueueWorkItem
+ntoskrnl.exe!ExReInitializeRundownProtection
+ntoskrnl.exe!ExReleaseFastMutex
+ntoskrnl.exe!ExReleasePushLockExclusiveEx
+ntoskrnl.exe!ExReleasePushLockSharedEx
+ntoskrnl.exe!ExReleaseRundownProtection
+ntoskrnl.exe!ExSetTimer
+ntoskrnl.exe!ExSetTimerResolution
+ntoskrnl.exe!ExTryToAcquireFastMutex
+ntoskrnl.exe!ExWaitForRundownProtectionRelease
+ntoskrnl.exe!IoAllocateWorkItem
+ntoskrnl.exe!IoBuildDeviceIoControlRequest
+ntoskrnl.exe!IoGetDeviceObjectPointer
+ntoskrnl.exe!IoGetDeviceProperty
+ntoskrnl.exe!IoOpenDeviceRegistryKey
+ntoskrnl.exe!IoQueueWorkItem
+ntoskrnl.exe!IofCallDriver
+ntoskrnl.exe!KeAcquireSpinLockRaiseToDpc
+ntoskrnl.exe!KeAreApcsDisabled
+ntoskrnl.exe!KeBugCheckEx
+ntoskrnl.exe!KeCancelTimer
+ntoskrnl.exe!KeDelayExecutionThread
+ntoskrnl.exe!KeEnterCriticalRegion
+ntoskrnl.exe!KeFlushIoBuffers
+ntoskrnl.exe!KeFlushQueuedDpcs
+ntoskrnl.exe!KeInitializeDpc
+ntoskrnl.exe!KeInitializeEvent
+ntoskrnl.exe!KeInitializeMutex
+ntoskrnl.exe!KeInitializeSpinLock
+ntoskrnl.exe!KeInitializeTimerEx
+ntoskrnl.exe!KeInsertQueueDpc
+ntoskrnl.exe!KeIpiGenericCall
+ntoskrnl.exe!KeLeaveCriticalRegion
+ntoskrnl.exe!KeQueryInterruptTimePrecise
+ntoskrnl.exe!KeReadStateEvent
+ntoskrnl.exe!KeReleaseMutex
+ntoskrnl.exe!KeReleaseSpinLock
+ntoskrnl.exe!KeRemoveQueueDpc
+ntoskrnl.exe!KeSetEvent
+ntoskrnl.exe!KeSetTimer
+ntoskrnl.exe!KeWaitForSingleObject
+ntoskrnl.exe!MmAllocateContiguousMemorySpecifyCache
+ntoskrnl.exe!MmAllocateContiguousMemorySpecifyCacheNode
+ntoskrnl.exe!MmAllocateContiguousNodeMemory
+ntoskrnl.exe!MmAllocateMappingAddress  # in H2 too; reserves the two paging frame windows at adapter start (part 8 condition 3: a VIRTUAL chunk cannot fail after its first byte); already used by the alias scratch windows
+ntoskrnl.exe!MmFreeContiguousMemory
+ntoskrnl.exe!MmFreeContiguousMemorySpecifyCache
+ntoskrnl.exe!MmFreeMappingAddress  # in H2 too; frees the paging frame windows at teardown
+ntoskrnl.exe!MmGetPhysicalAddress
+ntoskrnl.exe!MmGetPhysicalMemoryRanges
+ntoskrnl.exe!MmMapIoSpaceEx
+ntoskrnl.exe!MmMapLockedPagesSpecifyCache
+ntoskrnl.exe!MmMapLockedPagesWithReservedMapping  # in H2 too; maps a paging frame chunk into its reserved window, allocating no system address space
+ntoskrnl.exe!MmUnmapIoSpace
+ntoskrnl.exe!MmUnmapLockedPages
+ntoskrnl.exe!MmUnmapReservedMapping  # in H2 too; unmaps that chunk before the frame helper returns
+ntoskrnl.exe!ObReferenceObjectByHandle
+ntoskrnl.exe!ObfDereferenceObject
+ntoskrnl.exe!ObfReferenceObject
+ntoskrnl.exe!PsCreateSystemThread
+ntoskrnl.exe!PsGetCurrentProcessId
+ntoskrnl.exe!PsTerminateSystemThread
+ntoskrnl.exe!RtlAreBitsSet
+ntoskrnl.exe!RtlClearAllBits
+ntoskrnl.exe!RtlClearBits
+ntoskrnl.exe!RtlCompareMemory
+ntoskrnl.exe!RtlEqualUnicodeString
+ntoskrnl.exe!RtlFindClearBits
+ntoskrnl.exe!RtlFindClearBitsAndSet
+ntoskrnl.exe!RtlGetVersion
+ntoskrnl.exe!RtlInitUnicodeString
+ntoskrnl.exe!RtlInitializeBitMap
+ntoskrnl.exe!RtlNumberOfSetBits
+ntoskrnl.exe!RtlNumberOfSetBitsInRange
+ntoskrnl.exe!RtlSetBits
+ntoskrnl.exe!ZwClose
+ntoskrnl.exe!ZwCreateFile
+ntoskrnl.exe!ZwCreateKey
+ntoskrnl.exe!ZwDeleteKey
+ntoskrnl.exe!ZwDeleteValueKey
+ntoskrnl.exe!ZwFlushKey
+ntoskrnl.exe!ZwLoadDriver
+ntoskrnl.exe!ZwOpenKey
+ntoskrnl.exe!ZwQueryInformationFile
+ntoskrnl.exe!ZwQueryValueKey
+ntoskrnl.exe!ZwReadFile
+ntoskrnl.exe!ZwSetValueKey
+ntoskrnl.exe!ZwUnloadDriver
+ntoskrnl.exe!ZwWriteFile
+ntoskrnl.exe!__C_specific_handler
+ntoskrnl.exe!_vsnwprintf
+ntoskrnl.exe!memchr
+ntoskrnl.exe!strlen
+hal.dll!KeFlushWriteBuffer
+hal.dll!KeGetCurrentIrql
+hal.dll!KeQueryPerformanceCounter
+hal.dll!KeStallExecutionProcessor
+
+# Accepted, named (each: why, the evidence, and its first load on the machine)
+
+# KeReadStateTimer: the display park timer (km/AppleAgxWddmDisplay.c, AgxwDisplayParkRequeueDue; commit 1b335ce).
+# Coordinator ruling 2026-11-21: keep the documented export rather than a hand-kept state in display code.
+# Evidence: the WDK's ARM64 import library resolves it, so the link passes: ntoskrnl.lib of
+# Microsoft.Windows.WDK.ARM64 10.0.26100.6584 (common/asahi-workspace/build/deps/wdk-arm64-26100.6584/package/c/
+# Lib/10.0.26100.0/km/ARM64/ntoskrnl.lib, sha256 5388dbf23c9bdfd99bdd76f1c386cceeb2eff32044b333e445266532c3dc86ee)
+# defines __imp_KeReadStateTimer; wdm.h of that kit declares it NTKERNELAPI under NTDDI_VERSION >= NTDDI_WIN2K.
+# Microsoft's documentation, https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereadstatetimer
+# (read 2026-11-21): Minimum supported client "Available starting with Windows 2000.", Library NtosKrnl.lib,
+# DLL NtosKrnl.exe, IRQL <= DISPATCH_LEVEL; no deprecation is stated.
+# First load on the machine: the first boot of the one-tree package.
+ntoskrnl.exe!KeReadStateTimer  # accepted 2026-11-21; first load on the machine: the first boot of the one-tree package

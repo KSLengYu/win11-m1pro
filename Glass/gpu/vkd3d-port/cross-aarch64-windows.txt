@@ -1,0 +1,71 @@
+# Meson cross-file: build vkd3d-proton (D3D12 -> Vulkan) for Windows on
+# ARM64 (aarch64-w64-mingw32) using the llvm-mingw toolchain.
+#
+# Modeled directly on gpu/dxvk-port/cross-aarch64-windows.txt (same
+# toolchain, same [binaries]/[host_machine]/[properties] shape) and on
+# gpu/honeykrisp-port/cross-aarch64-windows.txt for the [host_machine]
+# block. vkd3d-proton ships its own single-arch cross-file templates
+# (build-win64.txt for x86_64-w64-mingw32-gcc, build-win32.txt for
+# i686-w64-mingw32-gcc) as a *different* toolchain (plain mingw-w64-gcc,
+# not clang) and a *different* architecture (x86_64/x86); there is no
+# aarch64 template upstream, matching the same gap DXVK had (no upstream
+# CI for aarch64-windows, per docs/gpu/directx-layer-plan.md §3.1/§4.1).
+#
+#   meson setup build-win-arm64 \
+#     --cross-file windows-on-apple-silicon/gpu/vkd3d-port/cross-aarch64-windows.txt
+#
+# Toolchain: github.com/mstorsjo/llvm-mingw release 20260616 (clang 22.1.8),
+# installed at $TOOLCHAINS/llvm-mingw (symlink to the dated dir) —
+# same install proven by the honeykrisp ICD and DXVK cross-builds.
+# Verified: emits PE32+ Aarch64 for MS Windows.
+
+[binaries]
+c       = '$TOOLCHAINS/llvm-mingw/bin/aarch64-w64-mingw32-clang'
+cpp     = '$TOOLCHAINS/llvm-mingw/bin/aarch64-w64-mingw32-clang++'
+ar      = '$TOOLCHAINS/llvm-mingw/bin/llvm-ar'
+strip   = '$TOOLCHAINS/llvm-mingw/bin/llvm-strip'
+ranlib  = '$TOOLCHAINS/llvm-mingw/bin/llvm-ranlib'
+windres = '$TOOLCHAINS/llvm-mingw/bin/aarch64-w64-mingw32-windres'
+dlltool = '$TOOLCHAINS/llvm-mingw/bin/llvm-dlltool'
+# vkd3d-proton's top-level meson.build (`idl_compiler = find_program('widl',
+# required: false)`, then falls back to `widl-stable`/
+# `widl-mingw-tools-fallback`) generates COM interface headers
+# (vkd3d_d3d12.h etc.) from the vendored .idl files at build time via a
+# generator() — a build-machine (macOS/host) code-generation step, not
+# part of the Windows cross target, exactly analogous to DXVK's glslang
+# generator() use. Unlike glslang, this did NOT need a new Homebrew
+# install: llvm-mingw already ships a per-triple widl
+# (`aarch64-w64-mingw32-widl`), confirmed a host-native (Mach-O
+# arm64/x86_64 universal) binary, not a Windows PE tool, so it runs
+# directly on this macOS host. Matched to the target triple, mirroring
+# upstream's build-win64.txt (`x86_64-w64-mingw32-widl` for the x86_64
+# cross) rather than hardcoding one triple for both cross-files.
+widl-mingw-tools-fallback = '$TOOLCHAINS/llvm-mingw/bin/aarch64-w64-mingw32-widl'
+# glslangValidator compiles vkd3d-proton's internal GLSL helper shaders
+# (libs/vkd3d/shaders/*.{frag,vert,comp} — clear/resolve/copy/execute-
+# indirect-patch compute helpers) to SPIR-V headers at build time via
+# vkd3d-proton's own top-level meson.build
+# (`glsl_compiler = find_program('glslang', 'glslangValidator')` +
+# `glsl_generator.process(vkd3d_shaders)` in libs/vkd3d/meson.build:119) —
+# a build-machine (macOS/host) code-generation step, not part of the
+# Windows cross target, exactly the same mechanism DXVK uses
+# (gpu/dxvk-port/BUILD-STATUS.md "New host dependency: glslang"). The
+# dxil-spirv subproject separately vendors its own GLSL->SPIR-V *builder*
+# source (third_party/glslang-spirv/SpvBuilder.cpp) for a different
+# purpose (building SPIR-V modules in-process from the DXIL/DXBC
+# converter) and does not touch glslangValidator at all — the two uses of
+# "glslang" in this tree are unrelated. No new Homebrew install needed:
+# the same `glslangValidator` already installed for DXVK
+# (`brew install glslang`, /opt/homebrew/bin) satisfies this find_program()
+# lookup via the unprefixed PATH search below.
+
+[host_machine]
+system     = 'windows'
+cpu_family = 'aarch64'
+cpu        = 'aarch64'
+endian     = 'little'
+
+[properties]
+# Codegen/host tools (widl, glslang's find_program() probe) run natively;
+# the target is Windows ARM64.
+needs_exe_wrapper = true

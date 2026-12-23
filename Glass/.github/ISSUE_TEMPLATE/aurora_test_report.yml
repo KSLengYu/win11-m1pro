@@ -1,0 +1,34 @@
+name: Per-Mac Windows test report
+description: Record Windows-on-Apple-Silicon bring-up and regression results for one Mac.
+title: "[board] (Mac model): Windows test results"
+labels: [test-report]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Keep one broad test-report issue per Mac and append later results as comments.
+        Never attach serial numbers, credentials, keys, per-machine calibration blobs, raw device trees, or copied macOS firmware images.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Mac and stack commits
+      description: Model, board/SoC, Windows build, and commit SHAs for AuroraSilicon, aura, mu, and mesa.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Subsystem results
+      description: Report pass, fail, or not tested per subsystem (boot, storage, display, GPU/Vulkan/D3D11, Wi-Fi, Bluetooth, audio, camera, ANE, sensors, battery, input).
+      placeholder: |
+        Subsystem | pass / fail / not tested | notes
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant trimmed logs
+      description: Redacted error or telemetry summaries.
+      render: text
+    validations:
+      required: true

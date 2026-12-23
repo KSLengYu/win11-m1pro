@@ -1,0 +1,5 @@
+285531f94f9cc95b1d438e15d2005b9171ac90fa2d900700733177457d32cdf7  aura8171-translated.bin  660 bytes  (resourcemap\\Device\00000016.Translated)
+285531f94f9cc95b1d438e15d2005b9171ac90fa2d900700733177457d32cdf7  aura8171-raw.bin  660 bytes  (resourcemap\\Device\00000016.Raw)
+68a19845163184fb7ee7b9d7fca8ad982ffdd0fc6c9a5e82a116a14f35f4a777  aura8171-bootconfig.bin  660 bytes  (LogConf\BootConfig)
+18dae866f9659e3a8ff56a34467fd70ad237eff11755da43718e86f52a345cb7  aura8171-basicconfigvector.bin  1064 bytes  (LogConf\BasicConfigVector)
+fd97c477d63ad59720f5e1430c0e0fbfae6ae38ce6cc48e20a37842ba8e11575  aura8171-filteredconfigvector.bin  2128 bytes  (Control\FilteredConfigVector)

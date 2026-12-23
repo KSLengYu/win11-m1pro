@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000011 Mon Sep 17 00:00:00 2001
+From: Apple Silicon NT GPU team <gpu@localhost>
+Date: Wed, 29 Jul 2026 00:00:00 -0400
+Subject: [PATCH] asahi: obtain the Windows KMD UAPI path from Meson
+
+The original Windows port carried a literal $WINASI placeholder in a
+Meson source string. Meson does not perform shell expansion there, so a
+fresh archive build cannot locate kmd_uapi.c. Obtain the exact core path
+from the cross file instead; the packaging script fills that property
+with this repository's portable UAPI directory.
+---
+ src/asahi/lib/meson.build | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/asahi/lib/meson.build b/src/asahi/lib/meson.build
+index 9c1bcaf..6e230cb 100644
+--- a/src/asahi/lib/meson.build
++++ b/src/asahi/lib/meson.build
+@@ -53,6 +53,6 @@ if host_machine.system() == 'windows'
+   # kmd_syncobj_* symbol (grep, stage-2), only kmd_uapi.h types/macros are
+   # used so far by agx_sync_win.c.
+-  kmd_uapi_core_dir = '$WINASI/src/kmd-uapi-core'
++  kmd_uapi_core_dir = meson.get_external_property('ntagx_kmd_uapi_core')
+   libasahi_lib_files += files(kmd_uapi_core_dir / 'kmd_uapi.c')
+ else
+   libasahi_lib_files += files('agx_device_virtio.c')
+--
+2.50.1

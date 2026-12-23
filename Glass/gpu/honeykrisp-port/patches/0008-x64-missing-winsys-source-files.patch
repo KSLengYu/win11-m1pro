@@ -1,0 +1,168 @@
+From 3edf05e2ad2a411df1f7cdcdbebdd73428173ffb Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 23 Jul 2026 18:30:39 -0400
+Subject: [PATCH] asahi: add decode_stub.c and hk_physical_device_win.c
+ (patch-set gap)
+
+Two files patch 0007 (buildfix-win-arm64.patch) wires into
+src/asahi/lib/meson.build and src/asahi/vulkan/meson.build for the
+host_machine.system() == 'windows' branch -- decode_stub.c (replaces
+POSIX-only decode.c's agxdecode_* trace symbols with no-op stubs, SS2.2
+row D3) and hk_physical_device_win.c (Windows physical-device path) --
+were never captured as file content in that patch, only referenced by
+name. The gap is invisible on a from-source rebuild only because the
+prior aarch64 build session's scratch tree still had both files on
+disk from earlier ad hoc edits; a clean checkout of the read-only
+worktree plus patches 0004-0007 fails to configure with "File
+decode_stub.c does not exist" / "File hk_physical_device_win.c does
+not exist" before ninja ever runs.
+
+Not x86_64-specific in content -- discovered while cross-building the
+new x86_64-w64-mingw32 target (honeykrisp-port/BUILD-STATUS.md "x86_64
+target"), but this gap would equally block a fresh aarch64
+reproduction of the "Reproducing" recipe. Filed under the 0008-x64-*
+patch per that effort's naming, since that is the build that surfaced
+it; content applies to both architectures identically.
+---
+ src/asahi/lib/decode_stub.c               | 65 +++++++++++++++++++++++
+ src/asahi/vulkan/hk_physical_device_win.c | 57 ++++++++++++++++++++
+ 2 files changed, 122 insertions(+)
+ create mode 100644 src/asahi/lib/decode_stub.c
+ create mode 100644 src/asahi/vulkan/hk_physical_device_win.c
+
+diff --git a/src/asahi/lib/decode_stub.c b/src/asahi/lib/decode_stub.c
+new file mode 100644
+index 0000000..a493c58
+--- /dev/null
++++ b/src/asahi/lib/decode_stub.c
+@@ -0,0 +1,65 @@
++/*
++ * Copyright 2026 the Asahi Linux contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * honeykrisp-h1-execution.md SS2.2 row D3: decode.c (libasahi_decode) is
++ * POSIX-only (`#include <sys/mman.h>`, decode.c:17) -- AGX_DBG_TRACE's
++ * command-stream disassembler is a debug/trace tool, not required for a
++ * working driver. This stub provides exactly the six agxdecode_* symbols
++ * still referenced, unconditionally, from Windows-compiled TUs
++ * (agx_device.c:648,767 -- agxdecode_new_context/destroy_context;
++ * agx_bo.c:343,397 and agx_device.c:385 -- agxdecode_track_alloc/free;
++ * hk_queue.c:857,860 -- agxdecode_drm_cmdbuf/agxdecode_next_frame), so the
++ * link succeeds; AGX_DBG_TRACE itself simply becomes a no-op on Windows
++ * (dev->debug & AGX_DBG_TRACE gates every one of these call sites, so a
++ * user who never sets ASAHI_MESA_DEBUG=trace never notices).
++ *
++ * Selected by src/asahi/lib/meson.build instead of decode.c when
++ * host_machine.system() == 'windows' (Step 8/9 meson wiring); never built
++ * on Linux, so decode.c's real implementation is unaffected there.
++ */
++
++#include <stdint.h>
++
++#include "decode.h"
++
++struct agxdecode_ctx {
++   int unused;
++};
++
++static struct agxdecode_ctx stub_ctx;
++
++struct agxdecode_ctx *
++agxdecode_new_context(uint64_t shader_base)
++{
++   return &stub_ctx;
++}
++
++void
++agxdecode_destroy_context(struct agxdecode_ctx *ctx)
++{
++}
++
++void
++agxdecode_next_frame(void)
++{
++}
++
++void
++agxdecode_track_alloc(struct agxdecode_ctx *ctx, struct agx_bo *alloc)
++{
++}
++
++void
++agxdecode_track_free(struct agxdecode_ctx *ctx, struct agx_bo *bo)
++{
++}
++
++void
++agxdecode_drm_cmdbuf(struct agxdecode_ctx *ctx,
++                     struct drm_asahi_params_global *params,
++                     struct util_dynarray *cmdbuf, bool verbose)
++{
++}
+diff --git a/src/asahi/vulkan/hk_physical_device_win.c b/src/asahi/vulkan/hk_physical_device_win.c
+new file mode 100644
+index 0000000..52f6d3a
+--- /dev/null
++++ b/src/asahi/vulkan/hk_physical_device_win.c
+@@ -0,0 +1,57 @@
++/*
++ * Copyright 2026 the Asahi Linux contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * honeykrisp-h1-execution.md SS4 item 4 / SS5.2 item 2: the Windows
++ * `enumerate` callback (vk_instance.c's enumerate_physical_devices_locked
++ * consults instance->physical_devices.enumerate before its drm-node walk,
++ * VERIFIED vk_instance.c:445-457 -- hk_instance.c installs this instead of
++ * try_create_for_drm on Windows, SS4 item 4). Kept as its own TU (rather
++ * than folded into hk_physical_device.c) because it only needs
++ * hk_create_win_physical_device (declared in hk_physical_device.h), not any
++ * of that file's static helpers.
++ *
++ * The first-light path opens the KMD's fixed \\.\AGXKMD symbolic link and
++ * honors NTAGX_DEVICE_PATH as an override for shim testing. This is a
++ * deliberate single-adapter policy, not a substitute for installed-driver
++ * discovery. The later multi-adapter rung should walk
++ * GUID_DEVINTERFACE_AGXKMD with CM_Get_Device_Interface_List or SetupAPI,
++ * then call hk_create_win_physical_device() once per returned path. Keeping
++ * this callback in its own TU leaves that upgrade local to this file and
++ * does not change Honeykrisp's physical-device construction contract.
++ */
++
++#include "hk_instance.h"
++#include "hk_physical_device.h"
++
++#include "util/list.h"
++#include "util/os_misc.h"
++
++VkResult
++hk_enumerate_physical_devices_win(struct vk_instance *_instance)
++{
++   struct hk_instance *instance = (struct hk_instance *)_instance;
++   const char *path = os_get_option("NTAGX_DEVICE_PATH");
++
++   /*
++    * The KMD publishes a fixed \\.\AGXKMD link in addition to its device
++    * interface. Use it for the single-adapter first-light path while the
++    * environment override remains available for the user-mode shim. A
++    * future SetupAPI walk can add multi-adapter enumeration around this.
++    */
++   if (!path)
++      path = "\\\\.\\AGXKMD";
++
++   struct vk_physical_device *pdevice;
++   VkResult result = hk_create_win_physical_device(_instance, path, &pdevice);
++
++   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
++      return VK_SUCCESS;
++   if (result != VK_SUCCESS)
++      return result;
++
++   list_addtail(&pdevice->link, &instance->vk.physical_devices.list);
++   return VK_SUCCESS;
++}
+--
+2.50.1 (Apple Git-155)

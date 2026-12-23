@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sun, 22 Nov 2026 16:55:00 -0500
+Subject: [PATCH] d3d11: wait for queue submission on explicit Flush
+
+Explicit ID3D11DeviceContext::Flush / Flush1 is the documented D3D11
+cross-device synchronization boundary for shared textures and
+DirectComposition commits.  Without WaitForSubmission=true, RequestFlush
+returns as soon as the CS chunk is queued, before DXVK's CS thread calls
+vkQueueSubmit2 -> D3DKMTSubmitCommand, allowing another process (such as DWM)
+to submit a read of the shared texture into the KMD FIFO ahead of the
+producer's draw.
+
+Pass WaitForSubmission=true in RequestFlush (reusing patch 0011's mechanism).
+Empty flushes still return immediately without touching the queue, and
+non-empty explicit flushes wait only until vkQueueSubmit2 has handed the
+submission to the kernel FIFO, not for GPU execution.
+---
+ src/d3d11/d3d11_context_imm.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -1234,7 +1234,7 @@ namespace dxvk {
+     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
+       m_flushReason = "Explicit Flush";
+ 
+-    ExecuteFlush(GpuFlushType::ExplicitFlush, hEvent, true);
++    ExecuteFlush(GpuFlushType::ExplicitFlush, hEvent, true, true);
+   }
+ 
+ 
+--
+2.50.1

@@ -1,0 +1,404 @@
+diff --git a/src/d3d11/d3d11.def b/src/d3d11/d3d11.def
+index 2db017a..ec9e9c5 100644
+--- a/src/d3d11/d3d11.def
++++ b/src/d3d11/d3d11.def
+@@ -1,5 +1,6 @@
+ LIBRARY DXVK_D3D11.DLL
+ EXPORTS  
++    AuroraD3D11CreateDeviceV1
+     D3D11CoreCreateDevice @18
+     D3D11CreateDevice @22
+     D3D11CreateDeviceAndSwapChain @23
+diff --git a/src/d3d11/d3d11_main.cpp b/src/d3d11/d3d11_main.cpp
+index 9e3a126..246e4aa 100644
+--- a/src/d3d11/d3d11_main.cpp
++++ b/src/d3d11/d3d11_main.cpp
+@@ -13,6 +13,8 @@ namespace dxvk {
+ }
+   
+ extern "C" {
++  __declspec(dllimport) HRESULT __stdcall AuroraCreateDXGIFactoryForDeviceV1(
++      HANDLE event, BOOL* accepted, REFIID riid, void** ppFactory);
+   using namespace dxvk;
+   
+   HRESULT D3D11InternalCreateDevice(
+@@ -119,7 +121,9 @@ extern "C" {
+           IDXGISwapChain**      ppSwapChain,
+           ID3D11Device**        ppDevice,
+           D3D_FEATURE_LEVEL*    pFeatureLevel,
+-          ID3D11DeviceContext** ppImmediateContext) {
++          ID3D11DeviceContext** ppImmediateContext,
++          HANDLE                completionEvent = nullptr,
++          BOOL*                 completionAccepted = nullptr) {
+     InitReturnPtr(ppDevice);
+     InitReturnPtr(ppSwapChain);
+     InitReturnPtr(ppImmediateContext);
+@@ -149,7 +153,10 @@ extern "C" {
+       }
+       
+       // We'll use the first adapter returned by a DXGI factory
+-      hr = CreateDXGIFactory1(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory));
++      hr = completionEvent
++        ? AuroraCreateDXGIFactoryForDeviceV1(completionEvent, completionAccepted,
++            __uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory))
++        : CreateDXGIFactory1(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory));
+ 
+       if (FAILED(hr)) {
+         Logger::err("D3D11CreateDevice: Failed to create a DXGI factory");
+@@ -237,6 +244,36 @@ extern "C" {
+   }
+ 
+ 
++  // Caller owns a fresh manual-reset event. External instances are refused.
++  DLLEXPORT HRESULT __stdcall AuroraD3D11CreateDeviceV1(
++          IDXGIAdapter* pAdapter, D3D_DRIVER_TYPE DriverType, HMODULE Software,
++          UINT Flags, const D3D_FEATURE_LEVEL* pFeatureLevels, UINT FeatureLevels,
++          UINT SDKVersion, ID3D11Device** ppDevice, D3D_FEATURE_LEVEL* pFeatureLevel,
++          ID3D11DeviceContext** ppImmediateContext, HANDLE completionEvent) {
++    InitReturnPtr(ppDevice);
++    InitReturnPtr(ppImmediateContext);
++    if (!completionEvent) return E_INVALIDARG;
++    BOOL accepted = FALSE;
++    HRESULT hr = E_INVALIDARG;
++    try {
++      if (!pAdapter && !Software && DriverType == D3D_DRIVER_TYPE_HARDWARE &&
++          ppDevice && ppImmediateContext)
++        hr = D3D11InternalCreateDeviceAndSwapChain(nullptr, DriverType, nullptr,
++          Flags, pFeatureLevels, FeatureLevels, SDKVersion, nullptr, nullptr,
++          ppDevice, pFeatureLevel, ppImmediateContext, completionEvent, &accepted);
++    } catch (const std::exception& e) {
++      Logger::err(e.what());
++      hr = E_FAIL;
++    } catch (...) {
++      hr = E_FAIL;
++    }
++    // If ownership was not accepted, no backend resources were started.
++    // Otherwise its owner signals only after full instance-member teardown.
++    if (!accepted && !SetEvent(completionEvent))
++      return HRESULT_FROM_WIN32(GetLastError());
++    return hr;
++  }
++
+   DLLEXPORT HRESULT __stdcall D3D11CreateDevice(
+           IDXGIAdapter*         pAdapter,
+           D3D_DRIVER_TYPE       DriverType,
+diff --git a/src/dxgi/dxgi.def b/src/dxgi/dxgi.def
+index 3b09c4e..e056ef7 100644
+--- a/src/dxgi/dxgi.def
++++ b/src/dxgi/dxgi.def
+@@ -1,5 +1,6 @@
+ LIBRARY DXVK_DXGI.DLL
+ EXPORTS  
++    AuroraCreateDXGIFactoryForDeviceV1
+     CreateDXGIFactory @9
+     CreateDXGIFactory1 @10
+     CreateDXGIFactory2 @11
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+index d89409e..a6427f0 100644
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -79,8 +79,11 @@ namespace dxvk {
+   }
+ 
+ 
+-  DxgiFactory::DxgiFactory(UINT Flags)
+-  : m_instance        (g_dxvkInstance.acquire(0)),
++  DxgiFactory::DxgiFactory(UINT Flags, std::shared_ptr<DxvkDeviceCompletion> completion)
++  : m_isolatedInstance(bool(completion)),
++    m_instance        (completion
++      ? Rc<DxvkInstance>(new DxvkInstance(0, completion))
++      : g_dxvkInstance.acquire(0)),
+     m_interop         (this),
+     m_options         (g_dxgiOptions.acquire(m_instance->config())),
+     m_monitorInfo     (this, *m_options),
+@@ -136,7 +139,8 @@ namespace dxvk {
+   
+   DxgiFactory::~DxgiFactory() {
+     g_dxgiOptions.release();
+-    g_dxvkInstance.release();
++    if (!m_isolatedInstance)
++      g_dxvkInstance.release();
+   }
+   
+   
+diff --git a/src/dxgi/dxgi_factory.h b/src/dxgi/dxgi_factory.h
+index 8828ccf..6e179bf 100644
+--- a/src/dxgi/dxgi_factory.h
++++ b/src/dxgi/dxgi_factory.h
+@@ -56,7 +56,7 @@ namespace dxvk {
+     
+   public:
+     
+-    DxgiFactory(UINT Flags);
++    DxgiFactory(UINT Flags, std::shared_ptr<DxvkDeviceCompletion> completion = {});
+     ~DxgiFactory();
+     
+     HRESULT STDMETHODCALLTYPE QueryInterface(
+@@ -193,6 +193,7 @@ namespace dxvk {
+     
+   private:
+     
++    bool            m_isolatedInstance;
+     Rc<DxvkInstance> m_instance;
+     DxgiVkFactory    m_interop;
+     Rc<DxgiOptions>  m_options;
+diff --git a/src/dxgi/dxgi_main.cpp b/src/dxgi/dxgi_main.cpp
+index 158a3c0..66ff960 100644
+--- a/src/dxgi/dxgi_main.cpp
++++ b/src/dxgi/dxgi_main.cpp
+@@ -22,6 +22,38 @@ namespace dxvk {
+ }
+ 
+ extern "C" {
++  // Private ABI V1, used only by the renamed Aurora UMD backend.
++  DLLEXPORT HRESULT __stdcall AuroraCreateDXGIFactoryForDeviceV1(
++      HANDLE event, BOOL* accepted, REFIID riid, void** ppFactory) {
++    if (!accepted || !ppFactory) return E_INVALIDARG;
++    *accepted = FALSE;
++    *ppFactory = nullptr;
++    if (!event) return E_INVALIDARG;
++    HANDLE copy = nullptr;
++    if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(),
++                         &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
++      return HRESULT_FROM_WIN32(GetLastError());
++    std::shared_ptr<dxvk::DxvkDeviceCompletion> completion;
++    try {
++      completion = std::make_shared<dxvk::DxvkDeviceCompletion>(copy);
++    } catch (...) {
++      CloseHandle(copy);
++      return E_OUTOFMEMORY;
++    }
++    // Accepted before any Vulkan work. This local reference covers failed
++    // instance/factory construction and is dropped on return.
++    *accepted = TRUE;
++    try {
++      dxvk::Com<dxvk::DxgiFactory> factory = new dxvk::DxgiFactory(0, completion);
++      return factory->QueryInterface(riid, ppFactory);
++    } catch (const std::exception& e) {
++      dxvk::Logger::err(e.what());
++      return E_FAIL;
++    } catch (...) {
++      return E_FAIL;
++    }
++  }
++
+   DLLEXPORT HRESULT __stdcall CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFactory) {
+     dxvk::Logger::warn("CreateDXGIFactory2: Ignoring flags");
+     return dxvk::createDxgiFactory(Flags, riid, ppFactory);
+@@ -54,4 +86,4 @@ extern "C" {
+     return E_NOINTERFACE;
+   }
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/src/dxvk/dxvk_adapter.cpp b/src/dxvk/dxvk_adapter.cpp
+index 96dfa5d..1e54faa 100644
+--- a/src/dxvk/dxvk_adapter.cpp
++++ b/src/dxvk/dxvk_adapter.cpp
+@@ -295,7 +295,15 @@ namespace dxvk {
+       return nullptr;
+     }
+ 
+-    Rc<vk::DeviceFn> vkd = new vk::DeviceFn(vk, true, device);
++    Rc<vk::DeviceFn> vkd;
++    try {
++      vkd = new vk::DeviceFn(vk, true, device);
++    } catch (...) {
++      // Keep constructor failures inside the same synchronous lifetime.
++      auto destroy = reinterpret_cast<PFN_vkDestroyDevice>(vk->sym("vkDestroyDevice"));
++      destroy(device, nullptr);
++      throw;
++    }
+ 
+     DxvkDeviceQueueSet deviceQueues = { };
+     deviceQueues.graphics = getDeviceQueue(vkd, caps, queueMapping.graphics);
+diff --git a/src/dxvk/dxvk_instance.cpp b/src/dxvk/dxvk_instance.cpp
+index 2b8cd60..535828d 100644
+--- a/src/dxvk/dxvk_instance.cpp
++++ b/src/dxvk/dxvk_instance.cpp
+@@ -16,13 +16,16 @@
+ 
+ namespace dxvk {
+ 
+-  DxvkInstance::DxvkInstance(DxvkInstanceFlags flags)
+-  : DxvkInstance(DxvkInstanceImportInfo(), flags) {
++  DxvkInstance::DxvkInstance(DxvkInstanceFlags flags,
++      std::shared_ptr<DxvkDeviceCompletion> completion)
++  : DxvkInstance(DxvkInstanceImportInfo(), flags, std::move(completion)) {
+ 
+   }
+ 
+ 
+-  DxvkInstance::DxvkInstance(const DxvkInstanceImportInfo& args, DxvkInstanceFlags flags) {
++  DxvkInstance::DxvkInstance(const DxvkInstanceImportInfo& args, DxvkInstanceFlags flags,
++      std::shared_ptr<DxvkDeviceCompletion> completion)
++  : m_completion(std::move(completion)) {
+     Logger::info(str::format("Game: ", env::getExeName()));
+     Logger::info(str::format("DXVK: ", DXVK_VERSION));
+     Logger::info(str::format("Build: ", DXVK_TARGET, " ", DXVK_COMPILER, " ", DXVK_COMPILER_VERSION));
+@@ -264,7 +267,17 @@ namespace dxvk {
+     }
+ 
+     // Create the Vulkan instance loader
+-    m_vki = new vk::InstanceFn(m_vkl, !args.instance, instance);
++    try {
++      m_vki = new vk::InstanceFn(m_vkl, !args.instance, instance, m_completion);
++    } catch (...) {
++      // Wrapping allocation can fail after vkCreateInstance succeeded.
++      if (!args.instance) {
++        auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(
++          m_vkl->sym(instance, "vkDestroyInstance"));
++        destroy(instance, nullptr);
++      }
++      throw;
++    }
+ 
+     if (m_debugFlags.test(DxvkDebugFlag::Validation)) {
+       VkDebugUtilsMessengerCreateInfoEXT messengerInfo = { VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT };
+diff --git a/src/dxvk/dxvk_instance.h b/src/dxvk/dxvk_instance.h
+index 1b0263e..4f82a8b 100644
+--- a/src/dxvk/dxvk_instance.h
++++ b/src/dxvk/dxvk_instance.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "../util/config/config.h"
++#include "../util/util_device_completion.h"
+ 
+ #include "dxvk_adapter.h"
+ #include "dxvk_device_filter.h"
+@@ -77,7 +78,8 @@ namespace dxvk {
+      * \brief Creates new Vulkan instance
+      * \param [in] flags Instance flags
+      */
+-    explicit DxvkInstance(DxvkInstanceFlags flags);
++    explicit DxvkInstance(DxvkInstanceFlags flags,
++      std::shared_ptr<DxvkDeviceCompletion> completion = {});
+ 
+     /**
+      * \brief Imports existing Vulkan instance
+@@ -85,7 +87,8 @@ namespace dxvk {
+      */
+     explicit DxvkInstance(
+       const DxvkInstanceImportInfo& args,
+-            DxvkInstanceFlags       flags);
++            DxvkInstanceFlags       flags,
++      std::shared_ptr<DxvkDeviceCompletion> completion = {});
+ 
+     ~DxvkInstance();
+     
+@@ -193,6 +196,10 @@ namespace dxvk {
+     
+   private:
+ 
++    // FIRST member: destroyed LAST, after adapters and vk::InstanceFn.
++    // Logical devices retain this instance until their own callbacks end.
++    std::shared_ptr<DxvkDeviceCompletion> m_completion;
++
+     Config                    m_config;
+     DxvkOptions               m_options;
+ 
+diff --git a/src/util/util_device_completion.h b/src/util/util_device_completion.h
+new file mode 100644
+index 0000000..c3354fb
+--- /dev/null
++++ b/src/util/util_device_completion.h
+@@ -0,0 +1,20 @@
++#pragma once
++#include <memory>
++#include "util_win32_compat.h"
++#include "log/log.h"
++namespace dxvk {
++  // Owns a duplicate, never a pointer into runtime/UMD private storage.
++  class DxvkDeviceCompletion {
++  public:
++    explicit DxvkDeviceCompletion(HANDLE event) : m_event(event) { }
++    DxvkDeviceCompletion(const DxvkDeviceCompletion&) = delete;
++    DxvkDeviceCompletion& operator=(const DxvkDeviceCompletion&) = delete;
++    ~DxvkDeviceCompletion() {
++      if (!SetEvent(m_event))
++        Logger::err("Aurora device completion: SetEvent failed; teardown is unproven");
++      CloseHandle(m_event);
++    }
++  private:
++    HANDLE m_event;
++  };
++}
+diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
+index f9d1e98..18687f4 100644
+--- a/src/vulkan/vulkan_loader.cpp
++++ b/src/vulkan/vulkan_loader.cpp
+@@ -63,8 +63,9 @@ namespace dxvk::vk {
+   }
+ 
+   
+-  InstanceLoader::InstanceLoader(const Rc<LibraryLoader>& library, bool owned, VkInstance instance)
+-  : m_library(library), m_instance(instance), m_owned(owned) { }
++  InstanceLoader::InstanceLoader(const Rc<LibraryLoader>& library, bool owned, VkInstance instance,
++      std::shared_ptr<DxvkDeviceCompletion> completion)
++  : m_completion(std::move(completion)), m_library(library), m_instance(instance), m_owned(owned) { }
+   
+   
+   PFN_vkVoidFunction InstanceLoader::sym(const char* name) const {
+@@ -90,8 +91,9 @@ namespace dxvk::vk {
+   LibraryFn::~LibraryFn() { }
+   
+   
+-  InstanceFn::InstanceFn(const Rc<LibraryLoader>& library, bool owned, VkInstance instance)
+-  : InstanceLoader(library, owned, instance) { }
++  InstanceFn::InstanceFn(const Rc<LibraryLoader>& library, bool owned, VkInstance instance,
++      std::shared_ptr<DxvkDeviceCompletion> completion)
++  : InstanceLoader(library, owned, instance, std::move(completion)) { }
+   InstanceFn::~InstanceFn() {
+     if (m_owned)
+       this->vkDestroyInstance(m_instance, nullptr);
+diff --git a/src/vulkan/vulkan_loader.h b/src/vulkan/vulkan_loader.h
+index 8ad6478..d5aafc3 100644
+--- a/src/vulkan/vulkan_loader.h
++++ b/src/vulkan/vulkan_loader.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "../util/rc/util_rc.h"
++#include "../util/util_device_completion.h"
+ #include "../util/rc/util_rc_ptr.h"
+ 
+ #define VK_USE_PLATFORM_WIN32_KHR 1
+@@ -24,7 +25,7 @@ namespace dxvk::vk {
+   struct LibraryLoader : public RcObject {
+     LibraryLoader();
+     LibraryLoader(PFN_vkGetInstanceProcAddr loaderProc);
+-    ~LibraryLoader();
++    virtual ~LibraryLoader();
+     PFN_vkVoidFunction sym(VkInstance instance, const char* name) const;
+     PFN_vkVoidFunction sym(const char* name) const;
+     PFN_vkGetInstanceProcAddr getLoaderProc() const { return m_getInstanceProcAddr; }
+@@ -41,11 +42,16 @@ namespace dxvk::vk {
+    * called for a specific instance.
+    */
+   struct InstanceLoader : public RcObject {
+-    InstanceLoader(const Rc<LibraryLoader>& library, bool owned, VkInstance instance);
++    InstanceLoader(const Rc<LibraryLoader>& library, bool owned, VkInstance instance,
++      std::shared_ptr<DxvkDeviceCompletion> completion = {});
++    virtual ~InstanceLoader() = default;
+     PFN_vkVoidFunction sym(const char* name) const;
+     PFN_vkGetInstanceProcAddr getLoaderProc() const { return m_library->getLoaderProc(); }
+     VkInstance instance() const { return m_instance; }
+   protected:
++    // Base FIRST member: released after InstanceFn destruction and loader.
++    // DeviceLoader retains this base until vkDestroyDevice has returned.
++    std::shared_ptr<DxvkDeviceCompletion> m_completion;
+     Rc<LibraryLoader> m_library;
+     const VkInstance  m_instance;
+     const bool        m_owned;
+@@ -94,7 +100,8 @@ namespace dxvk::vk {
+    * are independent of any Vulkan devices.
+    */
+   struct InstanceFn : InstanceLoader {
+-    InstanceFn(const Rc<LibraryLoader>& library, bool owned, VkInstance instance);
++    InstanceFn(const Rc<LibraryLoader>& library, bool owned, VkInstance instance,
++      std::shared_ptr<DxvkDeviceCompletion> completion = {});
+     ~InstanceFn();
+     
+     VULKAN_FN(vkCreateDevice);

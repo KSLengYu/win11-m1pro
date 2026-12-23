@@ -1,0 +1,27 @@
+LIBRARY kernel32.dll
+EXPORTS
+CloseHandle
+CreateEventW
+CreateFileW
+DeleteFileW
+ExitProcess
+FlushProcessWriteBuffers
+GetCommandLineW
+GetCurrentProcessId
+GetFileSizeEx
+GetLastError
+GetProcAddress
+GetProcessHeap
+GetStdHandle
+HeapAlloc
+HeapFree
+LoadLibraryW
+LocalFree
+MoveFileExW
+QueryPerformanceCounter
+QueryPerformanceFrequency
+ReadFile
+ResetEvent
+WaitForSingleObject
+WideCharToMultiByte
+WriteFile

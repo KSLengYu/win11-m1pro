@@ -1,0 +1,57 @@
+{
+  "record": "integration/agx-wddm-g17-params run.py step 7: the J813 record, the identity words the real J813 reports (ID_VERSION 0x0b022000, revision 0x20 = C0; ID_COUNTS_1 0x0011010a; masks 0x3ff/0/0); the KMD artifact j813-g17g-params-kmd.bin of that suite",
+  "kmd_commit": "1b03380",
+  "params_bytes": 616,
+  "params_sha256": "6540dd6871190815fd5961a946eb6c1ef5b19269033ef7b3934fddd2ff7328e1",
+  "params": {
+    "features": "0x1",
+    "gpu_generation": 17,
+    "gpu_variant": "0x47",
+    "gpu_variant_char": "G",
+    "gpu_revision": "0x20",
+    "chip_id": "0x8142",
+    "num_dies": 1,
+    "num_clusters_total": 1,
+    "num_cores_per_cluster": 10,
+    "max_frequency_khz": 0,
+    "core_masks": ["0x3ff"],
+    "core_masks_nonzero_beyond_clusters": 0,
+    "vm_start": "0x4000",
+    "vm_end": "0x3ffffff8000",
+    "vm_kernel_min_size": "0x20000000",
+    "max_commands_per_submission": 1,
+    "max_attachments": 16,
+    "command_timestamp_frequency_hz": 1000000000,
+    "usc_generation": 3,
+    "gpu_hal_generation": 300,
+    "memory_limit": "0x0",
+    "client_memory_limit": "0x0"
+  },
+  "identity": {
+    "bytes": 48,
+    "magic": "0x57584741",
+    "version": 1,
+    "struct_size": 48,
+    "chip_id": "0x8142",
+    "gpu_generation": 17,
+    "gpu_variant": "0x47",
+    "gpu_revision": "0x20",
+    "contract_version": 3,
+    "features": "0x1",
+    "params_blob_size": 616,
+    "submit_private_max_version": 5
+  },
+  "vm_layout": {
+    "user_start": "0x4000",
+    "user_end": "0x3ffffff8000",
+    "internal_start": "0x1000400000",
+    "internal_end": "0x1800000000"
+  },
+  "hardware_dependent": [
+    {"name": "gpu_revision", "offset": 16, "bytes": 4},
+    {"name": "num_dies", "offset": 24, "bytes": 4},
+    {"name": "num_clusters_total", "offset": 28, "bytes": 4},
+    {"name": "num_cores_per_cluster", "offset": 32, "bytes": 4},
+    {"name": "core_masks", "offset": 40, "bytes": 512}
+  ]
+}

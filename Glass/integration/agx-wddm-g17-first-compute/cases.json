@@ -1,0 +1,343 @@
+{
+  "schema": 1,
+  "baseline_commit": "dd7b4981bf5046a8c5ba1380e73c8d12d7f6c6de",
+  "implementation_started": false,
+  "executed": false,
+  "case_count": 24,
+  "scope": "Pre-code E2E acceptance inventory. FC23-24 deferred until cold lifecycle qualified. No test PASS claimed.",
+  "cases": [
+    {
+      "id": "FC01",
+      "status": "designed_not_executed",
+      "flow": "fresh boot -> first compute fill -> retire -> destroy",
+      "fault": "none",
+      "required_evidence": [
+        "no render submission or fabricated graphics generation",
+        "common resources and queue12 initialized once",
+        "one accepted fence retires once after all counters/stamp/report",
+        "output bytes match full numerical oracle",
+        "compute-only teardown does not dereference absent graphics objects"
+      ],
+      "targeted_mutation": "return success without dispatch or preseed graphics generation",
+      "hardware_gate": true
+    },
+    {
+      "id": "FC02",
+      "status": "designed_not_executed",
+      "flow": "fresh compute -> first real 64x64 render -> compute -> retire",
+      "fault": "none",
+      "required_evidence": [
+        "outer head monotonic across queue installation",
+        "USC bytes and firmware counters preserved at lazy-graphics boundary",
+        "graphics generation begins1 only on actual render",
+        "all three outputs and fences correct"
+      ],
+      "targeted_mutation": "reset outer head or USC allocator while adding graphics",
+      "hardware_gate": true
+    },
+    {
+      "id": "FC03",
+      "status": "designed_not_executed",
+      "flow": "render -> compute -> render -> compute",
+      "fault": "none",
+      "required_evidence": [
+        "render-first qualified allocation placement preserved",
+        "no duplicate common allocation/UMA registration",
+        "existing output and journal oracle remains unchanged"
+      ],
+      "targeted_mutation": "unconditionally rebuild common owner on workload type change",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC04",
+      "status": "designed_not_executed",
+      "flow": "fresh device -> invalid compute -> valid compute",
+      "fault": "bad payload framing/profile/prior/tail/barrier for each currently refused class",
+      "required_evidence": [
+        "refusal recorded before any firmware publication",
+        "no success fence/cursor/generation advance",
+        "valid follow-up only if ownership state permits retry"
+      ],
+      "targeted_mutation": "admit unvalidated command on cold path",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC05",
+      "status": "designed_not_executed",
+      "flow": "fresh device -> invalid mapped CDM -> valid compute",
+      "fault": "unreadable words,link,indirect,unexpected block,missing terminator,wrong mapped program at actual PA",
+      "required_evidence": [
+        "mapped-word validation runs before common publication",
+        "refusal records actual word/profile reason",
+        "no hidden driver-range stream accepted"
+      ],
+      "targeted_mutation": "skip cold mapped-word preflight",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC06",
+      "status": "designed_not_executed",
+      "flow": "fresh device -> cold owner initialization",
+      "fault": "allocation failure at every allocation index of actual common/queue12 plan",
+      "required_evidence": [
+        "failure index and retained object inventory exact",
+        "zero publication before first visible boundary",
+        "no dangling map/freed firmware reference",
+        "retry or terminal disposition follows actual ownership state"
+      ],
+      "targeted_mutation": "continue after failed common/control allocation",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC07",
+      "status": "designed_not_executed",
+      "flow": "fresh device -> cold owner initialization",
+      "fault": "map callback failure/collision/guard leaf mismatch at every mapping stage",
+      "required_evidence": [
+        "complete mappings inventory",
+        "no silent omitted object",
+        "no unrelated old mapping overwritten",
+        "no successful submission"
+      ],
+      "targeted_mutation": "ignore a common/queue12 map failure",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC08",
+      "status": "designed_not_executed",
+      "flow": "owner A active or retired -> device B attempts second owner",
+      "fault": "fixed VA,UMA slot,context or queue12 registration occupied",
+      "required_evidence": [
+        "single owner remains authoritative",
+        "refusal before conflicting allocation/publication",
+        "A output/cursors/counters intact"
+      ],
+      "targeted_mutation": "remove owner/registration vacancy check",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC09",
+      "status": "designed_not_executed",
+      "flow": "cold compute initialize/submit",
+      "fault": "TTBAT/context changes before install or before dispatch",
+      "required_evidence": [
+        "exact VM/context check rejects mismatch",
+        "no cross-device mapping or fence success"
+      ],
+      "targeted_mutation": "use stale cached VM identity",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC10",
+      "status": "designed_not_executed",
+      "flow": "cold queue12 install -> dispatch",
+      "fault": "missing/mismatched registration,scheduler pointer or one counter",
+      "required_evidence": [
+        "dispatch not published until complete authentic install acknowledgement",
+        "bounded terminal fault on missing progress",
+        "no success fence"
+      ],
+      "targeted_mutation": "accept partial install acknowledgement",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC11",
+      "status": "designed_not_executed",
+      "flow": "cold compute dispatch -> retire",
+      "fault": "stale event bit,missing fresh report,wrong stamp or one mismatched counter",
+      "required_evidence": [
+        "all completion conditions required together",
+        "no premature retirement/output PASS"
+      ],
+      "targeted_mutation": "ignore report or accept stale stamp",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC12",
+      "status": "designed_not_executed",
+      "flow": "cold compute install",
+      "fault": "timeout/recovery/crash after first firmware-visible write",
+      "required_evidence": [
+        "owner terminal with all referenced memory retained",
+        "no queued work published",
+        "failure phase and counter snapshot recorded"
+      ],
+      "targeted_mutation": "free partial owner or retry after visible failure",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC13",
+      "status": "designed_not_executed",
+      "flow": "cold compute dispatch + queued render + queued compute",
+      "fault": "TDR at2s followed by late firmware completion",
+      "required_evidence": [
+        "pending fences drained without false completion",
+        "no resurrection or queued publication",
+        "reset/restart/lost journal semantics retained"
+      ],
+      "targeted_mutation": "allow late completion to resume queued work",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC14",
+      "status": "designed_not_executed",
+      "flow": "cold compute install/dispatch -> DestroyDevice wait",
+      "fault": "destroy before next service poll,late firmware finish",
+      "required_evidence": [
+        "same cancellation/fence ordering as current TDR tests",
+        "no duplicate report or freed reference",
+        "no new owner while prior ownership unresolved"
+      ],
+      "targeted_mutation": "retire or handoff after cancellation without full proof",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC15",
+      "status": "designed_not_executed",
+      "flow": "compute-only retirement -> scrub -> rebind device B -> compute",
+      "fault": "none",
+      "required_evidence": [
+        "graphics generation remains0 until real render",
+        "all common client-visible bytes scrubbed",
+        "allocator lists and counters rebuilt together",
+        "B receives no prior client scratch",
+        "queue12 numbering/outer position coherent"
+      ],
+      "targeted_mutation": "require or forge retired graphics to authorize handoff",
+      "hardware_gate": true
+    },
+    {
+      "id": "FC16",
+      "status": "designed_not_executed",
+      "flow": "compute-only retirement -> rebind B",
+      "fault": "skip scrub or corrupt one retained mapping",
+      "required_evidence": [
+        "handoff refused before alias visibility",
+        "no cross-client scratch disclosure",
+        "bad mapping named in evidence"
+      ],
+      "targeted_mutation": "bypass scrub or completeness requirement",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC17",
+      "status": "designed_not_executed",
+      "flow": "compute retired -> lazy graphics init -> compute retry",
+      "fault": "allocation/map/layout failure at each graphics stage before publication",
+      "required_evidence": [
+        "prior compute counters/USC state unchanged",
+        "staged graphics resources accounted for",
+        "defined safe retry or terminal result",
+        "no partial graphics install"
+      ],
+      "targeted_mutation": "overwrite live USC state on lazy graphics refusal",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC18",
+      "status": "designed_not_executed",
+      "flow": "compute retired -> lazy graphics install",
+      "fault": "failure after first graphics queue publication",
+      "required_evidence": [
+        "shared owner terminal",
+        "all references retained",
+        "no subsequent compute success or silent rollback"
+      ],
+      "targeted_mutation": "resume compute after half-installed graphics",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC19",
+      "status": "designed_not_executed",
+      "flow": "compute-only then mixed700 graphics/467 compute generations",
+      "fault": "refused command near record/outer/SKSM/pointer wrap boundaries",
+      "required_evidence": [
+        "64-slot record ring unchanged",
+        "compute never overwrites graphics record",
+        "refusal leaves ring bytes and producer unchanged",
+        "all real outputs/fences checked"
+      ],
+      "targeted_mutation": "restore64-generation cap or clear wrong record slot",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC20",
+      "status": "designed_not_executed",
+      "flow": "cold/common object collection -> integrity check -> handoff",
+      "fault": "inventory capacity short,oversize or unexpectedly unmapped object",
+      "required_evidence": [
+        "explicit failure instead of truncated census",
+        "every live mapping included once",
+        "no publication/handoff on incomplete census"
+      ],
+      "targeted_mutation": "silently skip an object as current collector can",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC21",
+      "status": "designed_not_executed",
+      "flow": "first true render after cold compute",
+      "fault": "unsupported TIB/profile or shape outside existing bounds",
+      "required_evidence": [
+        "same refusal as render-first",
+        "full probe unchanged",
+        "no fallback draw or narrowed render dimensions"
+      ],
+      "targeted_mutation": "drop profile guard to force numerical probe pass",
+      "hardware_gate": false
+    },
+    {
+      "id": "FC22",
+      "status": "designed_not_executed",
+      "flow": "cold compute -> orderly shutdown/reboot",
+      "fault": "none",
+      "required_evidence": [
+        "normal retained-session shutdown proof",
+        "no restart/reuse after lost owner",
+        "fresh boot begins without inherited GPU state"
+      ],
+      "targeted_mutation": "reuse prior boot state as cold qualification",
+      "hardware_gate": true
+    },
+    {
+      "id": "FC23",
+      "status": "designed_not_executed",
+      "flow": "retired render64 -> render256 -> render64 (later shape feature)",
+      "fault": "allocation/layout failure before replacement publication",
+      "required_evidence": [
+        "old target remains valid until commit",
+        "bounded target-storage accounting",
+        "all replacement mappings validated",
+        "all dimensions preserve full requested work"
+      ],
+      "targeted_mutation": "remove shape mismatch without replacement storage",
+      "hardware_gate": true
+    },
+    {
+      "id": "FC24",
+      "status": "designed_not_executed",
+      "flow": "repeated supported resize/handoff (later shape feature)",
+      "fault": "capacity exhaustion or attempted eviction of referenced target",
+      "required_evidence": [
+        "bounded storage and explicit refusal",
+        "no unmap/free while any installed queue can reference target",
+        "complete scrub/rebind inventory"
+      ],
+      "targeted_mutation": "unbounded retained-target cache or unsafe eviction",
+      "hardware_gate": true
+    }
+  ],
+  "common_artifacts": [
+    "source/toolchain/input hashes",
+    "exact payload and mapped CDM bytes",
+    "allocation/map call trace",
+    "pre/post common/queue/object inventory",
+    "outer and allocator counter snapshots",
+    "publication and fence trace",
+    "journal.bin and decoded journal",
+    "generation records",
+    "numeric/output oracle bytes",
+    "model assumption declaration",
+    "per-case result with explicit execution status"
+  ]
+}

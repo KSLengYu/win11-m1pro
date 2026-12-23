@@ -1,0 +1,18 @@
+{
+  "/path/to/worktree/AuroraSilicon/gpu/vkprobe/d3d11probe.c": {
+    "length": 35354,
+    "sha256": "7743c41a979a84409587bbc9c37f46dff173ac1a3b672c6743e7051bb0ebd30a"
+  },
+  "/path/to/worktree/AuroraSilicon/gpu/vkprobe/j813_d3d11_bound.h": {
+    "length": 8181,
+    "sha256": "0e1495af47f722a50a6b5932c800acd998bd09a1244752754a354478386fcc07"
+  },
+  "/path/to/worktree/AuroraSilicon/integration/j813-d3d11-applocal/oracle.py": {
+    "length": 6615,
+    "sha256": "b3678734e9d7e2a6e43cd55c6e0a776c26c2d73d860c8ac03691afbdc57d7746"
+  },
+  "/path/to/worktree/AuroraSilicon/integration/j813-d3d11-applocal/dxvk.conf": {
+    "length": 68,
+    "sha256": "731be0c56181ed215e084b334360fdfba53fda08963f74759153e01e23598039"
+  }
+}

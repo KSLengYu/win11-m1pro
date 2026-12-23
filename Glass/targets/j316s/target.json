@@ -1,0 +1,89 @@
+{
+  "schema": "aurora.target.j316s.v1",
+  "target": "j316s",
+  "marketing_name": "MacBook Pro 16-inch (M1 Pro, Late 2021)",
+  "model": "MacBookPro18,1",
+  "soc": "T6000",
+  "chip_id": "0x6000",
+  "board_id": "0x0a",
+  "cpu_bin": {
+    "total_cpus": 10,
+    "ecores": 2,
+    "pcores": 8,
+    "ecore_mpidrs": ["0x00000", "0x00001"],
+    "pcore_mpidrs": [
+      "0x10100", "0x10101", "0x10102", "0x10103",
+      "0x10200", "0x10201", "0x10202", "0x10203"
+    ]
+  },
+  "ram_gib": 16,
+  "display": {
+    "width": 3456,
+    "height": 2234,
+    "refresh_hz": 120,
+    "depth_bpp": 30
+  },
+  "storage": {
+    "controller": "ANS2",
+    "sart_version": 3,
+    "acpi_hid": "ACPI\\NTAS2003"
+  },
+  "wireless": {
+    "wifi_pci_id": "14e4:4433",
+    "wifi_chip": "BCM4387",
+    "wifi_platform": "madagascar",
+    "wifi_rev": "C2",
+    "bt_vendor_id": "0x05ac",
+    "bt_note": "BCM4387 Bluetooth currently fail-closed pending bring-up"
+  },
+  "aura_profiles": {
+    "usb": "j316s-v1",
+    "mtp": "disabled",
+    "input": "spi3",
+    "tso": true,
+    "cpufreq": "disabled",
+    "framebuffer": "bgra-shadow",
+    "standalone_board_prep_pr": "aura#965",
+    "display_dart_tables_pr": "aura#966",
+    "gpu_agbp_handoff_pr": "aura#777"
+  },
+  "mu": {
+    "platform_pkg": "MacBookPro16Late2021Pkg",
+    "device_slug": "j316s",
+    "gpu_device_slug": "j316s-gpu",
+    "fd_name": "MACBOOKPRO16LATE2021_EFI.fd",
+    "entry_offset": "0x0",
+    "appended_ramdisk_offset": "0x1e00000",
+    "platform_acpi_pr": "mu#52",
+    "gpu_dcp_pr": "mu#53"
+  },
+  "host_integration": {
+    "primary_host": "Legion 5 Pro 2025 (16IAX10, x86_64 macOS 26.7.3 + Windows)",
+    "dfu_port": "Left side, rear-most USB-C port adjacent to MagSafe 3",
+    "power": "MagSafe 3",
+    "cable": "Single passive USB-C or USB-A-to-C data cable (do not use active Thunderbolt cable)",
+    "vdm_supported": false
+  },
+  "baseline_drivers": [
+    "HalExtAppleInterruptController.dll",
+    "AppleNvme",
+    "AppleSerial",
+    "AppleDart",
+    "AppleSpi3Diag",
+    "AppleSmcGpio",
+    "AppleSmcBattery",
+    "AppleSmcButtons",
+    "AppleSmcSensors",
+    "AppleKbdBacklight",
+    "AppleTso",
+    "AppleCpuFreqPep",
+    "AppleDisplay",
+    "AppleAgxWddm",
+    "AppleBcmCommon",
+    "AppleBcmWifi"
+  ],
+  "inbox_drivers": [
+    "USBXHCI (XHC2 right USB-C gated by guest ADT)",
+    "BasicDisplay (UEFI GOP framebuffer fallback)"
+  ]
+}

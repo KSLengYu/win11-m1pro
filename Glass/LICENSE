@@ -1,0 +1,23 @@
+Aurora Silicon (Glass & Borealis Drivers) licensing
+
+Original Aurora Silicon Windows driver, HAL extension, user-mode, and tooling
+contributions in this repository are licensed under the MIT License unless a
+more specific SPDX header or directory license applies.
+
+Per-file SPDX-License-Identifier headers and component NOTICE/LICENSE files
+always take precedence over this repository-level summary:
+
+- MIT contributions, dual-licensed (GPL-2.0-only OR MIT / BSD-2-Clause-Patent
+  OR MIT) files used under their MIT option, and MIT-licensed third-party /
+  Asahi components (including the open-source Asahi Linux AVD Cortex-M3
+  firmware headers, Asahi DCP IOMFB protocol headers, and Turing Software
+  Triton UMD sources): see LICENSES/MIT.txt.
+- Dual-licensed (GPL-2.0-only OR MIT) files if used under the GPL-2.0-only
+  option: see LICENSES/GPL-2.0-only.txt.
+- Apache-2.0 components (such as auroradbg/native/vdm derived from
+  macvdmtool): see LICENSES/Apache-2.0.txt and auroradbg/native/vdm/NOTICE.
+
+No proprietary Apple firmware, calibration blobs, Apple compiler outputs, or
+Microsoft WDK/Windows binaries are distributed in this repository. See
+LICENSES.md for upstream provenance, clean-room boundaries, and binary
+distribution gates.

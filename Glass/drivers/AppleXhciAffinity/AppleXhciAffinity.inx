@@ -1,0 +1,34 @@
+; SPDX-License-Identifier: MIT
+;
+; J414s platform extension for the inbox USBXHCI function driver.  This is an
+; INF-only package: it installs no service and changes only the interrupt
+; affinity policy on ACPI PNP0D15 controllers.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Extension
+ClassGuid = {E2F84CE7-8EFA-411C-AA69-97454CA4CB57}
+ExtensionId = {1D3A6136-BDEB-452D-BDA5-8880F7EC869A}
+Provider = %ProviderName%
+DriverVer = 07/28/2026,0.1.0.0
+CatalogFile = AppleXhciAffinity.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%DeviceDesc% = AppleXhciAffinity_Install, ACPI\PNP0D15
+
+[AppleXhciAffinity_Install.NT]
+
+[AppleXhciAffinity_Install.NT.HW]
+AddReg = AppleXhciAffinity_InterruptPolicy
+
+[AppleXhciAffinity_InterruptPolicy]
+HKR,"Interrupt Management\Affinity Policy","DevicePolicy",0x00010001,3
+
+[Strings]
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DeviceDesc = "Apple Silicon xHCI interrupt policy extension"

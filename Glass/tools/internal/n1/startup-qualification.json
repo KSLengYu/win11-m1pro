@@ -1,0 +1,174 @@
+{
+  "date": "2026-10-07",
+  "automatic_startup_cold_boots_passed": 2,
+  "startup_helper_sha256": "a9b66112edc5c9f2a3b7cf21b3f6a3954521a63ae1b79e7df7151c88de4da8ca",
+  "runs": {
+    "windows-n1-control-v27-autostart-before-network": {
+      "candidate": "bundle v15; startup helper v1; unchanged qualified driver binaries",
+      "automatic_startup": true,
+      "serial_driver_uploads": 0,
+      "serial_firmware_initializations": 0,
+      "association": "Private manual WPA2 request after automatic initialization",
+      "country": "CA",
+      "dhcp_ipv4": true,
+      "ipv6_interface": true,
+      "gateway_ping": [
+        3,
+        3
+      ],
+      "internet_ping": [
+        3,
+        3
+      ],
+      "http": {
+        "status": 200,
+        "bytes": 22,
+        "expected_body": true
+      },
+      "wifi": {
+        "tx_submitted": 188,
+        "tx_completed": 188,
+        "tx_failed": 0,
+        "rx_delivered": 721,
+        "rx_dropped": 0,
+        "faulted": false
+      },
+      "bluetooth_local_radio": true,
+      "credential_ram_file_deleted": true,
+      "files": {
+        "autostart-observation.log": "37b22037ccf33ce2a351a421f783b83b7b2ef11b135a0cdc343250ef5d92ff98",
+        "autostart-observed.json": "860126f87d5dba43add1d6f425fc444414c6c638be1bf865f63b3d644ce42abe",
+        "private-connect-result.json": "141fa9c1d64ef8397472db5a0de4b7151a5ad19b5870bd6ac257ca8e2204ac0d",
+        "dhcp-renew.log": "011c0ebed6d557d0172f89ab0b535c78b5fa15f38076e661f101b1ad084fa880",
+        "network-http-bth.log": "1945d8eaa02b5d83d9afacd13a125345391448e335a2372bd92827d9cd091e66",
+        "boot/cdc1-events.jsonl": "69a48fe5d502bd65314c602ec461890cd092790518609adc58107ee6841859fa",
+        "recovery.json": "73b06a200e97c79f11300cc426b34be78baa7e6a9795ad0968bc451b96c6de90",
+        "n1-held-reset.json": "583e8065a035664d166aa2085f91a39d03ec6d135c149a84f5fdf136d5a1243f",
+        "boot/live-bugcheck.json": "5cc5d58ed368cd8dcc71fd3a04d357d58c97d47cb19d8aedc9e9883b5f3a951a"
+      },
+      "limitations": [
+        "One cold boot so far",
+        "Manual association, not native Windows WLAN UI",
+        "No pairing/profile/audio qualification",
+        "No HTTPS, throughput/soak or power-lifecycle qualification"
+      ],
+      "bugcheck": [
+        "0x0",
+        "0x0",
+        "0x0",
+        "0x0",
+        "0x0"
+      ],
+      "qualification_sha256": "0c27bec72c0fd5f30257104c56310014575882ea79bd24fd2d38e8802a3f7ddb"
+    },
+    "windows-n1-control-v28-autostart-repeat": {
+      "automatic_startup": true,
+      "cold_boot_repeat": true,
+      "wifi_ready": true,
+      "wifi_faulted": false,
+      "wifi_bss_count": 10,
+      "bluetooth_local_radio": true,
+      "association_repeated": false,
+      "serial_driver_uploads": 0,
+      "files": {
+        "autostart-observed.json": "860126f87d5dba43add1d6f425fc444414c6c638be1bf865f63b3d644ce42abe",
+        "autostart-observation.log": "740d3925c4e22493eeefff4d2308a5bf21ffbec699965f99c204956e0ed4cdf0",
+        "boot/cdc1-events.jsonl": "6a7585e218a2bdd329bbab53e65ed2d07cc5d9bd3f1a7d87a377de3d67401b83",
+        "recovery.json": "b5c753e1f8945c55aca00e20413e5506613aa07a928a05cb2e7587ae597c2f84",
+        "n1-held-reset.json": "dbd4d4dbdbd54b2fed1b5a36f892cd02d8402ee1a33f4020682f1d1928bcb60b",
+        "boot/live-bugcheck.json": "54b707ad524708787ba9d1b95f3f2d3316598e95a77711699dda38ffad9cd642"
+      },
+      "bugcheck": [
+        "0x0",
+        "0x0",
+        "0x0",
+        "0x0",
+        "0x0"
+      ],
+      "qualification_sha256": "4df677b46c3bb716e319a099d9cbf4e94d77c03db37de079a36c67b45831e231"
+    }
+  },
+  "scope": "Automatic cold initialization and standard radio discovery passed twice; IP/DNS/HTTP on v27 after a private manual association. Not Bluetooth remote discovery/pairing, native WLAN UI, throughput or power-lifecycle qualification.",
+  "publication_exe_sha256": "47f89f957ffa49320e4c8d709e9b4df5dc1e70c3b13374bf527f5b40226f11c6",
+  "publication_difference": "Only the four-byte COFF timestamp is normalized to zero; all other bytes match the twice-tested executable.",
+  "owner_readiness_revision": {
+    "automatic_startup_cold_boots_passed": 2,
+    "startup_helper_sha256": "f73f6726f62d965294307ec4b73e80563488c99a04ab316972cbc838067651df",
+    "startup_script_sha256": "52a69e3ceeccf744eb07912c3e96dbc981e271646c3283624decc3eb3eed18f0",
+    "scope": "Automatic cold startup without redundant PCI restart, read-only cold owner wait, one-shot firmware controls, Wi-Fi scan and BLE/Classic discovery. Association/IP/HTTP not repeated in these two boots.",
+    "runs": {
+      "v37": {
+        "automatic_n1_startup": true,
+        "control_startup_sha256": "f73f6726f62d965294307ec4b73e80563488c99a04ab316972cbc838067651df",
+        "redundant_pci_restart_removed": true,
+        "readonly_cold_owner_wait": true,
+        "mutating_controls_retried": false,
+        "serial_frontend_uploads": false,
+        "manual_firmware_start": false,
+        "section_proxy_in_boot_hive": true,
+        "added_winmetadata_or_resolver": false,
+        "ble_callback_counts": [
+          107,
+          116
+        ],
+        "ble_callback_errors": [
+          0,
+          0
+        ],
+        "classic_device_count": 1,
+        "faulted": false,
+        "fifo_backpressure": 0,
+        "bugcheck": [
+          "0x0",
+          "0x0",
+          "0x0",
+          "0x0",
+          "0x0"
+        ],
+        "pairing_qualified": false,
+        "receipts": {
+          "autostart-observer.log": "fd0a07759d765dea69bd53223dca6a304bb08ebc7bea6654c6f2adbcdb8c7e19",
+          "cold-discovery.log": "428b9f444e04c7d1f6d159982b510bd537d4022ce321342fe9bbc05304bc3f11",
+          "boot/live-bugcheck.json": "c69a4985c4b53dd6bd5c35b9012bb72909e2b391e506419c8d53c20cb4476cd7",
+          "recovery.json": "f8765fa9a8267d635e8e56c38937d056968181713285537874a94ee63871b37b",
+          "n1-held-reset.json": "de7a016d2e2cb3b053d81d43bcae0df8e89198f64ffe3aff326a3834289da843"
+        }
+      },
+      "v38": {
+        "automatic_n1_startup": true,
+        "control_startup_sha256": "f73f6726f62d965294307ec4b73e80563488c99a04ab316972cbc838067651df",
+        "redundant_pci_restart_removed": true,
+        "readonly_cold_owner_wait": true,
+        "mutating_controls_retried": false,
+        "serial_frontend_uploads": false,
+        "manual_firmware_start": false,
+        "section_proxy_in_boot_hive": true,
+        "added_winmetadata_or_resolver": false,
+        "ble_callback_counts": [
+          129
+        ],
+        "ble_callback_errors": [
+          0
+        ],
+        "classic_device_count": 1,
+        "faulted": false,
+        "fifo_backpressure": 0,
+        "bugcheck": [
+          "0x0",
+          "0x0",
+          "0x0",
+          "0x0",
+          "0x0"
+        ],
+        "pairing_qualified": false,
+        "receipts": {
+          "autostart-observer.log": "d6c651f0250c9fa2e76066cf22b2e865afe942955aee14a101beab446a9c098d",
+          "cold-discovery.log": "dd2999167d12787fb2f39469ccdf1d717c11130dd5a63abe91a1b14988f032c9",
+          "boot/live-bugcheck.json": "7eb98fe428f48cd0d8599fb0793b56f8954e02c176d17fd42a3d40a62085bbf5",
+          "recovery.json": "f6aceacd333719d3412e12932b4b21e9fbdab9fef56eef913396c4a6de1a2231",
+          "n1-held-reset.json": "be9069f05786d963faac86dee45836d80161269db1ad9a058776331cba22f0c9"
+        }
+      }
+    }
+  }
+}

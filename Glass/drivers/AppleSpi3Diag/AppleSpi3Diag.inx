@@ -1,0 +1,55 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 12/11/2026,0.22.1.0
+CatalogFile = AppleSpi3Diag.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleSpi3Diag.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleSpi3Diag.DeviceDesc% = AppleSpi3Diag_Install, ACPI\NTAS0001
+
+[AppleSpi3Diag_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[AppleSpi3Diag_Install.NT.HW]
+AddReg = AppleSpi3Diag_VhfLowerFilter
+
+[AppleSpi3Diag_VhfLowerFilter]
+HKR,,"LowerFilters",0x00010000,"vhf"
+
+[DriverCopyFiles]
+AppleSpi3Diag.sys
+
+[AppleSpi3Diag_Install.NT.Services]
+AddService = AppleSpi3Diag, %SPSVCINST_ASSOCSERVICE%, AppleSpi3Diag_Service
+
+[AppleSpi3Diag_Service]
+DisplayName = %AppleSpi3Diag.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleSpi3Diag.sys
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple SPI3 diagnostic driver"
+AppleSpi3Diag.DeviceDesc = "Apple SPI3 keyboard and precision touchpad"
+AppleSpi3Diag.ServiceDesc = "Apple SPI3 keyboard and precision touchpad driver"

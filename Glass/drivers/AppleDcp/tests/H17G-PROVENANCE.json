@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "firmware": "H17P firmware compatibility with the H17G method profile (Linux DCP_FW_VERSION(26, 6, 0), apple_dcp_hw_t8142); not the H17P wire record, not 26A428/27.0",
+  "target": "J813 (Mac17,3, T8142) internal panel DCP",
+  "source": "aurora-silicon/linux drivers/gpu/drm/apple, MIT license option",
+  "linux_commit": "e50ba38b24140fc0751b811ea093c8f843bcec76",
+  "hardware_tested_upstream": [
+    "b6674cb5f4f6 drm/apple: Blank the H17G internal panel instead of stopping the pipe (J813: fbdev blank/unblank, sway output power off/on, lid close/open)",
+    "64632f46881f drm/apple: Backlight control on the H17G (M5) panel (J813: 0..500 nits)"
+  ],
+  "source_sha256": {
+    "iomfb_template.c": "efa3a57555eac437d5a27126c770875384dc97daaa671c9575a96ae5cd165dec",
+    "iomfb_template.h": "9df871d27188d1ac40f01f612c9a402df6a3c74b64cbefe8d048beed2de34262",
+    "iomfb_h17p.c": "03260bafdeff8f8d63f7fcf36cbaaedea7d8c5dee567ae9cc275b64c300d444e",
+    "iomfb_h17p.h": "6d723b4c1b78db59a1319da6244ade5559720ad991bd65b3b6345badd2e36798",
+    "iomfb_plane.h": "bbcafeb1aae0410287191560fa93d5a902f9db89dc5d378ec76cbbbd4573d235",
+    "plane.c": "a8c0a59bdb2e11cff37177f583964a9e6735a57afb698d69e220ac27d3078f65",
+    "dcp.c": "e7ff39d93b8be994c0aa6ed200972910a316c6bc5af845aa602770dee7d236dd",
+    "version_utils.h": "3e18802b18f7a3cdba3abdbd22039d8c17b4f5f7ae2a9d1e19217986642ef792",
+    "arch/arm64/boot/dts/apple/t8142-j813-display.dtsi": "355c3305fb2c7818ca5e679d92bbe3cd1d01692c737446593b76c5118d4fb7f1"
+  },
+  "reference_layout": "H17GLinuxReference.h holds the named packed structures from the C preprocessor output of iomfb_template.h with DCP_FW h17p and DCP_FW_VER DCP_FW_VERSION(26, 6, 0); only kernel typedefs were replaced. The test re-runs Linux's own fill steps (dcp_prepare_clear_swap, iomfb_encode_backlight_swap_h17p, the plane.c linear surface, the flush plane loop, dcp_h17p_prepare_swap with the H17G shifts) on those structures and compares bytes.",
+  "scope": [
+    "A406 swap_start / A408 swap_submit records and exact sizes",
+    "H17G display-off clear swap with 0-nit backlight",
+    "H17P brightness encoding in the H17G swap record",
+    "linear BGRA8 single-plane surface at H17G wire offsets",
+    "start/submit replies and D590 completion"
+  ],
+  "deliberately_absent": [
+    "A473 set_power_state: power state 0 freezes the H17G panel until reboot"
+  ],
+  "not_implemented": [
+    "live RTKit session adoption and buffer service on J813",
+    "H17G callback table, client-open sequence and boot callbacks",
+    "DCP and disp0 DART mapping under Aura",
+    "WDDM/KMDOD integration and hardware qualification"
+  ],
+  "integration": "Compiled into AppleDisplay; no runtime caller selects it yet.",
+  "j813_notes": [
+    "Primary plane scans out on IOMFB surface 2 (DT apple,iomfb-surfaces = <0 0 1 0>).",
+    "Panel ceiling 500 nits (DT apple,max-brightness); Linux reads 140 nits at boot.",
+    "disp0 DART dma-range starts at 0x100_0000_0000, size 0x10_0000_0000."
+  ]
+}

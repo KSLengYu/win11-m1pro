@@ -1,0 +1,68 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef NTASI_AGX_RESOURCE_H
+#define NTASI_AGX_RESOURCE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define NTASI_AGX_RESOURCE_PAGE_SIZE UINT64_C(0x4000)
+#define NTASI_AGX_T6020_ASC_BASE UINT64_C(0x406400000)
+#define NTASI_AGX_T6020_ASC_SIZE UINT64_C(0x40000)
+#define NTASI_AGX_T6020_SGX_BASE UINT64_C(0x404000000)
+#define NTASI_AGX_T6020_SGX_SIZE UINT64_C(0x1000000)
+#define NTASI_AGX_T6020_PMGR_OFFSET UINT64_C(0xe80000)
+#define NTASI_AGX_T6020_PMGR_SIZE UINT64_C(0x4000)
+#define NTASI_AGX_T6020_PMGR_GPX_PS_OFFSET UINT64_C(0x000)
+#define NTASI_AGX_T6020_PMGR_AFR_PS_OFFSET UINT64_C(0x100)
+#define NTASI_AGX_T6020_PMGR_GFX_PS_OFFSET UINT64_C(0x108)
+#define NTASI_AGX_T6020_MAILBOX_OFFSET UINT64_C(0x8000)
+#define NTASI_AGX_T6020_MAILBOX_SIZE UINT64_C(0x4000)
+#define NTASI_AGX_T6020_RECV_NOT_EMPTY_AIC_LINE 1146u
+#define NTASI_AGX_T6020_HWDATA_A_RESERVATION_SIZE UINT64_C(0x8000)
+#define NTASI_AGX_T6020_HWDATA_B_RESERVATION_SIZE UINT64_C(0x4000)
+#define NTASI_AGX_T6020_GLOBALS_RESERVATION_SIZE UINT64_C(0x18000)
+#define NTASI_AGX_T6000_GLOBALS_RESERVATION_SIZE UINT64_C(0x14000)
+#define NTASI_AGX_T6000_PMGR_PAGE_SIZE UINT64_C(0x4000)
+#define NTASI_AGX_T6000_PMGR_AFR_PAGE UINT64_C(0x28e080000)
+#define NTASI_AGX_T6000_PMGR_AFR_PS_OFFSET UINT64_C(0x1e8)
+#define NTASI_AGX_T6000_PMGR_GFX_PAGE UINT64_C(0x28e580000)
+#define NTASI_AGX_T6000_PMGR_GFX_PS_OFFSET UINT64_C(0x3c0)
+
+enum ntasi_agx_resource_role {
+    NTASI_AGX_RESOURCE_ASC = 0,
+    NTASI_AGX_RESOURCE_SGX = 1,
+    NTASI_AGX_RESOURCE_TTBS = 2,
+    NTASI_AGX_RESOURCE_PAGETABLES = 3,
+    NTASI_AGX_RESOURCE_HANDOFF = 4,
+    NTASI_AGX_RESOURCE_HWDATA_A = 5,
+    NTASI_AGX_RESOURCE_HWDATA_B = 6,
+    NTASI_AGX_RESOURCE_GLOBALS = 7,
+    NTASI_AGX_RESOURCE_COUNT = 8,
+};
+
+enum ntasi_agx_resource_result {
+    NTASI_AGX_RESOURCE_OK = 0,
+    NTASI_AGX_RESOURCE_ERR_ARGUMENT = -1,
+    NTASI_AGX_RESOURCE_ERR_COUNT = -2,
+    NTASI_AGX_RESOURCE_ERR_FIXED = -3,
+    NTASI_AGX_RESOURCE_ERR_ALIGN = -4,
+    NTASI_AGX_RESOURCE_ERR_SIZE = -5,
+    NTASI_AGX_RESOURCE_ERR_OVERFLOW = -6,
+    NTASI_AGX_RESOURCE_ERR_OVERLAP = -7,
+};
+
+struct ntasi_agx_resource_range {
+    uint64_t start;
+    uint64_t length;
+};
+
+/* Validate the project-owned ACPI _CRS memory-resource order:
+ *   ASC, SGX, UAT TTBAT, UAT pagetables, UAT handoff,
+ *   m1n1 HwDataA, HwDataB, Globals.
+ * The fixed MMIO values are the shipped Asahi T6020 topology. Reserved UAT
+ * addresses remain dynamic boot facts and are accepted only when aligned,
+ * correctly sized, non-overlapping, and non-wrapping. */
+int ntasi_agx_t6020_resources_validate(
+    const struct ntasi_agx_resource_range *ranges, size_t count);
+
+#endif

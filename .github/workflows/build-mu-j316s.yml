@@ -108,10 +108,11 @@ jobs:
           }
           trap cleanup EXIT
 
-          export PATH="$OUT_ROOT/.venv-ci/bin:$toolchain_dir:$PATH"
+          export PATH="$OUT_ROOT/.venv-ci/bin:$toolchain_dir:$PWD/MU_BASECORE/BaseTools/BinWrappers/PosixLike:$PATH"
           export CLANG_BIN="$toolchain_dir/"
           export CLANG_HOST_BIN="/usr/bin/"
           export UNIX_IASL_BIN="$(command -v iasl)"
+          export NASM_PREFIX="/usr/bin/"
           export CONF_PATH="$conf_dir"
           export NTASI_MU_DEVICE="$DEVICE"
           export NTASI_MU_WITH=""
@@ -120,6 +121,49 @@ jobs:
 
           platform_build="Platform/$platform_pkg/PlatformBuild.py"
           stuart_setup -c "$platform_build" TOOL_CHAIN_TAG=CLANGPDB TARGET=DEBUG 2>&1 | tee "$log_file"
+
+          "$OUT_ROOT/.venv-ci/bin/python" - <<'PY'
+          import json, pathlib, re, shutil
+
+          repo = pathlib.Path.cwd()
+          native = {"edk2-acpica-iasl": "iasl", "mu_nasm": "nasm"}
+          for pat in ("*_ext_dep.yaml", "*_ext_dep.json"):
+              for path in sorted(repo.rglob(pat)):
+                  if ".git" in path.parts:
+                      continue
+                  text = path.read_text(encoding="utf-8", errors="replace")
+                  body = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+                  spec = None
+                  if "{" in body:
+                      try:
+                          spec = json.loads(body[body.index("{"):])
+                      except Exception:
+                          spec = None
+                  if not spec:
+                      spec = {}
+                      for k in ("name", "version"):
+                          m = re.search(rf"^{k}:\s*(\S+)\s*$", text, re.M)
+                          if m:
+                              spec[k] = m.group(1)
+                  name = spec.get("name")
+                  ver = spec.get("version")
+                  if name not in native or not ver:
+                      continue
+                  tool = native[name]
+                  found = shutil.which(tool)
+                  assert found, f"missing host tool {tool}"
+                  extdir = path.parent / f"{name}_extdep"
+                  for host in ("Linux-x86", "Linux-x86-64"):
+                      hdir = extdir / host
+                      hdir.mkdir(parents=True, exist_ok=True)
+                      link = hdir / tool
+                      if link.is_symlink() or link.exists():
+                          link.unlink()
+                      link.symlink_to(found)
+                  (extdir / "extdep_state.yaml").write_text(f"version: {ver}\n", encoding="utf-8")
+                  print(f"seeded {name}@{ver} -> {found} ({extdir})")
+          PY
+
           stuart_update -c "$platform_build" TOOL_CHAIN_TAG=CLANGPDB TARGET=DEBUG 2>&1 | tee -a "$log_file"
 
           repair_hii() {

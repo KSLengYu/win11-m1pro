@@ -1,0 +1,46 @@
+## @file
+#  ACPI table data and ASL sources for J514s (MacBook Pro 14-inch, M3 Pro).
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = DeviceAcpiTables
+  FILE_GUID                      = 3ff4732c-9411-4e10-a10c-8b39df282e83
+  MODULE_TYPE                    = USER_DEFINED
+  VERSION_STRING                 = 1.0
+
+[Sources]
+  ANE.asl
+  CSRT.aslc
+  DBG2.aslc
+  DSDT.asl
+  GPUF.asl
+  ISP.asl
+  KBL.asl
+  MCFG.aslc
+  MTP.asl
+  PBTN.asl
+  SENS.asl
+  SMCG.asl
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  ArmPlatformPkg/ArmPlatformPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+  T6030FamilyPkg/T6030FamilyPkg.dec
+
+[FixedPcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorId          ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorRevision    ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemId              ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemTableId         ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemRevision        ## CONSUMES
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleUartBase
+  gAppleSiliconPkgTokenSpaceGuid.PcdCoreCount
+  gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseAddress

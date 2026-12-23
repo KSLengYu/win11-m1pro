@@ -1,0 +1,12 @@
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacMini2020Pkg
+  PACKAGE_GUID                   = c5563eed-da2a-5988-addd-08bbdb366d98
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  gMacMini2020PkgTokenSpaceGuid = { 0xd75206df, 0xfed7, 0x5c0a, { 0x8c, 0xa4, 0x45, 0xe3, 0xc6, 0xaa, 0x1a, 0x24 } }
+

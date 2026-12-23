@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# J804 \_SB.ANE0 (ACPI\AURA815A) H18 Neural Engine SSDT; installed by
+# J804MediaAcpiDxe only when Aura EL2 J8MEDCAP reports ANE ready (bit 4).
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = J804Ane0Ssdt
+  FILE_GUID = 8A4E21D0-6B1C-4F92-9D08-3E5A7C4B12F6
+  MODULE_TYPE = USER_DEFINED
+  VERSION_STRING = 1.0
+[Sources]
+  SsdtAne0.asl
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+  MacBookPro2026Pkg/MacBookPro2026Pkg.dec

@@ -1,0 +1,8 @@
+/** @file
+  Generic Timer Description Table (GTDT) — uses shared AppleGtdtTable.h defaults.
+
+  Copyright (c) 2026 Aurora Silicon.
+  SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT
+**/
+
+#include <Acpi/AppleGtdtTable.h>

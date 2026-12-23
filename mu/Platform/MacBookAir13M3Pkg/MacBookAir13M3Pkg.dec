@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacBookAir13M3Pkg
+  PACKAGE_GUID                   = 15094494-069d-5b4e-9452-b72a4746a733
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacBookAir13M3PkgTokenSpaceGuid = { 0xf88aea63, 0xeb08, 0x5688, { 0xba, 0xb1, 0x9d, 0x6c, 0x3b, 0xee, 0x57, 0xee } }
+

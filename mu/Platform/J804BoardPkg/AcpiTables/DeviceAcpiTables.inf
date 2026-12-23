@@ -1,0 +1,49 @@
+## @file
+#  J804 (MacBook Pro 14-inch, M6, T8152) board-tier ACPI tables.
+#
+#  FILE_GUID matches gAppleSiliconPkgTokenSpaceGuid.PcdDeviceAcpiTableStorageFile
+#  so AcpiPlatformDxe installs and policy-gates these tables automatically.
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = DeviceAcpiTables
+  FILE_GUID                      = 3ff4732c-9411-4e10-a10c-8b39df282e83
+  MODULE_TYPE                    = USER_DEFINED
+  VERSION_STRING                 = 1.0
+
+[Sources]
+  DBG2.aslc
+  DSDT.asl
+  FADT.aslc
+  KBL.asl
+  MTP.asl
+  SMCG.asl
+  SENS.asl
+  N1.asl
+  CPUF.asl
+  AUDIO.asl
+  ISP.asl
+  MESA.asl
+  ANE.asl
+  GPUF.asl
+  GPU.asl
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  ArmPlatformPkg/ArmPlatformPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+
+[FixedPcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorId          ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorRevision    ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemId              ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemTableId         ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemRevision        ## CONSUMES
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleUartBase                 ## CONSUMES

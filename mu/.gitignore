@@ -1,0 +1,41 @@
+
+
+# Dynamically Generated platform information
+Silicon/AppleSiliconPkg/Include/Resources/ReleaseInfo.h
+
+
+# Local
+.DS_Store
+.vs
+.vscode
+.venv
+.venv-native
+
+/Build/
+/build-out*/
+.DS_Store
+*_extdep/
+*.pyc
+__pycache__/
+tags/
+.vscode/
+*.bak
+BuildConfig.conf
+
+/Conf/
+# Build-time patched Microsoft modules (Platform/Overrides.py generate)
+Silicon/Apple/AppleSiliconPkg/Override/Generated/
+/MacStudio2022/
+/MacBookAir2020/
+/MacBookProEarly2023/
+/macbookairmid2022/
+/macbookprolate2021/
+/macminimid2020/
+/MacMini2020/
+
+Platform/MacStudio2022Pkg/DeviceTree/t6002-j375d.dtb
+Silicon/Apple/AppleSiliconPkg/RAMDisk/BOOTAA64.EFI
+Silicon/Apple/AppleSiliconPkg/RAMDisk/WinPE.iso
+Silicon/Apple/AppleSiliconPkg/RAMDisk/WinPE.img
+Silicon/Apple/AppleSiliconPkg/FirmwareBlobs/ASM2214A_PCI_XHCI_Controller.bin
+Silicon/Apple/AppleSiliconPkg/Include/Drivers/XhciFirmwareBlob.h

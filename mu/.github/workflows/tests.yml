@@ -1,0 +1,128 @@
+name: tests
+
+# Every branch the fork works on, and every PR whatever its base.
+on:
+  push:
+    branches: [ main, unified-windows, staging, M5-Dev, refactor ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    name: Host tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-15 ]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Full commit history without submodules: Tests/e2e/acpi-table-loop.py
+          # and j813-gpu-pool.py compare against historical baseline commits via
+          # `git show`, while none of these host suites needs MU_BASECORE.
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install host test dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang acpica-tools zlib1g-dev mtools
+
+      - name: Install host test dependencies (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+        run: brew install acpica mtools
+
+      - name: Generated device-tree windows are current
+        # Cheap and first: if someone bumped DeviceTree/ without regenerating,
+        # every window in the ACPI tables is quietly stale and this says so in
+        # two seconds rather than after a firmware build.
+        run: python3 Tools/dtwindows.py check
+
+      - name: J813 exception base invariant
+        run: python3 Tools/check-j813-exception-base.py
+
+      - name: Run Python and C unit test suite
+        working-directory: Tests
+        run: |
+          set -eu
+          status=0
+          for test in test_*.py; do
+            echo "== $test"
+            python3 -m unittest "${test%.py}" || status=1
+          done
+          exit $status
+
+      - name: Run standalone C host tests (ASan/UBSan)
+        run: |
+          set -eu
+          for suite in \
+            AppleEspNvram \
+            AppleMtpConIn \
+            AppleRtcCore \
+            AppleUsbBoot \
+            CarrierAhciHandshake \
+            GraphicsConsoleScale \
+            J804GpuHandoff \
+            J804InputHandshake \
+            J804ScanoutHandshake \
+            J804UsbHandshake; do
+            echo "== Tools/HostTests/$suite"
+            make -C "Tools/HostTests/$suite" clean
+            make -C "Tools/HostTests/$suite"
+            for bin in "Tools/HostTests/$suite"/*_test; do
+              if [ -x "$bin" ]; then
+                "$bin"
+              fi
+            done
+          done
+
+      - name: Run AuroraBios host test suite (ASan/UBSan)
+        run: |
+          set -eu
+          out="$(mktemp -d)"
+          trap 'rm -rf "$out"' EXIT
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror \
+            -DAURORA_BIOS_HOST_TEST -fsanitize=address,undefined \
+            -ISilicon/Apple/AppleSiliconPkg/Application/AuroraBios \
+            Silicon/Apple/AppleSiliconPkg/Application/AuroraBios/AuroraBiosCore.c \
+            Silicon/Apple/AppleSiliconPkg/Application/AuroraBios/AuroraMtpInput.c \
+            Silicon/Apple/AppleSiliconPkg/Application/AuroraBios/AuroraNtfsReader.c \
+            Silicon/Apple/AppleSiliconPkg/Application/AuroraBios/tests/test_aurora_bios.c \
+            -o "$out/test_aurora_bios"
+          "$out/test_aurora_bios"
+
+      - name: Run offline E2E suites
+        run: |
+          set -eu
+          out="$(mktemp -d)"
+          trap 'rm -rf "$out"' EXIT
+          # Run all submodule-free offline E2E suites (phase-indicator.py reads
+          # MU_BASECORE/Common/MU and is excluded from this no-submodule job).
+          for script in \
+            Tests/e2e/acpi-table-loop.py \
+            Tests/e2e/ans-acpi.py \
+            Tests/e2e/j813-gpu-pool.py \
+            Tests/e2e/memory-peim.py \
+            Tests/e2e/mtp-admission.py \
+            Tests/e2e/n1-handoff.py \
+            Tests/e2e/runtime-forwarding.py; do
+            name="$(basename "$script" .py)"
+            echo "== $script"
+            python3 "$script" --output "$out/$name"
+          done
+          echo "== Tests/e2e/ans-read-batching.py"
+          python3 Tests/e2e/ans-read-batching.py "$out/ans-read-batching"
+          echo "== Tools/j813-display-device-e2e/run.py"
+          python3 Tools/j813-display-device-e2e/run.py --output "$out/j813-display"

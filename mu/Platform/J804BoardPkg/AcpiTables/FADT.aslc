@@ -1,0 +1,28 @@
+/** @file
+  J804 (MacBook Pro 14-inch, M6, T8152) Fixed ACPI Description Table (FADT).
+
+  Hardware-reduced ACPI, control-method power button (matching J813/J516c so
+  AppleSmcButtons PBTN owns sleep/power events), PSCI over SMC, MOBILE profile.
+  LOW_POWER_S0_IDLE_CAPABLE stays clear until real _LPI methods are verified.
+
+  Copyright (c) 2026 Aurora Silicon
+  SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT
+**/
+
+#include <Library/AcpiLib.h>
+#include <IndustryStandard/Acpi64.h>
+#include <Acpi/AcpiHeader.h>
+
+EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE  Fadt = {
+  .Header = __ACPI_HEADER (
+              EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE_SIGNATURE,
+              EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE,
+              EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE_REVISION
+              ),
+  .PreferredPmProfile = EFI_ACPI_6_4_PM_PROFILE_MOBILE,
+  .Flags              = EFI_ACPI_6_4_HW_REDUCED_ACPI | EFI_ACPI_6_3_PWR_BUTTON,
+  .ArmBootArch        = EFI_ACPI_6_4_ARM_PSCI_COMPLIANT,
+  .MinorVersion       = EFI_ACPI_6_4_FIXED_ACPI_DESCRIPTION_TABLE_MINOR_REVISION,
+};
+
+VOID  *CONST  ReferenceAcpiTable = &Fadt;

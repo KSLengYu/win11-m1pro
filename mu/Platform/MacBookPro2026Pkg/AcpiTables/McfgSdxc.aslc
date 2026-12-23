@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//
+// PCI Express MCFG for J804 (MacBook Pro 14-inch, M6, T8152) synthetic bus-0
+// ECAM exposing the Genesys Logic GL9755 SDXC card reader (apcie port 2).
+// Installed by J804MediaAcpiDxe only when Aura EL2 J8MEDCAP bit 3 is set.
+//
+#include <Library/AcpiLib.h>
+#include <Library/PcdLib.h>
+#include <IndustryStandard/Acpi65.h>
+#include <IndustryStandard/MemoryMappedConfigurationSpaceAccessTable.h>
+#include <Acpi/AcpiHeader.h>
+#include <J804Windows.h>
+
+#pragma pack (1)
+
+typedef struct {
+  EFI_ACPI_MEMORY_MAPPED_CONFIGURATION_BASE_ADDRESS_TABLE_HEADER                           Header;
+  EFI_ACPI_MEMORY_MAPPED_ENHANCED_CONFIGURATION_SPACE_BASE_ADDRESS_ALLOCATION_STRUCTURE    Allocation;
+} J804_MCFG_TABLE;
+
+STATIC J804_MCFG_TABLE  Mcfg = {
+  {
+    __ACPI_HEADER (
+      EFI_ACPI_6_5_PCI_EXPRESS_MEMORY_MAPPED_CONFIGURATION_SPACE_BASE_ADDRESS_DESCRIPTION_TABLE_SIGNATURE,
+      J804_MCFG_TABLE,
+      EFI_ACPI_MEMORY_MAPPED_CONFIGURATION_SPACE_ACCESS_TABLE_REVISION
+      ),
+    0
+  },
+  {
+    J804_SDXC_ECAM_BASE, // Synthetic bus-0 ECAM (00:00.0 -> physical 02:00.0)
+    0,                   // PciSegmentGroupNumber
+    0,                   // StartBusNumber
+    0,                   // EndBusNumber
+    0                    // Reserved
+  }
+};
+
+#pragma pack ()
+
+VOID *CONST  ReferenceAcpiTable = &Mcfg;

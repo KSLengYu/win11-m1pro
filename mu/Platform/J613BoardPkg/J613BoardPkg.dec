@@ -1,0 +1,13 @@
+## @file
+#  J613BoardPkg -- ACPI describing the logic board of the MacBook Air
+#  (13-inch, M3, 2024, Mac15,12 / T8122 / Board-ID 0x30).
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = J613BoardPkg
+  PACKAGE_GUID                   = 5d0c8a34-71be-4f29-9c65-613a81220001
+  PACKAGE_VERSION                = 1.0

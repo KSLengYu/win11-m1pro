@@ -1,0 +1,91 @@
+## @file
+#  Aurora CSM - Architecture-Agnostic x86/x86_64 Compatibility Support Module
+#  & Class-2 UEFI x64/IA32 Runtime for Project Mu / Aura.
+#
+#  Boots x86/x86_64 Legacy BIOS El Torito ISOs and UEFI x64/IA32 ISOs (including
+#  Windows 7 SP1 x64/x86 with inbox Microsoft basic drivers) over standard UEFI
+#  protocols (GOP, BlockIo, SimpleFileSystem, NTFS, MTP/HID) with Apple Silicon
+#  hardware TSO acceleration and AArch64 Dynamic Binary Translation.
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = AuroraCsm
+  FILE_GUID                      = 9B4D7E21-5C3A-4F8B-A2D6-1E9F8C4A02C5
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = AuroraCsmEntryPoint
+
+[Sources]
+  AuroraCsmUefiHost.c
+  AuroraCsmBridgeDeps.c
+  AuroraCsmCore.c
+  AuroraCsmMmu.c
+  AuroraCsmHwMmu.c
+  AuroraCsmCpu.c
+  AuroraCsmSseFpu.c
+  AuroraCsmJitA64.c
+  AuroraCsmDevices.c
+  AuroraCsmNetPxe.c
+  AuroraCsmAudioUsb.c
+  AuroraCsmStorage.c
+  AuroraCsmAcpi.c
+  AuroraCsmBios.c
+  AuroraCsmUefi.c
+  AuroraCsmTypes.h
+  AuroraCsmMachine.h
+  AuroraCsmNetPxe.h
+  AuroraCsmAudioUsb.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+
+[LibraryClasses]
+  AppleDTLib
+  ArmHvcLib
+  AuroraKblHwLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  CpuLib
+  DebugLib
+  DxeServicesTableLib
+  IoLib
+  MemoryAllocationLib
+  PcdLib
+  PrintLib
+  TimerLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Guids]
+  gEfiFileInfoGuid
+  gEfiGlobalVariableGuid
+
+[Protocols]
+  gAppleMtpConsoleControlProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiCpuArchProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiSimpleNetworkProtocolGuid
+  gEfiSimplePointerProtocolGuid
+  gEfiSimpleTextInputExProtocolGuid
+
+[Pcd]
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleMtpStagingBase
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleMtpStagingDva
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleMtpStagingSize
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleSocIdentifier
+  gAppleSiliconPkgTokenSpaceGuid.PcdBootArgsPointer
+
+[BuildOptions]
+  CLANGPDB:*_*_AARCH64_CC_FLAGS = -O3 -Wno-unused-function -Wno-unused-variable

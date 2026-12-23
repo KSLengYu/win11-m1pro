@@ -1,0 +1,290 @@
+#include <Library/PcdLib.h>
+#include <AArch64/AsmMacroLib.h>
+#include <AArch64.h>
+#include <Library/ArmLib.h>
+#if defined(J804_M1)
+#include <J804M1.h>
+#endif
+
+.text
+.align 3
+
+GCC_ASM_IMPORT(CEntryPoint)
+GCC_ASM_EXPORT(_ModuleEntryPoint)
+GCC_ASM_IMPORT (ArmEnableInstructionCache)
+GCC_ASM_IMPORT (ArmEnableDataCache)
+GCC_ASM_IMPORT(InitializeUART)
+GCC_ASM_IMPORT(UARTRelocationDebugMessage)
+GCC_ASM_IMPORT(gMuCheckpoint)
+
+.macro MU_CHECKPOINT stage
+  adrp x9, ASM_PFX(gMuCheckpoint)
+  add  x9, x9, :lo12:ASM_PFX(gMuCheckpoint)
+  mov  x10, #\stage
+  str  x10, [x9, #8]
+  dsb  sy
+.endm
+
+ASM_FUNC(_ModuleEntryPoint)
+
+  // The resident T8142 hypervisor can deliver an AIC FIQ while the SEC image
+  // is still relocating itself.  VBAR_EL1 is not installed at that point, so
+  // the processor vectors through address 0x300 and immediately takes an
+  // instruction abort.  Close that early window; DXE will install its vectors
+  // and deliberately unmask interrupts later in the normal boot flow.
+  msr daifset, #0xf
+  MU_CHECKPOINT 0x01
+
+  //back up initial start addr and ADT pointer
+  mov x27, x0
+  mov x26, x1
+  mov x25, x4 //boot args addr
+
+  // m1n1's run_guest ABI passes boot_args in x0.  Installed payloads using
+  // the original AppleWOA convention may still pass it in x4, so only prefer
+  // x0 when it has a plausible boot_args header.  Revision and version are
+  // independent fields (current m1n1 emits revision 3, version 2), so they
+  // must not be required to match.
+  cbz x0, 1f
+  ldrh w8, [x0]
+  cmp w8, #1
+  b.lo 1f
+  cmp w8, #3
+  b.hi 1f
+  ldrh w9, [x0, #2]
+  cbz w9, 1f
+  cmp w9, #3
+  b.hi 1f
+  mov x25, x0
+1:
+  MU_CHECKPOINT 0x02
+
+  // Use ADT to discover usable DRAM and patch platform addresses before the
+  // UART library consumes those addresses.  Calling InitializeUART first is
+  // unsafe when this image is relocated and launched by m1n1.
+  mov x0, x27
+  mov x1, x26
+  bl ASM_PFX(DiscoverDramFromDt)
+  MU_CHECKPOINT 0x03
+  bl ASM_PFX(InitializeUART)
+  MU_CHECKPOINT 0x04
+  b _ModuleEntrySetupStack
+
+_ModuleEntrySetupStack:
+
+  // Compute Top of System Memory
+  ldr   x1, =PcdGet64 (PcdSystemMemoryBase)
+  ldr   x1, [x1]
+  ldr   x2, =PcdGet64 (PcdSystemMemorySize)
+  ldr   x2, [x2]
+  sub   x2, x2, #1
+  add   x1, x1, x2      // x1 = SystemMemoryTop = PcdSystemMemoryBase + PcdSystemMemorySize
+
+#if defined(J804_M1)
+  // Backstop for the EarlySetup checks: never place the stack or UEFI region
+  // above the J804 RAM top limit, whatever path set the memory PCDs.
+  MOV64 (x9, J804_M1_RAM_TOP_LIMIT - 1)
+  cmp   x1, x9
+  b.hi  .LJ804M1Halt
+#endif
+
+  //calculate top of FD image
+  ldr   x2, =PcdGet64 (PcdFdBaseAddress)
+  ldr   x2, [x2]
+  MOV64 (x3, FixedPcdGet32 (PcdFdSize) - 1)
+  add   x3, x3, x2      // x3 = FdTop = PcdFdBaseAddress + PcdFdSize
+
+  // UEFI Memory Size (stacks are allocated in this region)
+  MOV32 (x4, FixedPcdGet32(PcdSystemMemoryUefiRegionSize))
+
+  //
+  // Reserve the memory for the UEFI region (contain stacks on its top)
+  //
+
+  // Calculate how much space there is between the top of the Firmware and the Top of the System Memory
+  subs  x0, x1, x3   // x0 = SystemMemoryTop - FdTop
+  b.mi  _SetupStack  // Jump if negative (FdTop > SystemMemoryTop). Case when the PrePi is in XIP memory outside of the DRAM
+  cmp   x0, x4
+  b.ge  _SetupStack
+
+  // Case the top of stacks is the FdBaseAddress
+  mov   x1, x2
+
+_SetupStack:
+  // x1 contains the top of the stack (and the UEFI Memory)
+
+  // Because the 'push' instruction is equivalent to 'stmdb' (decrement before), we need to increment
+  // one to the top of the stack. We check if incrementing one does not overflow (case of DRAM at the
+  // top of the memory space)
+  adds  x11, x1, #1
+  b.cs  _SetupOverflowStack
+
+_SetupAlignedStack:
+  mov   x1, x11
+  b     _GetBaseUefiMemory
+
+_SetupOverflowStack:
+  // Case memory at the top of the address space. Ensure the top of the stack is EFI_PAGE_SIZE
+  // aligned (4KB)
+  and   x1, x1, ~EFI_PAGE_MASK
+
+_GetBaseUefiMemory:
+  // Calculate the Base of the UEFI Memory
+  sub   x11, x1, x4
+  // backup EFI memory base pointer
+  mov x22, x11
+
+_GetStackBase:
+  // Stack for the primary core = SecPhaseStack (base address in x12)
+  //TODO - make the PCD value work properly, for now hardcode this value.
+  MOV32 (x2, 0x20000)
+  sub   x12, x1, x2
+  //HACK for now - subtract both stack top and base by 0x40 to mitigate an ASSERT
+  //TODO - fix the root cause of the stack base being misaligned by 0x40 bytes
+  sub   x1, x1, #0x40
+  sub   x12, x12, #0x40
+
+_StackSetup:
+  //x1, top of stack
+  //x12, stack base
+
+  mov v4.d[0], xzr
+  mov v4.d[1], xzr
+  mov v5.2d, v4.2d 
+  mov v6.2d, v4.2d
+  mov v7.2d, v4.2d 
+  
+_ClearStack: 
+  /* Assumes StackBase is 128-bit aligned, StackSize is a multiple of 64B */
+  st4     {v4.2d, v5.2d, v6.2d, v7.2d}, [x12], #64  /* Fill every 64 bytes */
+  cmp     x12, x2                                   /* Compare Size */ 
+  b.lt     _ClearStack 
+
+  //set stack pointer to addr in x1
+  add sp, x1, xzr
+  MU_CHECKPOINT 0x05
+
+_EnableCaches:
+  bl ASM_PFX(ArmEnableInstructionCache)
+  bl ASM_PFX(ArmEnableDataCache)
+  MU_CHECKPOINT 0x06
+
+_PrepareArgumentsAndJump:
+  mov x0, x12 //Stack Base
+  mov x1, x2  //Stack Size
+  mov x2, x26 //DeviceTree pointer
+  mov x3, x22 //UEFI memory base
+
+  ldr x4, =ASM_PFX(CEntryPoint)
+  //null frame pointer such that backtraces terminate here
+  mov x29, xzr
+  MU_CHECKPOINT 0x07
+  blr x4
+
+// if we get here, something *very bad* has happened. (or we're debugging)
+_NeverReturn:
+  b _NeverReturn
+
+
+// VOID
+// DiscoverDramFromDt (
+//   VOID   *DeviceTreeBaseAddress,   // passed by loader in x0
+//   VOID   *ImageBase                // passed by FDF trampoline in x1
+//   );
+ASM_PFX(DiscoverDramFromDt):
+  //
+  // If we are booting from RAM using the Linux kernel boot protocol, x0 will
+  // point to the DTB image in memory. Otherwise, use the default value defined
+  // by the platform.
+  //
+  cbnz  x0, 0f
+  ldr   x0, =PcdGet64 (PcdAdtPointer)
+  ldr   x0, [x0]
+
+0:mov   x28, x30            // preserve LR
+  mov   x27, x0             // preserve FDT pointer
+  mov   x26, x1             // preserve base of image addr
+
+  //
+  // The base of the runtime image has been preserved in x1. Check whether
+  // the expected magic number can be found in the header.
+  //
+  ldr   w8, .LArm64LinuxMagic
+  ldr   w9, [x1, #0x38]
+  cmp   w8, w9
+#if defined(J804_M1)
+  // Without the Linux header the image is not relocated and EarlySetup does
+  // not run, so the memory PCDs would keep their J873 defaults.
+  bne   .LJ804M1Halt
+#else
+  bne   .Lout
+#endif
+
+  //
+  //
+  // OK, so far so good. We have confirmed that we likely have a DTB and are
+  // booting via the arm64 Linux boot protocol. Update the base-of-image PCD
+  // to the actual relocated value, and add the shift of PcdFdBaseAddress to
+  // PcdFvBaseAddress as well
+  //
+  adr   x8, PcdGet64 (PcdFdBaseAddress)
+  adr   x9, PcdGet64 (PcdFvBaseAddress)
+  ldr   x6, [x8]
+  ldr   x7, [x9]
+  sub   x7, x7, x6
+  add   x7, x7, x1
+  str   x1, [x8]
+  str   x7, [x9]
+
+  //
+  // The runtime address may be different from the link time address so fix
+  // up the PE/COFF relocations. Since we are calling a C function, use the
+  // window at the beginning of the FD image as a temp stack.
+  //
+  mov   x0, x7
+  adr   x1, PeCoffLoaderImageReadFromMemory
+  mov   sp, x7
+  bl    RelocatePeCoffImage
+
+  //
+  // Discover the memory size and offset from the DTB, and record in the
+  // respective PCDs. This will also return false if a corrupt DTB is
+  // encountered.
+  //
+
+  //
+  // Copy the ADT to a predefined location (cannot put it in FDF slack space due to how m1n1 does memory reservation)
+  // guaranteed to never be allocated until OS boot (at which point this is no longer relevant)
+  // and record the pointer in PcdAdtPointer.
+  // TODO - if there's a location that's more suitable that doesn't depend on hardcoding values, use it.
+  //
+
+
+  mov   x0, x25 //boot args addr
+  adr   x1, PcdGet64 (PcdSystemMemoryBase)
+  adr   x2, PcdGet64 (PcdSystemMemorySize)
+  MOV64 (x3, FixedPcdGet64(PcdBootArgsPointer))
+  MOV64 (x4, FixedPcdGet64(PcdAdtPointer))
+
+  bl    EarlySetup
+#if defined(J804_M1)
+  // EarlySetup stops with a panel error block itself; never continue on FALSE.
+  cbz   x0, .LJ804M1Halt
+#else
+  cbz   x0, .Lout
+#endif
+
+.Lout:
+  ret    x28
+
+#if defined(J804_M1)
+// J804 M1 fatal stop before the stack exists. A branch-to-self loop: no WFI at
+// native EL2 and no memory written outside the image.
+.LJ804M1Halt:
+  MU_CHECKPOINT 0xEE
+0:
+  b     0b
+#endif
+
+.LArm64LinuxMagic:
+  .byte   0x41, 0x52, 0x4d, 0x64

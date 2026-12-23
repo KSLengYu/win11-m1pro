@@ -1,0 +1,62 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = SmBiosTableDxe
+  FILE_GUID                      = 58018fb9-0e53-429a-add1-87fed52c8559
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = SmBiosTableDxeInitialize
+
+[Sources.common]
+  SmbiosInfoDxe.c
+
+[Pcd]
+  gArmTokenSpaceGuid.PcdSystemMemoryBase
+  gArmTokenSpaceGuid.PcdSystemMemorySize
+  gAppleSiliconPkgTokenSpaceGuid.PcdCoreCount
+  gAppleSiliconPkgTokenSpaceGuid.PcdBootArgsPointer
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosCpuModel
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosCpuIdentifier
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosLiftAdtIdentity
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosDisplayProductName
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosSystemModel
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosSystemModelNumber
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosSystemFamily
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosSystemSku
+  gAppleSiliconPkgTokenSpaceGuid.PcdAdtPointer
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosECoreMaxFreqMhz
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosPCoreMaxFreqMhz
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosBootFreqMhz
+  
+[Packages]
+  ArmPkg/ArmPkg.dec
+  ArmPlatformPkg/ArmPlatformPkg.dec
+  MdePkg/MdePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  T600XFamilyPkg/T600XFamilyPkg.dec
+  PcBdsPkg/PcBdsPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  ReportStatusCodeLib
+  UefiLib
+  MuUefiVersionLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  BaseMemoryLib
+  DebugLib
+  PrintLib
+  CompilerIntrinsicsLib
+  AppleDTLib
+
+[Protocols]
+  gEfiSmbiosProtocolGuid
+  
+[Depex]
+  gEfiSmbiosProtocolGuid
+
+[BuildOptions.AARCH64]
+  GCC:*_*_*_CC_FLAGS = -Wno-missing-brace -Wno-error

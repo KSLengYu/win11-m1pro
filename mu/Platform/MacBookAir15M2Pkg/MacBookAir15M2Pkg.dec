@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacBookAir15M2Pkg
+  PACKAGE_GUID                   = 462af9ff-c7a5-5530-8393-3e53ecd681e3
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacBookAir15M2PkgTokenSpaceGuid = { 0xf2c0c756, 0xcf9e, 0x53ca, { 0x99, 0x39, 0xe9, 0x48, 0x2a, 0x0d, 0xf8, 0x44 } }
+

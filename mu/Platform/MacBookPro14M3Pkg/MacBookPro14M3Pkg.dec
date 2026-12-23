@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacBookPro14M3Pkg
+  PACKAGE_GUID                   = 56780333-716d-594f-8163-b07d8f5606a6
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacBookPro14M3PkgTokenSpaceGuid = { 0x9737eba0, 0x78d7, 0x5ca3, { 0x87, 0x23, 0x24, 0xc2, 0x09, 0xdb, 0x5a, 0xd0 } }
+

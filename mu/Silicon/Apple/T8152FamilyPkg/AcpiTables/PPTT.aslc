@@ -1,0 +1,133 @@
+/** @file
+  T8152 (Apple M6) Processor Properties Topology Table (PPTT).
+
+  12 cores in 3 asymmetric clusters matching DSDT.asl and MADT_Static.aslc:
+    CLU0 (_UID 0x100): 6 E-cores (ACPI UIDs 0..5)
+    CLU1 (_UID 0x101): 2 P-cores (ACPI UIDs 6..7)
+    CLU2 (_UID 0x102): 4 M-cores (ACPI UIDs 8..11)
+
+  Copyright (c) 2026 Aurora Silicon
+  SPDX-License-Identifier: BSD-2-Clause-Patent OR MIT
+**/
+
+#include <Library/AcpiLib.h>
+#include <Library/ArmLib.h>
+#include <Library/PcdLib.h>
+#include <IndustryStandard/Acpi64.h>
+#include <Acpi/AcpiHeader.h>
+#include <Acpi/SgiAcpiHeader.h>
+#include "T8152J804Topology.h"
+
+#define T8152_CLU0_UID  0x100
+#define T8152_CLU1_UID  0x101
+#define T8152_CLU2_UID  0x102
+
+#pragma pack (1)
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR  Core;
+} T8152_PPTT_CORE;
+
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR  Cluster;
+  T8152_PPTT_CORE                        Cores[T8152_J804_E_CORE_COUNT];
+} T8152_PPTT_ECORE_CLUSTER;
+
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR  Cluster;
+  T8152_PPTT_CORE                        Cores[T8152_J804_P_CORE_COUNT];
+} T8152_PPTT_PCORE_CLUSTER;
+
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR  Cluster;
+  T8152_PPTT_CORE                        Cores[T8152_J804_M_CORE_COUNT];
+} T8152_PPTT_MCORE_CLUSTER;
+
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR  Package;
+  T8152_PPTT_ECORE_CLUSTER               ECoreCluster;
+  T8152_PPTT_PCORE_CLUSTER               PCoreCluster;
+  T8152_PPTT_MCORE_CLUSTER               MCoreCluster;
+} T8152_PPTT_PACKAGE;
+
+typedef struct {
+  EFI_ACPI_6_4_PROCESSOR_PROPERTIES_TOPOLOGY_TABLE_HEADER  Header;
+  T8152_PPTT_PACKAGE                                       Pkg;
+} T8152_PPTT;
+#pragma pack ()
+
+#define T8152_CORE_INIT(ClusterField, AcpiUid)                                 \
+  {                                                                            \
+    EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR_INIT (                               \
+      sizeof (EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR),                          \
+      PPTT_PROCESSOR_CORE_FLAGS,                                               \
+      OFFSET_OF (T8152_PPTT, Pkg.ClusterField),                                \
+      (AcpiUid),                                                               \
+      0                                                                        \
+      )                                                                        \
+  }
+
+T8152_PPTT  Pptt = {
+  {
+    __ACPI_HEADER (
+      EFI_ACPI_6_4_PROCESSOR_PROPERTIES_TOPOLOGY_TABLE_STRUCTURE_SIGNATURE,
+      T8152_PPTT,
+      EFI_ACPI_6_4_PROCESSOR_PROPERTIES_TOPOLOGY_TABLE_REVISION
+      )
+  },
+  {
+    EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR_INIT (
+      OFFSET_OF (T8152_PPTT_PACKAGE, ECoreCluster),
+      PPTT_PROCESSOR_PACKAGE_FLAGS,
+      0,
+      0,
+      0
+      ),
+    {
+      EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR_INIT (
+        OFFSET_OF (T8152_PPTT_ECORE_CLUSTER, Cores),
+        PPTT_PROCESSOR_CLUSTER_FLAGS,
+        OFFSET_OF (T8152_PPTT, Pkg.Package),
+        T8152_CLU0_UID,
+        0
+        ),
+      {
+        T8152_CORE_INIT (ECoreCluster, 0),
+        T8152_CORE_INIT (ECoreCluster, 1),
+        T8152_CORE_INIT (ECoreCluster, 2),
+        T8152_CORE_INIT (ECoreCluster, 3),
+        T8152_CORE_INIT (ECoreCluster, 4),
+        T8152_CORE_INIT (ECoreCluster, 5),
+      }
+    },
+    {
+      EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR_INIT (
+        OFFSET_OF (T8152_PPTT_PCORE_CLUSTER, Cores),
+        PPTT_PROCESSOR_CLUSTER_FLAGS,
+        OFFSET_OF (T8152_PPTT, Pkg.Package),
+        T8152_CLU1_UID,
+        0
+        ),
+      {
+        T8152_CORE_INIT (PCoreCluster, 6),
+        T8152_CORE_INIT (PCoreCluster, 7),
+      }
+    },
+    {
+      EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR_INIT (
+        OFFSET_OF (T8152_PPTT_MCORE_CLUSTER, Cores),
+        PPTT_PROCESSOR_CLUSTER_FLAGS,
+        OFFSET_OF (T8152_PPTT, Pkg.Package),
+        T8152_CLU2_UID,
+        0
+        ),
+      {
+        T8152_CORE_INIT (MCoreCluster, 8),
+        T8152_CORE_INIT (MCoreCluster, 9),
+        T8152_CORE_INIT (MCoreCluster, 10),
+        T8152_CORE_INIT (MCoreCluster, 11),
+      }
+    }
+  }
+};
+
+VOID  *CONST  ReferenceAcpiTable = &Pptt;

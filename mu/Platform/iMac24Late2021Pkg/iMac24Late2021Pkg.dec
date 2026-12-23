@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = iMac24Late2021Pkg
+  PACKAGE_GUID                   = f09c16f4-6f5f-5c59-88c3-1fe49e3ce5aa
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  giMac24Late2021PkgTokenSpaceGuid = { 0xd3f2402e, 0x3144, 0x5732, { 0x95, 0xd1, 0x7e, 0x9e, 0x51, 0xd8, 0x53, 0xb6 } }
+

@@ -1,0 +1,102 @@
+## @file
+#  Aurora Silicon UEFI Setup Application.
+#
+#  Interactive Mouse, Trackpad, and Keyboard UEFI Setup for Apple Silicon M5
+#  (J813) with double-buffered dirty-rect GOP compositing, native Apple MTP
+#  DockChannel keyboard + multitouch trackpad driver, FPWM0 keyboard backlight
+#  control, UEFI Boot Manager priority editor, and NVRAM + ESP persistence.
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = AuroraBios
+  FILE_GUID                      = 8F3C9A10-4D2B-4E7A-91C5-3A8E7D2F01B4
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 2.0
+  ENTRY_POINT                    = AuroraBiosEntryPoint
+
+[Sources]
+  AuroraBios.c
+  AuroraBiosCore.c
+  AuroraBiosConfig.h
+  AuroraBiosFont.h
+  AuroraMtpInput.c
+  AuroraMtpInput.h
+  AuroraNtfsReader.c
+  AuroraNtfsReader.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  MsCorePkg/MsCorePkg.dec
+  PcBdsPkg/PcBdsPkg.dec
+  SecurityPkg/SecurityPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+
+[LibraryClasses]
+  AppleDTLib
+  ArmHvcLib
+  AuroraKblHwLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  CpuLib
+  DebugLib
+  DebugPrintErrorLevelLib
+  DevicePathLib
+  DxeServicesTableLib
+  HobLib
+  IoLib
+  MemoryAllocationLib
+  PcdLib
+  PrintLib
+  SecureBootKeyStoreLib
+  SecureBootVariableLib
+  TimerLib
+  UefiApplicationEntryPoint
+  UefiBootManagerLib
+  UefiBootServicesTableLib
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Guids]
+  gAuroraSecBootStateGuid
+  gEfiCustomModeEnableGuid
+  gEfiGlobalVariableGuid
+  gEfiImageSecurityDatabaseGuid
+
+[Protocols]
+  gAppleEspNvramProtocolGuid
+  gAppleMtpConsoleControlProtocolGuid
+  gApplePlatformPhysicalPresenceProtocolGuid
+  gEfiAbsolutePointerProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+  gEfiLoadedImageProtocolGuid
+  gEfiPciIoProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiSimplePointerProtocolGuid
+  gEfiSimpleTextInputExProtocolGuid
+  gEfiUsbIoProtocolGuid
+
+[Pcd]
+  gArmTokenSpaceGuid.PcdSystemMemorySize
+  gAppleSiliconPkgTokenSpaceGuid.PcdCoreCount
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleJ813GpuLocalPool
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleMtpStagingBase
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleMtpStagingDva
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleMtpStagingSize
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleSocIdentifier
+  gAppleSiliconPkgTokenSpaceGuid.PcdBootArgsPointer
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosCpuModel
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosCpuIdentifier
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosSystemModelNumber
+  gAppleSiliconPkgTokenSpaceGuid.PcdSmbiosSystemSku
+  gEfiMdeModulePkgTokenSpaceGuid.PcdBootManagerMenuFile
+  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString
+  gEfiMdeModulePkgTokenSpaceGuid.PcdPcieResizableBarSupport
+  gPcBdsPkgTokenSpaceGuid.PcdShellFile

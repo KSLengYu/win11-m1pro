@@ -1,0 +1,28 @@
+## @file
+#  Derives the wireless DART handoff v2 reservation from the live boot_args.
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001c
+  BASE_NAME                      = NtasiWirelessReservationLib
+  FILE_GUID                      = 08718fba-7248-41c8-8b6a-dae6ba2ae1d7
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = NtasiWirelessReservationLib
+
+[Sources]
+  NtasiWirelessReservationLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+
+[LibraryClasses]
+  DebugLib
+  PcdLib
+
+[FixedPcd]
+  gAppleSiliconPkgTokenSpaceGuid.PcdBootArgsPointer

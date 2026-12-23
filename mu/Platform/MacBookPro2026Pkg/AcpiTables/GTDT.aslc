@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//
+// J804 GTDT: the architected timers as the carrier presents them. The
+// carrier injects the EL1 physical timer as INTID 17, the virtual timer as
+// INTID 18, the non-secure EL2 physical timer as INTID 26, and the virtual
+// EL2 timer as INTID 28 (level triggered, active high) for FEAT_NV2 Hyper-V.
+// No secure timer, no memory-mapped timer and no platform watchdog (WD1 stays
+// with the carrier; it is the reset path).
+//
+#include <Library/AcpiLib.h>
+#include <Library/PcdLib.h>
+#include <IndustryStandard/Acpi64.h>
+#include <Acpi/AcpiHeader.h>
+#include <J804Windows.h>
+
+STATIC_ASSERT (FixedPcdGet32 (PcdArmArchTimerSecIntrNum) == 19,
+  "PcdArmArchTimerSecIntrNum must match the secure EL1 timer placeholder PPI 19");
+STATIC_ASSERT (FixedPcdGet32 (PcdArmArchTimerIntrNum) == J804_TIMER_P_INTID,
+  "PcdArmArchTimerIntrNum must match the carrier's physical timer INTID");
+STATIC_ASSERT (FixedPcdGet32 (PcdArmArchTimerVirtIntrNum) == J804_TIMER_V_INTID,
+  "PcdArmArchTimerVirtIntrNum must match the carrier's virtual timer INTID");
+STATIC_ASSERT (FixedPcdGet32 (PcdArmArchTimerHypIntrNum) == 26,
+  "PcdArmArchTimerHypIntrNum must match the non-secure EL2 timer GSIV 26");
+
+// Level triggered, active high, context lost in deep idle (flags all clear).
+#define J804_TIMER_FLAGS  0
+
+EFI_ACPI_6_4_GENERIC_TIMER_DESCRIPTION_TABLE  Gtdt = {
+  .Header = __ACPI_HEADER (
+              EFI_ACPI_6_4_GENERIC_TIMER_DESCRIPTION_TABLE_SIGNATURE,
+              EFI_ACPI_6_4_GENERIC_TIMER_DESCRIPTION_TABLE,
+              EFI_ACPI_6_4_GENERIC_TIMER_DESCRIPTION_TABLE_REVISION
+              ),
+  .CntControlBasePhysicalAddress = MAX_UINT64,
+  .SecurePL1TimerGSIV            = 19,
+  .SecurePL1TimerFlags           = J804_TIMER_FLAGS,
+  .NonSecurePL1TimerGSIV         = J804_TIMER_P_INTID,
+  .NonSecurePL1TimerFlags        = J804_TIMER_FLAGS,
+  .VirtualTimerGSIV              = J804_TIMER_V_INTID,
+  .VirtualTimerFlags             = J804_TIMER_FLAGS,
+  .NonSecurePL2TimerGSIV         = 26,
+  .NonSecurePL2TimerFlags        = J804_TIMER_FLAGS,
+  .CntReadBasePhysicalAddress    = MAX_UINT64,
+  .PlatformTimerCount            = 0,
+  .PlatformTimerOffset           = sizeof (EFI_ACPI_6_4_GENERIC_TIMER_DESCRIPTION_TABLE),
+  .VirtualPL2TimerGSIV           = 28,
+  .VirtualPL2TimerFlags          = J804_TIMER_FLAGS,
+};
+
+VOID *CONST  ReferenceAcpiTable = &Gtdt;

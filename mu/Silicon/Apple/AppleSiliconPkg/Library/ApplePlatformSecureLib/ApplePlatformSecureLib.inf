@@ -1,0 +1,36 @@
+## @file
+#  ApplePlatformSecureLib - Physical presence verification gated on an
+#  interactive AuroraBios UEFI Setup session.
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = ApplePlatformSecureLib
+  FILE_GUID                      = 2f9c4b18-6e73-4a52-9d01-3b8e5a7c14f0
+  MODULE_TYPE                    = DXE_RUNTIME_DRIVER
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = PlatformSecureLib|DXE_DRIVER DXE_RUNTIME_DRIVER UEFI_DRIVER UEFI_APPLICATION
+  CONSTRUCTOR                    = ApplePlatformSecureLibConstructor
+
+[Sources]
+  ApplePlatformSecureLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SecurityPkg/SecurityPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  DebugLib
+  UefiBootServicesTableLib
+
+[Guids]
+  gEfiEventExitBootServicesGuid
+  gEfiEventReadyToBootGuid
+
+[Protocols]
+  gApplePlatformPhysicalPresenceProtocolGuid     ## SOMETIMES_PRODUCES ## SOMETIMES_CONSUMES

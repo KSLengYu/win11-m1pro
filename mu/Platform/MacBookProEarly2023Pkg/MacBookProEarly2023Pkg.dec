@@ -1,0 +1,13 @@
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacBookProEarly2023Pkg
+  PACKAGE_GUID                   = 067a1049-5df1-56d8-b58b-ccfe53e878eb
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacBookProEarly2023PkgTokenSpaceGuid = { 0x53816853, 0x78df, 0x5226, { 0xaa, 0x11, 0x66, 0x3e, 0xc4, 0x48, 0xef, 0x82 } }
+

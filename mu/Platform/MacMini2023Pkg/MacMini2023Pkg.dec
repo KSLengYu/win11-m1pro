@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacMini2023Pkg
+  PACKAGE_GUID                   = 7b87d677-5555-54d3-b349-386fcd096f4f
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacMini2023PkgTokenSpaceGuid = { 0xe0956a4d, 0xc618, 0x5f93, { 0xb5, 0x73, 0x87, 0xe9, 0xd7, 0x6c, 0x93, 0xf4 } }
+

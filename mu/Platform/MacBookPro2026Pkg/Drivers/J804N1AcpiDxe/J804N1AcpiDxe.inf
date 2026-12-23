@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+# J804 (MacBook Pro 14-inch, M6, T8152): install the \_SB.N1PC SSDT
+# (J804N1Ssdt, ACPI\AURA8040) only when /chosen/aura,windows-n1-v1 and the
+# guarded EL2 census readbacks (including N1CAPS bit 1 TLBI) all pass.
+#
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = J804N1AcpiDxe
+  FILE_GUID = A3BBA83B-8F0B-4F29-8290-2592977C2A3C
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT = J804N1AcpiEntry
+
+[Sources]
+  J804N1AcpiDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+  MacBookPro2026Pkg/MacBookPro2026Pkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  AcpiLib
+  AppleDTLib
+  ArmHvcLib
+  ArmLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  PcdLib
+
+[FixedPcd]
+  gAppleSiliconPkgTokenSpaceGuid.PcdAdtPointer
+
+[Protocols]
+  gEfiAcpiTableProtocolGuid
+
+[Depex]
+  gEfiAcpiTableProtocolGuid

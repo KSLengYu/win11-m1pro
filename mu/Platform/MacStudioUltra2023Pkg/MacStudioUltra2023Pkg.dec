@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacStudioUltra2023Pkg
+  PACKAGE_GUID                   = 28be4ca5-5138-5e51-b151-b23cf6e1c73d
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  #a4298582-e8de-4f33-99a8-8601662110b9
+  gMacStudioUltra2023PkgTokenSpaceGuid = { 0x63628bdb, 0xddc9, 0x54bf, { 0x9c, 0x39, 0x81, 0x8e, 0x25, 0xd9, 0xc8, 0x2e } }
+

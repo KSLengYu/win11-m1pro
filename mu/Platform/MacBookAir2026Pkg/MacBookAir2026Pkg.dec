@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Aurora Silicon
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = MacBookAir2026Pkg
+  PACKAGE_GUID                   = 4BC950AA-C59E-4539-995E-8219CC42F0BC
+  PACKAGE_VERSION                = 1.0
+
+[Includes.common]
+  Include
+
+[Guids.common]
+  gMacBookAir2026PkgTokenSpaceGuid = {0xb4453b52, 0xdb69, 0x4027, {0xa4, 0x09, 0xa0, 0xa4, 0x84, 0x11, 0xf7, 0xc0} }

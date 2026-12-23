@@ -1,0 +1,307 @@
+
+
+[FD.J804MacBookPro2026_EFI]
+BaseAddress   = 0x10300000000|gArmTokenSpaceGuid.PcdFdBaseAddress  # Desired address of firmware (will always be loaded from RAM)
+Size          = 0x00001E00000|gArmTokenSpaceGuid.PcdFdSize         # The size in bytes
+ErasePolarity = 1
+
+BlockSize     = 0x4000
+NumBlocks     = 0x780
+
+0x000000000|0x000000100
+DATA = {
+  0x01, 0x00, 0x00, 0x10,                         # code0: adr x1, .
+  0xff, 0x1f, 0x00, 0x14,                         # code1: b 0x8000
+  0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, # text_offset: 512 KB
+  0x00, 0x00, 0xe0, 0x01, 0x00, 0x00, 0x00, 0x00, # image_size: 30 MB
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, # flags
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, # res2
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, # res3
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, # res4
+  0x41, 0x52, 0x4d, 0x64,                         # magic: "ARM\x64"
+  0x00, 0x00, 0x00, 0x00                          # res5
+}
+
+0x000000100|0x000000010
+DATA = {
+  0x41, 0x55, 0x52, 0x41, 0x4e, 0x53, 0x4e, 0x56, # "AURANSNV"
+  0x53, 0x41, 0x4e, 0x43, 0x48, 0x45, 0x43, 0x4b  # "SANCHECK"
+}
+
+!if $(J804_WINDOWS_AHCI) == TRUE
+# D1 AHCI contract marker (J804Windows.h J804_AHCI_FD_MARKER_OFFSET), read by
+# the launcher before it attaches a disk: "J804AHC1", u32 J804_AHCI_BASE >> 12
+# (0xF40000), u32 J804_GSIV_AHCI (990). Little-endian. Absent (0xFF) in
+# non-AHCI builds.
+0x000000110|0x000000010
+DATA = {
+  0x4a, 0x38, 0x30, 0x34, 0x41, 0x48, 0x43, 0x31, # "J804AHC1"
+  0x00, 0x00, 0xf4, 0x00,                         # 0xF40000000 >> 12
+  0xde, 0x03, 0x00, 0x00                          # GSIV 990
+}
+!endif
+
+!if $(J804_WINDOWS_USB) == TRUE
+# D4 USB contract marker (J804Windows.h J804_USB_FD_MARKER_OFFSET), read by
+# the launcher before it attaches USB: "J804USB1", u32 J804_XHC1_BASE >> 12
+# (0x40A430), u32 J804_GSIV_XHC1 (995). Little-endian. Absent (0xFF) in
+# non-USB builds. 0x130 is kept for a later usb-drd3 marker.
+0x000000120|0x000000010
+DATA = {
+  0x4a, 0x38, 0x30, 0x34, 0x55, 0x53, 0x42, 0x31, # "J804USB1"
+  0x30, 0xa4, 0x40, 0x00,                         # 0x40A430000 >> 12
+  0xe3, 0x03, 0x00, 0x00                          # GSIV 995
+}
+0x000000130|0x000000010
+DATA = {
+  0x4a, 0x38, 0x30, 0x34, 0x55, 0x53, 0x42, 0x33, # "J804USB3"
+  0x30, 0x24, 0x41, 0x00,                         # 0x412430000 >> 12
+  0xe5, 0x03, 0x00, 0x00                          # GSIV 997
+}
+!endif
+
+!if $(J804_WINDOWS_INPUT) == TRUE
+# I0 input contract marker (J804Windows.h J804_INPUT_FD_MARKER_OFFSET), read
+# by the launcher before it attaches input: "J804INP1", u32 J804_INPUT_BASE
+# >> 12 (0xF50000), u32 J804_GSIV_INPUT (991). Little-endian. Absent (0xFF)
+# in non-input builds.
+0x000000140|0x000000010
+DATA = {
+  0x4a, 0x38, 0x30, 0x34, 0x49, 0x4e, 0x50, 0x31, # "J804INP1"
+  0x00, 0x00, 0xf5, 0x00,                         # 0xF50000000 >> 12
+  0xdf, 0x03, 0x00, 0x00                          # GSIV 991
+}
+!endif
+
+!if $(J804_WINDOWS_SCANOUT) == TRUE
+# G6-S scanout contract marker (J804Windows.h J804_SCANOUT_FD_MARKER_OFFSET),
+# read by the launcher before it attaches the service: "J804SCN1", u32
+# J804_SCANOUT_BASE >> 12 (0xF60000), u32 J804_GSIV_SCANOUT (992).
+# Little-endian. Absent (0xFF) in non-scanout builds.
+0x000000150|0x000000010
+DATA = {
+  0x4a, 0x38, 0x30, 0x34, 0x53, 0x43, 0x4e, 0x31, # "J804SCN1"
+  0x00, 0x00, 0xf6, 0x00,                         # 0xF60000000 >> 12
+  0xe0, 0x03, 0x00, 0x00                          # GSIV 992
+}
+!endif
+
+0x000008000|0x001DF8000
+gArmTokenSpaceGuid.PcdFvBaseAddress|gArmTokenSpaceGuid.PcdFvSize
+FV = FVMAIN_COMPACT
+
+[FV.FvMain]
+BlockSize          = 0x40
+FvAlignment        = 16         # FV alignment and FV attributes setting.
+ERASE_POLARITY     = 1
+MEMORY_MAPPED      = TRUE
+STICKY_WRITE       = TRUE
+LOCK_CAP           = TRUE
+LOCK_STATUS        = TRUE
+WRITE_DISABLED_CAP = TRUE
+WRITE_ENABLED_CAP  = TRUE
+WRITE_STATUS       = TRUE
+WRITE_LOCK_CAP     = TRUE
+WRITE_LOCK_STATUS  = TRUE
+READ_DISABLED_CAP  = TRUE
+READ_ENABLED_CAP   = TRUE
+READ_STATUS        = TRUE
+READ_LOCK_CAP      = TRUE
+READ_LOCK_STATUS   = TRUE
+FvNameGuid         = 84c90f2e-22a5-4c84-a199-a17f7ea7cf6d
+
+!if $(J804_UNIFIED_ACPI) == TRUE
+  !include AppleSiliconPkg/Include/DXEApriori.fdf.inc
+
+  DEFINE PLATFORM_PKG = MacBookPro2026Pkg
+  DEFINE PLATFORM_BOARD_PKG = J804BoardPkg
+  DEFINE PLATFORM_FAMILY_PKG = MacBookProFamilyPkg
+  DEFINE PLATFORM_SOC_PKG = T8152FamilyPkg
+  DEFINE PLATFORM_NAND_SLOT = LATE
+  DEFINE PLATFORM_ENABLE_DART = TRUE
+  DEFINE PLATFORM_ENABLE_PCI = FALSE
+  DEFINE PLATFORM_ENABLE_APPLE_PCI = FALSE
+  DEFINE PLATFORM_ENABLE_GPIO = TRUE
+  DEFINE PLATFORM_ENABLE_TYPEC = TRUE
+  DEFINE PLATFORM_ENABLE_MTP_HID = BUILD_FLAG
+  DEFINE PLATFORM_ENABLE_SERIAL_DXE = TRUE
+  DEFINE PLATFORM_ENABLE_COLORBARS = FALSE
+  DEFINE PLATFORM_ENABLE_GENERIC_ACPI = TRUE
+
+  !include AppleSiliconPkg/AppleSiliconFvMain.fdf.inc
+
+  INF MacBookPro2026Pkg/Applications/J804BootProbe/J804BootProbe.inf
+  INF T8152FamilyPkg/Drivers/J804CheckpointDxe/J804CheckpointDxe.inf
+!else
+  !include MacBookPro2026Pkg/DXEApriori.fdf.inc
+
+  INF AppleSiliconPkg/Override/Generated/MdeModulePkg/Core/Dxe/DxeMain.inf
+
+  INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
+  INF AppleSiliconPkg/Override/ArmPkg/Drivers/CpuDxe/CpuDxe.inf
+  INF MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
+  INF MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf
+  INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+  INF EmbeddedPkg/EmbeddedMonotonicCounter/EmbeddedMonotonicCounter.inf
+  INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+  INF EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
+  INF EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
+
+  INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
+  INF AppleSiliconPkg/Drivers/AppleEspNvramDxe/AppleEspNvramDxe.inf
+!if $(SECURE_BOOT_ENABLE) == TRUE
+  INF SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
+!endif
+
+  INF MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
+  INF MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
+  INF AppleSiliconPkg/Override/MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
+  INF MdeModulePkg/Universal/Console/TerminalDxe/TerminalDxe.inf
+  INF MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
+  INF ArmPkg/Drivers/TimerDxe/TimerDxe.inf
+!if $(AIC_BUILD) == FALSE
+  INF ArmPkg/Drivers/ArmGicDxe/ArmGicDxe.inf
+!else
+  INF AppleSiliconPkg/Drivers/AppleAicDxe/AppleAicDxe.inf
+!endif
+  INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+
+  INF AppleSiliconPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+
+  INF MdeModulePkg/Universal/FvSimpleFileSystemDxe/FvSimpleFileSystemDxe.inf
+
+!if $(MTP_HID_BUILD) == TRUE
+!endif
+
+!if $(NTASI_AURA_WINDOWS) == TRUE
+  INF  AppleSiliconPkg/Drivers/AuraVarPolicyFoundationDxe/AuraVarPolicyFoundationDxe.inf
+!else
+  INF  AppleSiliconPkg/Override/MsCorePkg/MuVarPolicyFoundationDxe/MuVarPolicyFoundationDxe.inf
+!endif
+
+  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+  INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+  INF FatPkg/EnhancedFatDxe/Fat.inf
+  INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+  INF MdeModulePkg/Universal/Disk/RamDiskDxe/RamDiskDxe.inf
+  INF AppleSiliconPkg/Drivers/BootRamdiskHelperDxe/BootRamdiskHelperDxe.inf
+!if $(J804_WINDOWS_AHCI) == TRUE
+  # D1: the carrier-emulated AHCI disk. CarrierAhciDxe must stay after
+  # BootRamdiskHelperDxe (same-pass dispatch follows FV order; its depex is a
+  # superset of the helper's).
+  INF MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf
+  INF MdeModulePkg/Bus/Pci/SataControllerDxe/SataControllerDxe.inf
+  INF MdeModulePkg/Bus/Ata/AtaAtapiPassThru/AtaAtapiPassThru.inf
+  INF MdeModulePkg/Bus/Ata/AtaBusDxe/AtaBusDxe.inf
+  INF AppleSiliconPkg/Drivers/CarrierAhciDxe/CarrierAhciDxe.inf
+!endif
+
+  INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+
+  INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
+  # Installed only at EL1 on cpu6 of a J804 (J804AcpiDxe).
+  INF MacBookPro2026Pkg/Drivers/J804AcpiDxe/J804AcpiDxe.inf
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804AcpiTables.inf
+  # Gated Apple N1 wireless bus (\_SB.N1PC, ACPI\AURA8040): installed only when
+  # /chosen/aura,windows-n1-v1 and guarded EL2 census readbacks validate.
+  INF MacBookPro2026Pkg/Drivers/J804N1AcpiDxe/J804N1AcpiDxe.inf
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804N1Ssdt.inf
+  # Gated Borealis Audio (NTAS0081), FaceTime HD Camera ISP (AURA8190/NTAS0090),
+  # and Touch ID (NTAS00B0) SSDTs.
+  INF MacBookPro2026Pkg/Drivers/J804MediaAcpiDxe/J804MediaAcpiDxe.inf
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804AudioSsdt.inf
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804Isp0Ssdt.inf
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804MesaSsdt.inf
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804SdxcAcpiTables.inf
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804Ane0Ssdt.inf
+!if $(J804_WINDOWS_VUART) == TRUE
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804Dbg2Table.inf
+!endif
+!if $(J804_WINDOWS_USB) == TRUE
+  # D4: \_SB.XHC1 in its own SSDT, installed only with the /chosen USB
+  # handshake (J804XhciAcpiDxe).
+  INF MacBookPro2026Pkg/Drivers/J804XhciAcpiDxe/J804XhciAcpiDxe.inf
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804Xhc1Ssdt.inf
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804Xhc3Ssdt.inf
+!endif
+!if $(J804_WINDOWS_GPU) == TRUE
+  # G0: \_SB.GPU0 in its own SSDT template, patched from the carrier's GPU
+  # handoff page and installed only with the /chosen GPU handshake
+  # (J804GpuAcpiDxe).
+  INF MacBookPro2026Pkg/Drivers/J804GpuAcpiDxe/J804GpuAcpiDxe.inf
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804Gpu0Ssdt.inf
+!if $(J804_WINDOWS_SCANOUT) == TRUE
+  # G6-S: the GPU0 variant with the scanout page and SPI 992, installed
+  # instead of J804Gpu0Ssdt only with a valid /chosen scanout handshake.
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804Gpu0ScnSsdt.inf
+!endif
+!endif
+!if $(J804_WINDOWS_INPUT) == TRUE
+  # I0: \_SB.INP0 in its own SSDT, installed only with the /chosen input
+  # handshake (J804InputAcpiDxe).
+  INF MacBookPro2026Pkg/Drivers/J804InputAcpiDxe/J804InputAcpiDxe.inf
+  INF RuleOverride=ACPITABLE MacBookPro2026Pkg/AcpiTables/J804Inp0Ssdt.inf
+!endif
+  INF MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf
+  INF AppleSiliconPkg/Drivers/SmbiosInfoDxe/SmbiosInfoDxe.inf
+  INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
+
+!if $(NTASI_ENABLE_ANS) == TRUE
+  INF AppleSiliconPkg/Drivers/AppleNANDStorageDxe/AppleNANDStorageDxe.inf
+!endif
+
+  INF ShellPkg/Application/Shell/Shell.inf
+  INF MacBookPro2026Pkg/Applications/J804BootProbe/J804BootProbe.inf
+  INF T8152FamilyPkg/Drivers/J804CheckpointDxe/J804CheckpointDxe.inf
+!ifdef $(INCLUDE_TFTP_COMMAND)
+  INF ShellPkg/DynamicCommand/TftpDynamicCommand/TftpDynamicCommand.inf
+!endif #$(INCLUDE_TFTP_COMMAND)
+
+  INF MdeModulePkg/Universal/PrintDxe/PrintDxe.inf
+  INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
+  INF MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+  INF MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
+  INF MdeModulePkg/Universal/DriverHealthManagerDxe/DriverHealthManagerDxe.inf
+  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+!endif
+
+  FILE FREEFORM = PCD(gMsCorePkgTokenSpaceGuid.PcdRegulatoryGraphicFileGuid) {
+    SECTION RAW = MacBookAirMid2020Pkg/Resources/RegulatoryLogos.png
+  }
+
+  # The Shell runs startup.nsh from the file system FvSimpleFileSystemDxe puts
+  # on this FV (the file is found by its UI name).
+  FILE FREEFORM = 7bef07a7-8072-49d4-ad75-02d9eab2b535 {
+    SECTION RAW = MacBookPro2026Pkg/Resources/startup.nsh
+    SECTION UI = "startup.nsh"
+  }
+
+!include AppleSiliconPkg/FrontpageFdf.inc
+
+[FV.FVMAIN_COMPACT]
+FvAlignment        = 16
+ERASE_POLARITY     = 1
+MEMORY_MAPPED      = TRUE
+STICKY_WRITE       = TRUE
+LOCK_CAP           = TRUE
+LOCK_STATUS        = TRUE
+WRITE_DISABLED_CAP = TRUE
+WRITE_ENABLED_CAP  = TRUE
+WRITE_STATUS       = TRUE
+WRITE_LOCK_CAP     = TRUE
+WRITE_LOCK_STATUS  = TRUE
+READ_DISABLED_CAP  = TRUE
+READ_ENABLED_CAP   = TRUE
+READ_STATUS        = TRUE
+READ_LOCK_CAP      = TRUE
+READ_LOCK_STATUS   = TRUE
+
+  INF RuleOverride = SELF_RELOC AppleSiliconPkg/PrePi/PrePi.inf
+
+  FILE FV_IMAGE = 9E21FD93-9C72-4c15-8C4B-E77F1DB2D792 {
+    SECTION GUIDED EE4E5898-3914-4259-9D6E-DC7BD79403CF PROCESSING_REQUIRED = TRUE {
+      SECTION FV_IMAGE = FVMAIN
+    }
+  }
+
+!include AppleSiliconPkg/AppleSiliconFdfRules.fdf.inc

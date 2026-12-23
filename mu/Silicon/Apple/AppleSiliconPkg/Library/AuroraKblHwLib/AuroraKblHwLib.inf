@@ -1,0 +1,34 @@
+## @file
+#  Shared Apple Silicon FPWM0 + PMGR Keyboard Backlight Library.
+#
+#  Copyright (c) 2026 Aurora Silicon
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = AuroraKblHwLib
+  FILE_GUID                      = 7c29e810-5b4a-4e92-a3d1-8f64b2c7e095
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = AuroraKblHwLib|DXE_DRIVER UEFI_DRIVER UEFI_APPLICATION
+
+[Sources]
+  AuroraKblHwLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+
+[LibraryClasses]
+  AppleDTLib
+  ArmHvcLib
+  BaseMemoryLib
+  DebugLib
+  IoLib
+  PcdLib
+  TimerLib
+
+[Pcd]
+  gAppleSiliconPkgTokenSpaceGuid.PcdAppleSocIdentifier  ## CONSUMES

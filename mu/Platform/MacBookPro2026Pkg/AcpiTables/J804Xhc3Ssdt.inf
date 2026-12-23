@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# J804 \_SB.XHC2 (usb-drd3) SSDT, only in J804_WINDOWS_USB builds; installed by
+# J804XhciAcpiDxe only when the /chosen USB handshake includes J804_USB_PORT_DRD3.
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = J804Xhc3Ssdt
+  FILE_GUID = 8A4E6D31-5F2B-4C79-B104-7E3A9C5D2F18
+  MODULE_TYPE = USER_DEFINED
+  VERSION_STRING = 1.0
+[Sources]
+  SsdtXhc3.asl
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  AppleSiliconPkg/AppleSiliconPkg.dec
+  MacBookPro2026Pkg/MacBookPro2026Pkg.dec

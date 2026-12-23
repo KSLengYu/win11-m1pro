@@ -1,0 +1,251 @@
+/* SPDX-License-Identifier: MIT AND GPL-2.0-only */
+
+#ifndef __FIRMWARE_H__
+#define __FIRMWARE_H__
+
+#include "types.h"
+
+/* macOS */
+enum fw_version {
+    V_UNKNOWN = 0,
+    V11_0B1,
+    V11_0B3,
+    V11_0B4,
+    V11_0B5,
+    V11_0B6,
+    V11_0B7,
+    V11_0B9,
+    V11_0B10,
+    V11_0,
+    V11_0_1,
+    V11_1B1,
+    V11_1,
+    V11_2B1,
+    V11_2B2,
+    V11_2,
+    V11_3B1,
+    V11_3B2,
+    V11_3B3,
+    V11_3B4,
+    V11_3,
+    V11_4B1,
+    V11_4B2,
+    V11_4,
+    V11_5B3,
+    V11_5B4,
+    V11_5,
+    V12_0B1,
+    V12_0B2,
+    V12_0B3,
+    V12_0B4,
+    V12_0B5,
+    V12_0B6,
+    V12_0B7,
+    V12_0B8,
+    V12_0B9,
+    V12_0B10,
+    V12_0,
+    V12_0_1RC1,
+    V12_0_1,
+    V12_1B1,
+    V12_1B2,
+    V12_1B3,
+    V12_1,
+    V12_2B1,
+    V12_2B2,
+    V12_2,
+    V12_3B1,
+    V12_3B2,
+    V12_3B3,
+    V12_3,
+    V12_3_1,
+    V12_4B1,
+    V12_4B2,
+    V12_4B3,
+    V12_4B4,
+    V12_4,
+    V12_5B1,
+    V12_5B2,
+    V12_5B3,
+    V12_5B4,
+    V12_5,
+    // V12_6,
+    V12_6_8,
+    V12_7_1,
+    V13_0B1,
+    V13_0B2,
+    V13_0B3,
+    V13_0B4,
+    V13_0B5,
+    V13_0B6,
+    V13_0B7,
+    V13_0B8,
+    V13_0B9,
+    V13_0B10,
+    V13_0,
+    V13_1B1,
+    V13_1B2,
+    V13_1,
+    V13_2B1,
+    V13_2B2,
+    V13_2,
+    V13_3B1,
+    V13_3B2,
+    V13_3B3,
+    V13_3,
+    V13_4B1,
+    V13_4B2,
+    V13_4B3,
+    V13_4,
+    V13_4_1,
+    V13_5B1,
+    V13_5B2,
+    V13_5B3,
+    V13_5B4,
+    V13_5B5,
+    V13_5,
+    V13_6_1,
+    V14_0B1,
+    V14_0B2,
+    V14_0B3,
+    V14_0B4,
+    V14_0B5,
+    V14_0,
+    V14_1B1,
+    V14_1B2,
+    V14_1B3,
+    V14_1,
+    V14_2B1,
+    V14_2B2,
+    V14_2B3,
+    V14_2,
+    V14_3B1,
+    V14_3B2,
+    V14_3,
+    V14_4B1,
+    V14_4B2,
+    V14_4B3,
+    V14_4B4,
+    V14_4,
+    V14_5B1,
+    V14_5B2,
+    V14_5B3,
+    V14_5,
+    V14_6B1,
+    V14_6,
+    V14_7,
+    V14_8_3, // Same iBoot string as V14_7; only selected by firmware_gfx_version()
+    V15_0B1,
+    V15_0B2,
+    V15_0B3,
+    V15_0B4,
+    V15_0B5,
+    V15_0,
+    V15_1B1,
+    V15_1B2,
+    V15_1B4,
+    V15_1B5,
+    V15_1B6,
+    V15_1,
+    V15_2B1,
+    V15_2B2,
+    V15_2B3,
+    V15_2B4,
+    V15_2,
+    V15_3B1,
+    V15_3B2,
+    V15_3,
+    V15_3_1,
+    V15_4B1,
+    V15_4B2,
+    V15_4B3,
+    V15_4,
+    V15_5B1,
+    V15_5B2,
+    V15_5B3,
+    V15_5,
+    V15_6B1,
+    V15_6B2,
+    V15_6B3,
+    V15_6,
+    V26_0B1,
+    V26_0B2,
+    V26_0B3,
+    V26_0B4,
+    V26_0B5,
+    V26_0,
+    V26_1B1,
+    V26_1B2,
+    V26_1B3,
+    V26_1,
+    V26_2B1,
+    V26_2B2,
+    V26_2,
+    V26_3B1,
+    V26_3B2,
+    V26_3,
+    V26_4,
+    V26_5,
+    V26_5_2,
+    V26_6,
+    V26_6_2,
+    V26_7,
+    V26_7_1,
+    V27_0,
+    V27_2,
+    V27_3B,
+    V27_3,
+    NUM_FW_VERSIONS,
+};
+
+#define FW_MIN V_UNKNOWN
+#define FW_MAX V_UNKNOWN
+
+#define OS_VER_COMP    4
+#define IBOOT_VER_COMP 5
+
+struct fw_version_info {
+    enum fw_version version;
+    char string[16];
+    u32 num[OS_VER_COMP];
+    u8 num_length;
+    char iboot[31];
+};
+
+extern struct fw_version_info os_firmware;
+extern struct fw_version_info system_firmware;
+extern const struct fw_version_info fw_versions[NUM_FW_VERSIONS];
+
+int firmware_init(void);
+int firmware_set_fdt(void *fdt, int node, const char *prop, const struct fw_version_info *ver);
+bool firmware_iboot_in_range(u32 min[IBOOT_VER_COMP], u32 max[IBOOT_VER_COMP],
+                             u32 this[IBOOT_VER_COMP]);
+bool firmware_sfw_in_range(enum fw_version lower_bound, enum fw_version upper_bound);
+/* The release whose coprocessor firmware the OS iBoot loads (see firmware.c). */
+enum fw_version firmware_os_components(void);
+void firmware_parse_version(const char *s, u32 *out);
+/*
+ * GPU firmware ABI of the image loaded in gfx-asc, or NULL if it is not positively identified as
+ * a known image of the SoC `chip`
+ */
+const struct fw_version_info *firmware_gfx_version(u32 chip);
+/*
+ * The same, but with `experimental` also accepting the images listed as experimental: their ABI is
+ * taken to be that of the version they are listed with, without having been validated
+ */
+const struct fw_version_info *firmware_gfx_version_ex(u32 chip, bool experimental);
+
+/* Diagnostic identity only. A valid header does not establish a supported GPU ABI. */
+struct gfx_fw_image_info {
+    u8 uuid[16];
+    u32 rtkit_version_offset;
+    u32 patchbay_offset;
+    u32 patchbay_size;
+    u32 text_size;
+};
+bool firmware_gfx_image_info(struct gfx_fw_image_info *out);
+/* The same for a 27.2 image, which has its header elsewhere in __TEXT */
+bool firmware_gfx_image_info_27(struct gfx_fw_image_info *out);
+bool firmware_gfx_rtkit_version(char out[64]);
+
+#endif

@@ -1,0 +1,4059 @@
+/* SPDX-License-Identifier: MIT */
+
+#include "hv.h"
+#include "adt.h"
+#include "aic.h"
+#include "assert.h"
+#include "cpu_regs.h"
+#include "cpufreq.h"
+#include "ctxr_exec.h"
+#include "dapf.h"
+#include "display.h"
+#include "exception.h"
+#include "fb.h"
+#include "fb_capture.h"
+#include "firmware.h"
+#include "guest_diag.h"
+#include "gxf.h"
+#include "heapblock.h"
+#include "hv_ahci_nvme.h"
+#include "ahci_model.h"
+#include "hv_aic_alias.h"
+#include "hv_ctxr.h"
+#include "hv_fatal.h"
+#include "hv_audio_j813.h"
+#include "hv_sep_j804.h"
+#include "hv_borealis_j804.h"
+#include "hv_sdxc_j804.h"
+#include "hv_pmp_j804.h"
+#include "hv_cppc.h"
+#include "hv_logstrip.h"
+#include "hv_platform.h"
+#include "hv_sw_vel2.h"
+#include "hv_power.h"
+#include "hv_scanout.h"
+#include "hv_secboot.h"
+#include "kboot_gpu_handoff.h"
+#include "windows_gpu_fw.h"
+#include "malloc.h"
+#include "mcc.h"
+#include "memory.h"
+#include "mtp_handoff.h"
+#include "nvme.h"
+#include "pcie.h"
+#include "pmgr.h"
+#include "pmu_counter.h"
+#include "serial_capture.h"
+#include "smc.h"
+#include "smp.h"
+#include "string.h"
+#include "tick_deadline.h"
+#include "tps6598x.h"
+#include "usb.h"
+#include "utils.h"
+#include "wdt.h"
+#include "xnuboot.h"
+
+/* hv_vuart.c: guest serial bytes the secondary CDC could not take (the G5b status block). */
+extern u64 vuart_tx_overruns;
+
+#define HV_SLOW_TICK_RATE         1
+/*
+ * How often a CPU parked in the EL2 guest-WFI wait re-checks for work.
+ *
+ * This exists because holding the guest's WFI at EL2 (T8142 has no writable
+ * CYC_OVRD, so the wait cannot be left to the guest) changes what can wake the
+ * core.  At EL1 a *virtual* interrupt ends a WFI; at EL2 it does not, and the
+ * only thing left is a physical one -- which for an idle secondary means its
+ * own tick, at HV_SLOW_TICK_RATE.  One hertz.
+ *
+ * Windows drives its scheduler off a 64 Hz timer, so every timed wait in the
+ * guest was being stretched by up to a second.  Measured: idle cores waking
+ * ~5.5 times a second, and WinPE progressing at 90 syscalls a second when the
+ * same boot had earlier averaged 2200.  It booted, just far too slowly to
+ * finish.
+ *
+ * 1 kHz puts the wakeup floor an order of magnitude below anything Windows asks
+ * for.  The cost is bounded and small: this wait is entered from the `handled`
+ * fast path in hv_exc_sync(), which does not take the big hypervisor lock, so
+ * nine idle cores re-checking at 1 kHz contend with nothing.
+ */
+#define HV_WFI_WAKE_RATE 250
+
+/*
+ * The same bound while the guest is in a Modern Standby epoch (HV_STANDBY_CTL_ENTER).  Only
+ * advertised where a guest timer or device interrupt is a physical FIQ/IRQ that ends the EL2 wait
+ * by itself (hv_standby_wake_supported()), so this wake paces only the idle-path polling: the MTP
+ * mailbox and keyboard (hv_windows_mtp_poll(), hv_input_idle_poll()) and the shadow FB band.  At
+ * 25 Hz a key or touchpad event still reaches the guest within 40 ms.
+ */
+#define HV_STANDBY_WFI_WAKE_RATE           25
+#define HV_STANDBY_SECONDARY_WFI_WAKE_RATE 1
+
+DECLARE_SPINLOCK(bhl);
+
+void hv_enter_guest(u64 x0, u64 x1, u64 x2, u64 x3, void *entry);
+void hv_exit_guest(void) __attribute__((noreturn));
+
+extern char _hv_vectors_start[0];
+
+u64 hv_tick_interval;
+u64 hv_secondary_tick_interval;
+u64 hv_wfi_wake_interval; /* written under hv_standby_lock at run time; read it atomically */
+static DECLARE_SPINLOCK(hv_standby_lock);
+static u32 hv_standby_active;
+static u32 hv_standby_entries;
+static u32 hv_standby_clients;
+static u64 hv_standby_saved_tick_interval;
+static bool hv_standby_tick_lowered;
+
+/* A WFI wake uses CNTHP too, but must not reset or impersonate its periodic deadline. */
+static struct hv_tick_deadline hv_periodic_deadlines[MAX_CPUS];
+
+int hv_pinned_cpu;
+int hv_want_cpu;
+
+/*
+ * SError A/B (windows-m6/SERROR-INVESTIGATION.md).  Every T8152 SError so far (one at EL2,
+ * three forwarded from the guest) was on the boot CPU, which is also the only CPU that runs
+ * hv_tick() (the converter band, the CDC proxy link, the vUART, the tick's guest walks).
+ * hv_tick_cpu_req moves that work to another CPU while that CPU is in the guest, so the next
+ * SErrors say whether they follow the tick or stay on the boot CPU.  Unlike hv_pin_cpu() it
+ * does not restrict which CPU may enter the proxy (hv_exc_proxy() is unchanged: any CPU's
+ * exception still reaches the host), and hv_start() does not reset it.  -1, the default, is
+ * the boot CPU: the carrier then behaves as before.
+ */
+static int hv_tick_cpu_req = -1;
+static int hv_tick_cpu_last = -1; /* under bhl: the CPU of the last hv_tick() */
+
+static bool hv_has_ecv;
+static bool hv_should_exit[MAX_CPUS];
+bool hv_started_cpus[MAX_CPUS];
+u64 hv_cpus_in_guest;
+
+/* The common clock uses the qualified T8142 alias in architectural timer
+ * units, including the epoch used by the physical timer comparators. */
+u64 hv_host_counter(void)
+{
+    return get_ticks();
+}
+
+/*
+ * Set for the duration of hv_rendezvous().  hv_cpus_in_guest is cleared ONLY by
+ * hv_exc_entry(), and hv_exc_sync()'s fast path -- the one that handles an
+ * Apple IMPDEF MSR trap and returns straight to the guest -- deliberately skips
+ * it.  A CPU taking those traps back to back therefore stays marked "in guest"
+ * no matter how many it services, and a rendezvous requested by any other core
+ * can never complete.  Measured on the J414s: CPU 0 runs the pure-AIC software
+ * timer reflection, its breadcrumbs read `Sa#sSa#s` (two full fast-path turns,
+ * no slow-path entry) while every other CPU ends in `F`, and the HV panics with
+ * "Failed to rendezvous, missing CPUs: 0x1".  The fast path consults this flag
+ * so it can take the slow round trip exactly when one is outstanding.
+ */
+u64 hv_rendezvous_pending;
+u64 hv_pmccntr_fastpath_enabled;
+u64 hv_saved_sp[MAX_CPUS];
+
+struct hv_secondary_info_t {
+    uint64_t hcr;
+    uint64_t hacr;
+    uint64_t vtcr, vttbr;
+    uint64_t mdcr;
+    uint64_t mdscr;
+    uint64_t amx_ctl;
+    uint64_t apvmkeylo, apvmkeyhi, apsts;
+    uint64_t actlr_el2;
+    uint64_t actlr_el1;
+    uint64_t cnthctl;
+    uint64_t sprr_config;
+    uint64_t gxf_config;
+    uint64_t agt_cnt_rdir_el1;
+    uint64_t agt_cnt_rdir_el12;
+};
+
+static struct hv_secondary_info_t hv_secondary_info;
+static u64 hv_secondary_regs[MAX_CPUS][4];
+
+/*
+ * Windows ARM64 owns x18 as its KPCR alias while Apple's host ABI reserves x18.
+ * m1n1's exception assembly therefore preserves the guest register verbatim.
+ * The remaining Apple-specific requirement is the CPU retention policy: mode 2
+ * is the clock-gate-only WFI mode, and CYC_OVRD_DISABLE_WFI_RET must be clear.
+ * That bit survives some secondary stop/start chains and, when set, hardware can
+ * return from WFI with most of the guest register file lost. Enforce both parts
+ * of the policy on every CPU before Windows runs.
+ */
+static void hv_configure_guest_wfi_mode(void)
+{
+    if (!cpu_features->apple_sysregs_unlocked)
+        return;
+
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+    const u64 mode = 2;
+#else
+    const u64 mode = 0;
+#endif
+    reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK | CYC_OVRD_DISABLE_WFI_RET,
+             CYC_OVRD_WFI_MODE(mode));
+    sysop("isb");
+
+    u64 value = mrs(SYS_IMP_APL_CYC_OVRD);
+    printf("HV: guest WFI mode %lu retention %s on CPU %d (CYC_OVRD=0x%lx)\n",
+           FIELD_GET(CYC_OVRD_WFI_MODE_MASK, value),
+           value & CYC_OVRD_DISABLE_WFI_RET ? "disabled" : "enabled", smp_id(), value);
+}
+
+static void hv_enable_trap_smc(void)
+{
+    if (!cpu_features->apple_sysregs_unlocked)
+        return;
+    if (chip_id == T8103) {
+        if (is_ecore())
+            reg_set(SYS_IMP_APL_EHID20, EHID20_TRAP_SMC);
+        else
+            reg_set(SYS_IMP_APL_HID1, HID1_TRAP_SMC);
+        sysop("isb");
+    }
+}
+
+static bool hv_shutdown_failed;
+static bool hv_windows_initialized;
+static bool hv_windows_ready;
+static bool hv_windows_entered;
+static int hv_windows_exit_reason;
+bool hv_setup_pending[MAX_CPUS];
+u64 hv_windows_flags;
+/* Explicit J813 E boot state; 0 keeps the firmware handoff state untouched. */
+static u32 hv_windows_ecpu_state;
+static u32 hv_windows_ecpu_khz;
+static bool hv_windows_ecpu_attempted;
+
+/*
+ * Cross-CPU kicks.  The carrier was written for SoCs whose cpu_features
+ * advertise Apple Fast IPIs.  T8152's features_m6 does not (not yet qualified
+ * for aura, Phase 3 measurement (c)), and aura's smp_send_ipi() there is only
+ * SEV, which does not interrupt a CPU that is running a guest.  So on T8152:
+ *
+ *  - by default the carrier polls: every guest CPU has a 1 kHz EL2 tick
+ *    (hv_secondary_tick_interval, set in hv_init()) and the guest-WFI wait
+ *    already wakes at HV_WFI_WAKE_RATE; each FIQ drains queued guest IPIs
+ *    and vSGIs (hv_exc_fiq()).  IPI latency is at most about 1 ms;
+ *  - with HV_WINDOWS_T8152_FAST_IPI (the launcher sets it only once (c)
+ *    passed), the carrier sends real Fast IPIs itself.  cpu_features is left
+ *    alone, so aura's own exception.c PMCR0 paths do not change.
+ */
+static bool hv_t8152_fast_ipi;
+static bool hv_t8152_wfi;
+
+/*
+ * Carrier idle (trapped guest WFI, PSCI CPU_SUSPEND) never runs a real WFI at
+ * EL2 on T8152: cpu_wfi_stateless() busy-polls for a pending interrupt instead
+ * (as M1 did).  Phase 3 measurement (a) found WFI_WIPES (a timer-woken WFI
+ * clears GPRs, NZCV and SIMD on every core type), so hv_windows_configure()
+ * refuses HV_WINDOWS_T8152_WFI and this stays false.  The other WFI sites do
+ * not apply on T8152: aura's dispatch loop is WFE-only there (smp.c wfe_mode,
+ * smp_set_wfe_mode() cannot clear it), and a guest WFI always traps (TWI).
+ */
+bool hv_t8152_native_wfi(void)
+{
+    return hv_t8152_wfi;
+}
+
+/*
+ * The guest's ACTLR_EL1, read and written from EL2. T8152 uses only the architectural
+ * ACTLR_EL12 (hv_t8152_guest_actlr_*): there a write to the implementation-defined alias
+ * is UNDEFINED at EL2 on every core type (Phase 3 measurement (h)). Other chips keep the
+ * per-part choice they always had.
+ */
+u64 hv_guest_actlr_read(void)
+{
+    if (hv_soc_caps_get()->force_arch_actlr_el12)
+        return hv_t8152_guest_actlr_read();
+    if (cpu_features->actlr_el2)
+        return mrs(SYS_ACTLR_EL12);
+    return mrs(SYS_IMP_APL_ACTLR_EL12);
+}
+
+void hv_guest_actlr_write(u64 value)
+{
+    if (hv_soc_caps_get()->force_arch_actlr_el12) {
+        hv_t8152_guest_actlr_write(value);
+        return;
+    }
+    if (cpu_features->actlr_el2)
+        msr(SYS_ACTLR_EL12, value);
+    else
+        msr(SYS_IMP_APL_ACTLR_EL12, value);
+}
+
+/*
+ * The software GIC CPU interface (trapped ICC_* accesses, no list registers).
+ * T8142 uses its own model (hv_handle_t8142_gic_cpuif).  T8152 always uses
+ * one: Phase 3 measurement (f) found ICC_IAR1_EL1 and ICC_IGRPEN1_EL1 UNDEFINED
+ * at EL1 in the carrier's own configuration and every ICC_* access but
+ * ICC_SRE_EL1 trapping to EL2 under trap-all, on every core type, so the
+ * hardware CPU interface path ("carrier") is not an option there
+ * (hv_t8152_gic_claim in hv_exc.c).  hv_windows_configure() refuses a T8152
+ * configuration that does not ask for it, so an older launcher cannot believe
+ * it chose otherwise.
+ */
+bool hv_soft_gic_cpuif(void)
+{
+    return hv_soc_caps_get()->soft_gic_cpuif;
+}
+
+bool hv_fast_ipi(void)
+{
+    return cpu_features->fast_ipi || hv_t8152_fast_ipi;
+}
+
+void hv_kick_cpu(int cpu)
+{
+    if (hv_soc_caps_get()->allows_no_fast_ipi && hv_t8152_fast_ipi && cpu >= 0 && cpu < MAX_CPUS) {
+        u64 mpidr = smp_get_mpidr(cpu);
+        sysop("dsb sy");
+        msr(SYS_IMP_APL_IPI_RR_GLOBAL_EL1, (mpidr & 0xff) | ((mpidr & 0xff00) << 8));
+        return;
+    }
+    smp_send_ipi(cpu);
+}
+
+/*
+ * Carrier resets (HV panic, unhandled guest exception, watchdog bark) name
+ * their reason here and end in flush_and_reboot(), which under AURA_WINDOWS
+ * is the personality's single reset path: the generic panic(), assert and
+ * unhandled-EL2-exception paths reach it too.  A watchdog (WD1) reset must
+ * never follow writes that NVMe has not committed, so:
+ *
+ *  - on T8152 the stage-2 denylist keeps ANS and SART out of the guest;
+ *  - where the guest does own ANS (J514s and J613 map all of /arm-io, hv_soc_caps
+ *    guest_owns_ans), flush_and_reboot() shuts that controller down through
+ *    CC.SHN once the guest has been entered (hv_guest_nvme_reset_close());
+ *    other boards that map all of /arm-io do not set the flag yet;
+ *  - flush_and_reboot() shuts aura's own NVMe session, if any, down first;
+ *  - if that fails, or it is re-entered, the CPU parks instead.  A park
+ *    loses nothing that a reset would not; it needs a power-button hold.
+ *
+ * PSCI SYSTEM_RESET does not come here: it returns 2 to the host proxy
+ * (hv_windows_system_exit()), whose launcher then runs nvme_shutdown and
+ * reboot (proxyclient/aura/windows.py windows_system_reset()).
+ */
+void hv_safe_reset(const char *why)
+{
+    if (hv_standalone_mu_active()) {
+        hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
+        fb_set_active(true);
+        printf("\nHV: SAFE RESET on cpu%d: %s\n", smp_id(), why);
+        printf("HV:   EL2  ELR=0x%lx ESR=0x%lx FAR=0x%lx\n",
+               mrs(ELR_EL2), mrs(ESR_EL2), mrs(FAR_EL2));
+        printf("HV:   EL12 ELR=0x%lx ESR=0x%lx FAR=0x%lx\n",
+               mrs(ELR_EL12), mrs(ESR_EL12), mrs(FAR_EL12));
+        if (cpu_features->apple_sysregs_unlocked) {
+            printf("HV:   L2C_ERR_STS=0x%lx ADR=0x%lx INF=0x%lx\n",
+                   mrs(SYS_IMP_APL_L2C_ERR_STS), mrs(SYS_IMP_APL_L2C_ERR_ADR),
+                   mrs(SYS_IMP_APL_L2C_ERR_INF));
+        }
+        printf("HV: pausing 10s before reset...\n");
+        iodev_console_flush();
+        mdelay(10000);
+    } else {
+        printf("HV: reset requested: %s (NVMe shutdown first, else park)\n", why);
+    }
+    flush_and_reboot();
+}
+
+static bool hv_windows_soft_gic_auto;
+
+int hv_windows_configure(u64 flags)
+{
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+
+    if (hv_windows_initialized ||
+        ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && !(flags & HV_WINDOWS_CPUFREQ)) ||
+        flags & ~(HV_WINDOWS_GUEST_COMPAT | HV_WINDOWS_FB_SHADOW | HV_WINDOWS_SERIAL_CAPTURE |
+                  HV_WINDOWS_SERIAL_CDC | HV_WINDOWS_MTP | HV_WINDOWS_CPUFREQ | HV_WINDOWS_TSO |
+                  HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL |
+                  HV_WINDOWS_T8152_FAST_IPI | HV_WINDOWS_T8152_SOFT_GIC | HV_WINDOWS_T8152_WFI |
+                  HV_WINDOWS_T8152_AHCI |
+                  HV_WINDOWS_T8152_USB | HV_WINDOWS_T8152_INPUT | HV_WINDOWS_T8152_SCANOUT))
+        return -1;
+    if ((flags & (HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL)) && !caps->supports_nv2)
+        return -1;
+    bool soft_gic_auto = false;
+    if ((flags & HV_WINDOWS_NESTED_EL2) && !(flags & HV_WINDOWS_SOFT_GIC_TRAPALL)) {
+        flags |= HV_WINDOWS_SOFT_GIC_TRAPALL;
+        soft_gic_auto = true;
+    }
+    if ((flags & (HV_WINDOWS_T8152_FAST_IPI | HV_WINDOWS_T8152_SOFT_GIC | HV_WINDOWS_T8152_WFI |
+                  HV_WINDOWS_T8152_AHCI | HV_WINDOWS_T8152_USB | HV_WINDOWS_T8152_INPUT |
+                  HV_WINDOWS_T8152_SCANOUT)) &&
+        !caps->supports_t8152_vdevs)
+        return -1;
+    /* D1: the AHCI disk's SPI is delivered only by the software GIC CPU interface. */
+    if ((flags & HV_WINDOWS_T8152_AHCI) && !(flags & HV_WINDOWS_T8152_SOFT_GIC))
+        return -1;
+    /* D4: the USB line too, and only on boards with the T8152 USB vdev table. */
+    if ((flags & HV_WINDOWS_T8152_USB) &&
+        (!(flags & HV_WINDOWS_T8152_SOFT_GIC) || !caps->supports_j804_board_vdevs))
+        return -1;
+    /* I0: the input SPI too, board-scoped. */
+    if ((flags & HV_WINDOWS_T8152_INPUT) &&
+        (!(flags & HV_WINDOWS_T8152_SOFT_GIC) || !caps->supports_j804_board_vdevs))
+        return -1;
+    /* G6-S: its SPI needs the software GIC, its frames the BGRA shadow; board-scoped. */
+    if ((flags & HV_WINDOWS_T8152_SCANOUT) &&
+        (!(flags & HV_WINDOWS_T8152_SOFT_GIC) || !(flags & HV_WINDOWS_FB_SHADOW) ||
+         !caps->supports_j804_board_vdevs))
+        return -1;
+    if (caps->supports_t8152_vdevs && !(flags & HV_WINDOWS_T8152_SOFT_GIC)) {
+        printf("HV: %s: the hardware GIC CPU interface path is refused (measurement (f): "
+               "GIC_CPUIF_UNDEF); use --windows-gic-cpuif software\n",
+               caps->name);
+        return -1;
+    }
+    if (flags & HV_WINDOWS_T8152_WFI) {
+        /*
+         * Measurement (a) on J804: a timer-woken WFI clears the GPRs, NZCV and the SIMD
+         * registers on E, P and M cores (WFI_WIPES).  cpu_wfi_stateless() saves only
+         * x18-x30 around it, and the guest's SIMD/FP registers are live in hardware while
+         * the carrier waits, so this mode would corrupt the guest.  Idle polls instead.
+         */
+        printf("HV: %s: real WFI at EL2 refused: WFI does not preserve state on %s "
+               "(measurement (a): WFI_WIPES); use --windows-wfi poll\n",
+               caps->name, caps->name);
+        return -1;
+    }
+    if ((flags & HV_WINDOWS_SERIAL_CDC) &&
+        ((flags & HV_WINDOWS_SERIAL_CAPTURE) || uartproxy_iodev < IODEV_USB0 ||
+         uartproxy_iodev >= IODEV_USB0 + USB_IODEV_COUNT))
+        return -1;
+    if ((flags & HV_WINDOWS_GUEST_COMPAT) && !hv_absent_pmuv3())
+        return -1;
+    if ((flags & HV_WINDOWS_CPUFREQ) && !caps->supports_cpufreq_hvc)
+        return -1;
+    if ((flags & HV_WINDOWS_MTP) && !caps->supports_mtp_handoff)
+        return -1;
+    if ((flags & HV_WINDOWS_SERIAL_CAPTURE) && !hv_windows_serial_available())
+        return -1;
+    hv_windows_flags = flags;
+    hv_windows_soft_gic_auto = soft_gic_auto;
+    hv_t8152_fast_ipi = flags & HV_WINDOWS_T8152_FAST_IPI;
+    hv_t8152_wfi = flags & HV_WINDOWS_T8152_WFI;
+    if (flags & HV_WINDOWS_T8152_AHCI)
+        hv_ahci_enable();
+    if (flags & HV_WINDOWS_T8152_USB)
+        hv_usb_enable();
+    if (flags & HV_WINDOWS_T8152_INPUT)
+        hv_input_enable();
+    if (flags & HV_WINDOWS_T8152_SCANOUT)
+        hv_scanout_enable();
+    return 0;
+}
+
+int hv_windows_configure_ecpu(u64 state, u64 khz)
+{
+    /* One request per resident, before initialization, bound to the ADT table entry. */
+    if (hv_windows_initialized || hv_windows_ecpu_state ||
+        !hv_soc_caps_get()->supports_t8142_ecpu_cfg ||
+        state > 31 || !khz || khz != cpufreq_t8142_ecpu_khz(state))
+        return -1;
+    hv_windows_ecpu_state = state;
+    hv_windows_ecpu_khz = khz;
+    return 0;
+}
+
+/*
+ * T8142 and T8152 both lack the architectural PMUv3 register bank.  An EL1 access is an
+ * undefined instruction taken straight to EL1 (ESR_EL1 0x02000000): MDCR_EL2.TPM never sees
+ * it.  Measured on T8152 in M3 run 1 (2026-11-16): bootmgr's "mrs x9, PMCCNTR_EL0" (0xd53b9d09)
+ * faulted that way (ESR_EL1 0x02000000) with MDCR_EL2 0x60 set.  Everything that recovers those accesses keys on
+ * this, so the two chips cannot drift apart.
+ */
+bool hv_absent_pmuv3(void)
+{
+    return hv_soc_caps_get()->absent_pmuv3;
+}
+
+bool hv_windows_guest_compat_enabled(void)
+{
+    return (hv_windows_flags & HV_WINDOWS_GUEST_COMPAT) != 0;
+}
+
+bool hv_windows_serial_capture_enabled(void)
+{
+    return (hv_windows_flags & HV_WINDOWS_SERIAL_CAPTURE) != 0;
+}
+
+bool hv_windows_serial_cdc_enabled(void)
+{
+    return (hv_windows_flags & HV_WINDOWS_SERIAL_CDC) != 0;
+}
+
+bool hv_windows_mtp_enabled(void)
+{
+    return (hv_windows_flags & HV_WINDOWS_MTP) != 0;
+}
+
+bool hv_windows_cpufreq_owned(void)
+{
+    // Configuration cannot be changed after initialization. Keep ownership
+    // through debug pauses and terminal drain; a fresh resident releases it.
+    // An explicit E boot state closes host requests too, so nothing undoes it.
+    return (hv_windows_flags & HV_WINDOWS_CPUFREQ) != 0 || hv_windows_ecpu_state != 0;
+}
+
+bool hv_windows_tso_enabled(void)
+{
+    return (hv_windows_flags & HV_WINDOWS_TSO) != 0;
+}
+
+bool hv_windows_nested_el2_enabled(void)
+{
+    return (hv_windows_flags & HV_WINDOWS_NESTED_EL2) != 0;
+}
+
+void hv_windows_disable_nested_el2(void)
+{
+    hv_windows_flags &= ~(HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL);
+    hv_windows_soft_gic_auto = false;
+
+    /*
+     * On T6031/T6034, FEAT_NV2 GICv2m arms apcie0 PORT_T602X_MSIADDR (+0x16c) to
+     * 0xfffff040 (GICv2m MSI_SETSPI_NS). When AuroraBios disarms Virtualization
+     * back to bare-metal EL1, restore 0xfffff000 so HalExtAppleInterruptController's
+     * native AIC3 V2m bank receives PCIe MSIs (MSIMAP[0..31] is already populated).
+     */
+    if ((chip_id == T6030 || chip_id == T6031 || chip_id == T6034) && adt) {
+        const char *apcie_path = (chip_id == T6030) ? "/arm-io/apcie" : "/arm-io/apcie0";
+        const int port_reg_idx[2] = {
+            (chip_id == T6030) ? 7 : 8,
+            (chip_id == T6030) ? 11 : 13,
+        };
+        int path[8];
+        if (adt_path_offset_trace(adt, apcie_path, path) >= 0) {
+            for (int i = 0; i < 2; i++) {
+                u64 pbase = 0, psize = 0;
+                if (adt_get_reg(adt, path, "reg", port_reg_idx[i], &pbase, &psize) == 0 &&
+                    psize >= 0x200 && (read32(pbase + 0x124) & 1u) != 0 &&
+                    read32(pbase + 0x16c) == 0xfffff040u) {
+                    write32(pbase + 0x16c, 0xfffff000u);
+                    printf("HV: restored %s port%d MSIADDR to 0xfffff000 for EL1 AIC3\n",
+                           apcie_path, i);
+                }
+            }
+        }
+    } else if (chip_id == T8103) {
+        u64 port0 = 0x681000000ULL;
+        if ((read32(port0 + 0x124) & 1u) != 0 && read32(port0 + 0x168) == 0xfffff040u) {
+            write32(port0 + 0x168, 0xfffff000u);
+            printf("HV: restored T8103 apcie0 port0 MSIADDR to 0xfffff000 for EL1 AIC1\n");
+        }
+        hv_vgic3_set_it_lines(20u);
+    }
+}
+
+void hv_refresh_pmccntr_fastpath(void)
+{
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+    __atomic_store_n(&hv_pmccntr_fastpath_enabled,
+                     (caps->supports_sysreg_fastpath && cpu_features->apple_sysregs_unlocked &&
+                      !hv_nv2_cpu_armed())
+                         ? 1
+                         : 0,
+                     __ATOMIC_RELEASE);
+}
+
+bool hv_windows_soft_gic_trapall_enabled(void)
+{
+    return (hv_windows_flags & HV_WINDOWS_SOFT_GIC_TRAPALL) != 0;
+}
+
+bool hv_windows_guest_entered(void)
+{
+    return hv_windows_entered;
+}
+
+static bool hv_windows_hib_requested;
+
+bool hv_guest_nvme_reset_close(void)
+{
+    /*
+     * Before guest entry the guest has written nothing: an early carrier failure resets.  Any
+     * non-T8152 M-series guest drives ANS itself, and a winhib=1 boot asks for the shutdown:
+     * hibernation ends in SYSTEM_OFF right after the image is written, and that image must reach
+     * the media.
+     */
+    bool owns = hv_soc_caps_get()->guest_owns_ans || (chip_id != T8152 && hv_windows_hib_requested);
+    if (!owns || !hv_windows_entered)
+        return true;
+    return nvme_guest_controller_shutdown();
+}
+
+bool hv_windows_can_prepare_device(void)
+{
+    return hv_windows_ready && !hv_windows_entered && !hv_shutdown_failed;
+}
+
+void hv_windows_quarantine(void)
+{
+    hv_windows_ready = false;
+    printf("HV: device handoff failed; reload Aura before guest entry\n");
+}
+
+static int hv_join_cpus(void)
+{
+    int ret = 0;
+    spin_lock(&bhl);
+    for (int i = 0; i < MAX_CPUS; i++)
+        __atomic_store_n(&hv_should_exit[i], true, __ATOMIC_RELEASE);
+    spin_unlock(&bhl);
+
+    if (hv_wdt_stop()) {
+        printf("HV: watchdog CPU did not stop; returning to proxy\n");
+        ret = -1;
+    }
+
+    /* Single overall 30 s budget across all secondary CPUs (not 30 s * CPUs). */
+    u64 deadline = timeout_calculate(30 * USEC_PER_SEC);
+    u64 freq = mrs(CNTFRQ_EL0);
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (i == boot_cpu_idx)
+            continue;
+        spin_lock(&bhl);
+        bool started = hv_started_cpus[i] || hv_setup_pending[i];
+        spin_unlock(&bhl);
+        if (!started)
+            continue;
+        printf("HV: Waiting for CPU %d to exit\n", i);
+#ifdef ESP_STAGE2
+        hv_fb_logstrip_refresh();
+#endif
+        /* Kick again (see hv_windows_request_exit()); bounded by the shared 30 s deadline. */
+        hv_kick_cpu(i);
+        u64 now = mrs(CNTPCT_EL0);
+        u32 rem_ms = 1;
+        if (now < deadline && freq) {
+            u64 rem = ((deadline - now) * 1000ULL) / freq;
+            rem_ms = rem > 30000ULL ? 30000U : (rem ? (u32)rem : 1U);
+        }
+        u64 ignored;
+        if (smp_wait_timed(i, &ignored, rem_ms)) {
+            printf("HV: CPU %d did not exit; returning to proxy\n", i);
+            ret = -1;
+        } else {
+            spin_lock(&bhl);
+            hv_started_cpus[i] = false;
+            hv_setup_pending[i] = false;
+            spin_unlock(&bhl);
+        }
+    }
+    hv_shutdown_failed = ret != 0;
+    return ret;
+}
+
+struct hv_ctxr_desc {
+    enum ctxr_range kind;
+    const char *name;
+};
+
+static const struct hv_ctxr_desc hv_ctxr_all[] = {
+    {CTXR_RANGE_A, "CTXR_A"}, {CTXR_RANGE_B, "CTXR_B"}, {CTXR_RANGE_C, "CTXR_C"},
+    {CTXR_RANGE_D, "CTXR_D"}, {CTRR_RANGE_C, "CTRR_C"}, {CTRR_RANGE_D, "CTRR_D"},
+};
+
+static bool hv_ctxr_d_enforced;
+
+/* Runs on a secondary CPU (MMU off) to read its actual CTXR_D_CTL_EL1 state:
+ * iBoot leaves the boot CPU's CTXR_D_CTL_EL1 zero even when secondaries are
+ * confined, and leaves non-zero CTXR_D_LWR/UPR bounds in RAW mode even when
+ * secondary enforcement is off. */
+static u64 hv_secondary_read_ctxr_d_ctl(void)
+{
+    u64 ctl = 0;
+    int before = exc_count;
+    enum exc_guard_t saved = exc_guard;
+
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    ctl = mrs(SYS_IMP_APL_CTXR_D_CTL_EL1);
+    exc_guard = saved;
+    if (exc_count != before)
+        return 0;
+    return ctl;
+}
+
+#define ACTLR_EL1_EnTSO BIT(1)
+
+static void hv_windows_enable_tso(void)
+{
+    if (!hv_windows_tso_enabled())
+        return;
+
+    u64 aidr = mrs(AIDR_EL1);
+    if (!(aidr & AIDR_EL1_TSO)) {
+        printf("HV: TSO requested but AIDR_EL1=0x%lx lacks TSO bit\n", aidr);
+        return;
+    }
+
+    u64 before = hv_guest_actlr_read();
+    u64 target = before | ACTLR_EL1_EnTSO;
+
+    if (target != before) {
+        hv_guest_actlr_write(target);
+        sysop("dsb sy");
+        sysop("isb");
+    }
+
+    u64 after = hv_guest_actlr_read();
+    if (after & ACTLR_EL1_EnTSO) {
+        printf("HV: TSO enabled (AIDR_EL1=0x%lx ACTLR_EL12=0x%lx -> 0x%lx)\n", aidr, before, after);
+    } else {
+        printf("HV: WARNING: TSO bit did not stick (AIDR_EL1=0x%lx ACTLR_EL12=0x%lx -> 0x%lx); "
+               "enroll a kcbz=0 Mach-O Stage 1 to unlock ACTLR_EL1\n",
+               aidr, before, after);
+    }
+}
+
+extern unsigned int psci_num_cores;
+
+u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out)
+{
+    u64 caps = 0;
+    u64 aidr = mrs(AIDR_EL1);
+    u64 actlr = hv_guest_actlr_read();
+    u64 xfer_base = hv_xfer_doorbell_base();
+
+    if (aidr & AIDR_EL1_TSO)
+        caps |= HV_CSM_CTL_CAP_TSO_SUP;
+    if (actlr & ACTLR_EL1_EnTSO)
+        caps |= HV_CSM_CTL_CAP_TSO_ACTIVE;
+    if (hv_nv2_cpu_armed())
+        caps |= HV_CSM_CTL_CAP_NV2_ARMED;
+    if (xfer_base)
+        caps |= HV_CSM_CTL_CAP_XFER_READY;
+
+    if (cpu_count_out)
+        *cpu_count_out = psci_num_cores ? psci_num_cores : 1;
+    if (xfer_base_out)
+        *xfer_base_out = xfer_base;
+    return caps;
+}
+
+static u64 hv_csm_saved_cnthctl;
+static bool hv_csm_cnthctl_saved;
+
+bool hv_csm_set_tso(bool enable, u64 *caps_out)
+{
+    u64 aidr = mrs(AIDR_EL1);
+    bool ok = false;
+
+    if (!enable) {
+        u64 before = hv_guest_actlr_read();
+        u64 target = before & ~ACTLR_EL1_EnTSO;
+        if (target != before) {
+            hv_guest_actlr_write(target);
+            sysop("dsb sy");
+            sysop("isb");
+        }
+        hv_windows_flags &= ~HV_WINDOWS_TSO;
+        hv_secondary_info.actlr_el1 = hv_guest_actlr_read();
+        if (hv_csm_cnthctl_saved) {
+            msr(CNTHCTL_EL2, hv_csm_saved_cnthctl);
+            sysop("isb");
+            hv_secondary_info.cnthctl = hv_csm_saved_cnthctl;
+            hv_csm_cnthctl_saved = false;
+        }
+        ok = (hv_secondary_info.actlr_el1 & ACTLR_EL1_EnTSO) == 0;
+    } else if (aidr & AIDR_EL1_TSO) {
+        u64 before = hv_guest_actlr_read();
+        u64 target = before | ACTLR_EL1_EnTSO;
+        if (target != before) {
+            hv_guest_actlr_write(target);
+            sysop("dsb sy");
+            sysop("isb");
+        }
+        u64 after = hv_guest_actlr_read();
+        hv_secondary_info.actlr_el1 = after;
+        if (after & ACTLR_EL1_EnTSO) {
+            hv_windows_flags |= HV_WINDOWS_TSO;
+            ok = true;
+        }
+        printf("HV CSM: TSO %s (AIDR_EL1=0x%lx ACTLR=0x%lx -> 0x%lx)\n",
+               ok ? "ENABLED" : "FAILED", aidr, before, after);
+    }
+
+    if (caps_out)
+        *caps_out = hv_csm_query_caps(NULL, NULL);
+    return ok;
+}
+
+bool hv_csm_prepare(u64 flags, u64 *caps_out)
+{
+    bool ok = true;
+
+    if ((flags & HV_CSM_CTL_PREP_DISARM_NV2) && hv_nv2_cpu_armed()) {
+        if (!hv_nv2_cpu_disarm())
+            ok = false;
+        hv_secondary_info.hcr = mrs(HCR_EL2);
+    }
+    if (flags & HV_CSM_CTL_PREP_WANT_TSO) {
+        if (!hv_csm_set_tso(true, NULL)) {
+            /* Graceful: still return live caps if silicon lacks TSO or ACTLR is locked. */
+            printf("HV CSM: proceeding without hardware TSO (software barrier fallback)\n");
+        }
+    }
+    /* Untrap CNTPCT_EL0 in EL1 during CSM mode so guest RDTSC/timer reads run in
+     * 1 native cycle with zero EL2 traps (and propagate to secondary P-cores). */
+    u64 cnthctl_before = mrs(CNTHCTL_EL2);
+    if (!hv_csm_cnthctl_saved) {
+        hv_csm_saved_cnthctl = cnthctl_before;
+        hv_csm_cnthctl_saved = true;
+    }
+    if (!(cnthctl_before & CNTHCTL_EL1PCTEN)) {
+        msr(CNTHCTL_EL2, cnthctl_before | CNTHCTL_EL1PCTEN);
+        sysop("isb");
+        u64 cnthctl_after = mrs(CNTHCTL_EL2);
+        hv_secondary_info.cnthctl = cnthctl_after;
+        printf("HV CSM: CNTPCT_EL0 untrapped (CNTHCTL=0x%lx -> 0x%lx)\n",
+               cnthctl_before, cnthctl_after);
+    }
+    if (caps_out)
+        *caps_out = hv_csm_query_caps(NULL, NULL);
+    return ok;
+}
+
+static void hv_windows_log_boot_ctxr(void)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(hv_ctxr_all); i++) {
+        u64 lo = 0, hi = 0;
+        if (!ctxr_range(hv_ctxr_all[i].kind, &lo, &hi))
+            continue;
+        printf("HV: %s bounds [0x%lx, 0x%lx)\n", hv_ctxr_all[i].name, lo, hi);
+    }
+
+    if (hv_soc_caps_get()->log_tso_boot_sysregs) {
+        u64 aidr = mrs(AIDR_EL1);
+        u64 actlr_el2 = mrs(ACTLR_EL2);
+        u64 actlr_el12 = hv_guest_actlr_read();
+        u64 hacr = 0;
+        int before = exc_count;
+        enum exc_guard_t saved = exc_guard;
+        exc_guard = GUARD_MARK | GUARD_SILENT;
+        hacr = mrs(HACR_EL2);
+        exc_guard = saved;
+        if (exc_count == before)
+            printf("HV: chip 0x%x boot sysregs: AIDR_EL1=0x%lx(TSO=%d) ACTLR_EL2=0x%lx "
+                   "ACTLR_EL12=0x%lx(EnTSO=%d) HACR_EL2=0x%lx\n",
+                   chip_id, aidr, (int)!!(aidr & AIDR_EL1_TSO), actlr_el2, actlr_el12,
+                   (int)!!(actlr_el12 & ACTLR_EL1_EnTSO), hacr);
+        else
+            printf("HV: chip 0x%x boot sysregs: AIDR_EL1=0x%lx(TSO=%d) ACTLR_EL2=0x%lx "
+                   "ACTLR_EL12=0x%lx(EnTSO=%d) HACR_EL2=<locked>\n",
+                   chip_id, aidr, (int)!!(aidr & AIDR_EL1_TSO), actlr_el2, actlr_el12,
+                   (int)!!(actlr_el12 & ACTLR_EL1_EnTSO));
+    }
+}
+
+extern char _data_start[], _bss_end[];
+
+/*
+ * Check whether CTRR_D locks EL2 writable data/bss and whether CTXR_D
+ * confinement is active on secondaries (kcbz=0 Mach-O vs RAW Stage 1).
+ *
+ * When CTXR_D covers _base (kcbz=0 Mach-O), check code confinement before
+ * issuing any secondary call so an unpadded Stage 1 fails cleanly without
+ * risking a secondary fault or hang on out-of-window fetches. When CTXR_D
+ * excludes _base (RAW Stage 1, where iBoot leaves [ADT, _base) in CTXR_D),
+ * read CTXR_D_CTL_EL1 on a running secondary and check the active rule bits.
+ */
+static bool hv_windows_check_el2_ctxr(void)
+{
+    u64 ctrr_d_lo = 0, ctrr_d_hi = 0;
+    if (ctxr_range(CTRR_RANGE_D, &ctrr_d_lo, &ctrr_d_hi) &&
+        !hv_ctxr_el2_data_writable((u64)_data_start, (u64)_bss_end, true, ctrr_d_lo, ctrr_d_hi)) {
+        printf("HV: CTRR_D [0x%lx, 0x%lx) covers EL2 writable data/bss [0x%lx, 0x%lx); "
+               "secondary stores will fault -- run 'bputil -nc' in 1TR Recovery and re-enroll\n",
+               ctrr_d_lo, ctrr_d_hi, (u64)_data_start, (u64)_bss_end);
+        return false;
+    }
+
+    u64 ctxr_d_lo = 0, ctxr_d_hi = 0;
+    bool has_ctxr_d = ctxr_range(CTXR_RANGE_D, &ctxr_d_lo, &ctxr_d_hi);
+    hv_ctxr_d_enforced = false;
+
+    if (!has_ctxr_d)
+        return true;
+
+    int probe_cpu = -1;
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu != boot_cpu_idx && smp_is_alive(cpu)) {
+            probe_cpu = cpu;
+            break;
+        }
+    }
+
+    bool base_in_ctxr_d = hv_ctxr_addr_in_range((u64)_base, true, ctxr_d_lo, ctxr_d_hi);
+    if (base_in_ctxr_d) {
+        hv_ctxr_d_enforced = true;
+        if (!hv_ctxr_el2_code_confined((u64)_base, (u64)_rodata_end, true, ctxr_d_lo, ctxr_d_hi)) {
+            printf("HV: EL2 code [0x%lx, 0x%lx) lies outside enforced CTXR_D [0x%lx, 0x%lx); "
+                   "enroll a Stage 1 Mach-O with >=16 MiB __TEXT_EXEC\n",
+                   (u64)_base, (u64)_rodata_end, ctxr_d_lo, ctxr_d_hi);
+            return false;
+        }
+        if (probe_cpu >= 0) {
+            u64 sec_ctl = 0;
+            int rc = smp_call4(probe_cpu, hv_secondary_read_ctxr_d_ctl, 0, 0, 0, 0);
+            if (!rc)
+                rc = smp_wait_timed(probe_cpu, &sec_ctl, 1000);
+            if (!rc)
+                printf("HV: secondary CPU %d CTXR_D_CTL_EL1=0x%lx (enforced)\n", probe_cpu,
+                       sec_ctl);
+            else
+                printf("HV: secondary CPU %d CTXR_D_CTL_EL1 query failed (%d)\n", probe_cpu, rc);
+        }
+        if ((u64)_end > ctxr_d_hi)
+            printf("HV: note: EL2 image data/bss end 0x%lx extends past CTXR_D 0x%lx (code fits)\n",
+                   (u64)_end, ctxr_d_hi);
+        return true;
+    }
+
+    if (probe_cpu < 0)
+        return true;
+
+    u64 sec_ctl = 0;
+    int rc = smp_call4(probe_cpu, hv_secondary_read_ctxr_d_ctl, 0, 0, 0, 0);
+    if (!rc)
+        rc = smp_wait_timed(probe_cpu, &sec_ctl, 1000);
+    if (rc) {
+        printf("HV: secondary CPU %d CTXR_D_CTL_EL1 query failed (%d)\n", probe_cpu, rc);
+        return false;
+    }
+
+    hv_ctxr_d_enforced = hv_ctxr_d_is_enforced((u64)_base, true, ctxr_d_lo, ctxr_d_hi, sec_ctl);
+    printf("HV: secondary CPU %d CTXR_D_CTL_EL1=0x%lx (%s)\n", probe_cpu, sec_ctl,
+           hv_ctxr_d_enforced ? "enforced" : "unconfined");
+
+    if (!hv_ctxr_el2_code_confined((u64)_base, (u64)_rodata_end, hv_ctxr_d_enforced, ctxr_d_lo,
+                                   ctxr_d_hi)) {
+        printf("HV: EL2 code [0x%lx, 0x%lx) lies outside enforced CTXR_D [0x%lx, 0x%lx); "
+               "enroll a Stage 1 Mach-O with >=16 MiB __TEXT_EXEC\n",
+               (u64)_base, (u64)_rodata_end, ctxr_d_lo, ctxr_d_hi);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Verify the Windows EL1/EL0 guest RAM window stays strictly clear of armed
+ * CTRR_C..D (secondary read-only ranges) and, when CTXR_D is enforced, clear
+ * of CTXR_A..D (where EL1/EL0 instruction fetches trap with ESR 0x8200000c).
+ */
+static bool hv_windows_check_guest_ctxr(const struct boot_args *gba)
+{
+    if (!gba || !gba->mem_size || gba->phys_base > UINT64_MAX - gba->mem_size) {
+        printf("HV: invalid guest boot_args RAM bounds\n");
+        return false;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(hv_ctxr_all); i++) {
+        bool is_ctrr = hv_ctxr_all[i].kind == CTRR_RANGE_C || hv_ctxr_all[i].kind == CTRR_RANGE_D;
+        if (!is_ctrr && !hv_ctxr_d_enforced)
+            continue;
+        u64 lo = 0, hi = 0;
+        bool armed = ctxr_range(hv_ctxr_all[i].kind, &lo, &hi);
+        if (!hv_ctxr_guest_ram_clear(gba->phys_base, gba->mem_size, armed, lo, hi)) {
+            printf("HV: guest RAM [0x%lx, 0x%lx) overlaps %s [0x%lx, 0x%lx); "
+                   "refusing guest entry\n",
+                   gba->phys_base, gba->phys_base + gba->mem_size, hv_ctxr_all[i].name, lo, hi);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool handle_zero_page_read(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    if (write || addr >= 0x1000)
+        return false;
+    /*
+     * Windows GetSystemFirmwareTable('ACPI', 'FACS', ...) maps physical
+     * address 0 via MmMapIoSpace when HW-reduced ARM64 FADT sets
+     * FIRMWARE_CTRL = 0 and probes the 4-byte signature. Return zero on reads
+     * in page 0 (never matching "FACS") while continuing to trap writes and
+     * higher offsets so NULL-PA bugs still surface.
+     */
+    static u32 logged = 0;
+    if (logged < 4) {
+        logged++;
+        printf("HV: RAZ read at IPA 0x%lx (ELR=0x%lx, width=%d)\n", addr, ctx->elr, 1 << width);
+    }
+    memset(val, 0, 1UL << width);
+    return true;
+}
+
+static void hv_t8103_prepare_board(bool standalone);
+
+static void hv_trap_smc_chicken(void)
+{
+    if (!hv_soc_caps_get()->smc_trap_chicken)
+        return;
+    if (is_ecore())
+        reg_set(SYS_IMP_APL_EHID20, EHID20_TRAP_SMC);
+    else
+        reg_set(SYS_IMP_APL_HID1, HID1_TRAP_SMC);
+    sysop("isb");
+}
+
+int hv_init(void)
+{
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+
+    /*
+     * The J804 proxy path never initializes the AIC (aura-pr70 238a4432 does
+     * the same in sptm_virt_enter()).  T8152 has no qualified Fast IPI yet;
+     * it polls instead (see hv_kick_cpu()).
+     */
+    if (caps->allows_no_fast_ipi && !aic)
+        aic_init();
+    if (!is_mac || !aic || !(cpu_features->fast_ipi || caps->allows_no_fast_ipi)) {
+        printf("HV: this CPU/interrupt controller lacks the Windows backend prerequisites\n");
+        return -1;
+    }
+    if (caps->needs_t8152_preflight && hv_t8152_preflight() < 0)
+        return -1;
+    if (hv_shutdown_failed && hv_join_cpus())
+        return -1;
+    /* Device and guest state is single-session; reload Aura before another boot. */
+    if (hv_windows_initialized) {
+        printf("HV: reload the Windows personality before another session\n");
+        return -1;
+    }
+    if (!timer_prepare_windows()) {
+        printf("HV: T8142 counter frequency/rate qualification failed\n");
+        return -1;
+    }
+    hv_windows_initialized = true;
+    /* Peripheral handoffs are selected explicitly by the Windows profile. */
+
+    if (chip_id == T8103)
+        hv_t8103_prepare_board(hv_standalone_mu_active());
+
+    /*
+     * T8142: Mu's AppleNANDStorageDxe wakes ANS as iBoot hands it over. An earlier aura stage
+     * that read its ESP (Stage 1 before a host chainload) powered ANS off; start it again and
+     * quiesce it for Mu. A failure is reported here and Mu reports its own storage bring-up.
+     */
+    if (chip_id == T8142 && nvme_prepare_wake_handoff())
+        printf("HV: T8142: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n");
+
+    if (chip_id != T8103)
+        pcie_shutdown();
+#if defined(ENABLE_NATIVE_AIC_PASSTHROUGH) && defined(ENABLE_J414S_WINDOWS_USB_HOST_HANDOFF)
+    /*
+     * The internal PHY host signal does not control connector VBUS.  Put each
+     * unused J414s CD3217/TPS6598x policy controller into its source-preferred
+     * dual-role configuration while its IRQs are still masked.  The exact
+     * proxy-selected controller remains untouched.
+     */
+    if (platform_is_j414s())
+        usb_hpm_handoff_host(uartproxy_iodev);
+#endif
+    // Make sure we wake up DCP if we put it to sleep, just quiesce it to match ADT
+    if (display_is_external && display_start_dcp() >= 0)
+        display_shutdown(DCP_QUIESCED);
+    // On T8142 and T6031, cleanly stop any non-proxy USB CDC gadget and park
+    // its DWC3 reset+clamped on DUMMY in host USB2 state before restoring HPM
+    // IRQs and handing control to Mu/Windows.
+    if (caps->release_non_proxy_usb)
+        usb_release_non_proxy_for_guest(uartproxy_iodev);
+    // On T6031 (J516c), iBoot leaves dart-aop's DAPF uninitialized; program it
+    // from ADT dapf-instance-0 before handing control to Mu/Windows.
+    if (caps->init_t6031_dapf && adt_path_offset(adt, "/arm-io/dart-aop") >= 0) {
+        if (dapf_init("/arm-io/dart-aop", 1) < 0)
+            printf("HV: %s: warning: dapf_init(/arm-io/dart-aop) failed\n", caps->name);
+    }
+    // On T6031 (J516c), iBoot leaves multi-encoder dart-ave0/dart-ave1 DAPF
+    // filters uninitialized; program each preloaded encoder's DAPF from ADT
+    // before handing control to Mu/Windows.
+    if (caps->init_t6031_dapf) {
+        static const char *const ave_nodes[] = { "/arm-io/ave0", "/arm-io/ave1" };
+        static const char *const ave_darts[] = { "/arm-io/dart-ave0", "/arm-io/dart-ave1" };
+        for (size_t i = 0; i < 2; i++) {
+            int anode = adt_path_offset(adt, ave_nodes[i]);
+            u32 preloaded = 0;
+            if (anode < 0 || !ADT_GETPROP(adt, anode, "pre-loaded", &preloaded) || !preloaded)
+                continue;
+            if (adt_path_offset(adt, ave_darts[i]) >= 0 && dapf_init(ave_darts[i], 3) < 0)
+                printf("HV: %s: warning: dapf_init(%s) failed\n", caps->name, ave_darts[i]);
+        }
+    }
+    // Re-enable HPM interrupts for the guest on platforms where USB-C is handed off.
+    if (caps->restore_hpm_irqs)
+        usb_hpm_restore_irqs(caps->restore_proxy_hpm_irqs);
+    hv_windows_log_boot_ctxr();
+    hv_sleep_init();
+    if (smp_start_secondaries() < 0)
+        return -1;
+    if (!hv_windows_check_el2_ctxr()) {
+        hv_windows_quarantine();
+        return -1;
+    }
+    smp_set_wfe_mode(true);
+    hv_wdt_init();
+
+    hv_pt_init();
+    hv_nv2_init();
+    if (hv_map_hook(0, handle_zero_page_read, 0x4000) < 0) {
+        printf("HV: failed to map Windows zero-page probe hook\n");
+        return -1;
+    }
+
+    // Configure hypervisor defaults
+
+    //
+    // UNKNOWN: do we need to bring TGE back? might have misunderstood why it was there at the
+    // start. leaving it off for now.
+    //
+#ifndef ENABLE_VGIC_MODULE
+    hv_write_hcr(HCR_API | // Allow PAuth instructions
+                 HCR_APK | // Allow PAuth key registers
+                 HCR_TEA | // Trap external aborts
+                 HCR_RW |  // AArch64 guest
+                 HCR_TSC | // Trap SMC exceptions (only writable on Blizzard/Avalanche cores as the
+                           // previous generations used a chicken bit for this.)
+                 HCR_AMO | // Trap SError exceptions
+                 HCR_IMO | // Trap IRQ exceptions (for now)
+                 HCR_FMO | // Trap FIQ exceptions (effectively required for now)
+                 HCR_VM);  // Enable stage 2 translation
+#elif defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
+    //
+    // windows-native-aic transform -- primary HCR_EL2 site (secondary cores inherit
+    // this exact value verbatim, see hv_secondary_info.hcr below and
+    // hv_init_secondary()). See docs/windows-native-aic.md for the full design.
+    //
+    // Mu and Windows both drive the physical AIC directly, so ordinary IRQs never
+    // route through EL2 and no virtual GIC is exposed.  FMO starts set while Mu's
+    // VBAR is still zero.  FMO remains set throughout: before ExitBootServices,
+    // Mu receives timer ticks through reserved native-AIC software lines; after
+    // ExitBootServices, Windows receives a per-CPU HCR.VI doorbell and AIC
+    // EVENT(2/3).  No vGIC state is exposed for the Windows-ready timer path.
+    //
+    // HCR_EL2.FMO stays set: the Apple timer is FIQ-only (there is no IRQ-mode timer
+    // delivery on this hardware) and physical FIQs must keep trapping to EL2, because
+    // Windows bugchecks (0x2B/0x3D) if a raw FIQ is ever delivered to EL1. m1n1
+    // intercepts the timer FIQ, masks the physical source, and reflects it through
+    // the Windows-ready synthetic AIC EVENT(2/3) bridge.  A guest timer write is the
+    // completion/re-arm edge; the Mu-only reserved software lines are not used for
+    // steady-state Windows delivery.
+    //
+    // HCR_EL2.TID3 is kept: it is unrelated to IRQ/FIQ routing. It still lets m1n1 OR
+    // in the "GICv3 CPU interface present" bit on a trapped ID_AA64PFR0_EL1 read
+    // (hv_exc.c, SYSREG_ISS(ID_AA64PFR0_EL1) case) for whatever UEFI/HAL GIC probing
+    // logic may still run before/alongside the native AIC HAL extension; the vGIC
+    // virtual CPU interface itself (ICH_*) is left enabled per-core (see
+    // hv_vgicv3_enable_virtual_interrupts() calls below and in hv_init_secondary())
+    // but is no longer used for timer delivery, only for the pre-existing, vestigial
+    // ICC_SGI1R_EL1 SGI-emulation path -- see docs/windows-native-aic.md.
+    //
+    hv_write_hcr(HCR_API |  // Allow PAuth instructions
+                 HCR_APK |  // Allow PAuth key registers
+                 HCR_TEA |  // Trap external aborts
+                 HCR_RW |   // AArch64 guest
+                 HCR_TSC |  // Trap SMC exceptions (only writable on Blizzard/Avalanche cores as the
+                            // previous generations used a chicken bit for this.)
+                 HCR_TID3 | // Trap ID group 3 registers (AA64 PFR, MMFR, ISAR, AFR ID registers) -
+                            // required to support the vanilla ArmGicDxe UEFI driver.
+                 HCR_AMO |  // Trap SError exceptions
+                 HCR_FMO |  // Hold timer FIQ until Mu's AIC and timer handlers are ready.
+                 HCR_VM);   // Enable stage 2 translation
+#else
+    hv_write_hcr(HCR_API |  // Allow PAuth instructions
+                 HCR_APK |  // Allow PAuth key registers
+                 HCR_TEA |  // Trap external aborts
+                 HCR_RW |   // AArch64 guest
+                 HCR_TSC |  // Trap SMC exceptions (only writable on Blizzard/Avalanche cores as the
+                            // previous generations used a chicken bit for this.)
+                 HCR_TID3 | // Trap ID group 3 registers (AA64 PFR, MMFR, ISAR, AFR ID registers) -
+                            // required to support the vanilla ArmGicDxe UEFI driver.
+                 HCR_AMO |  // Trap SError exceptions
+                 HCR_IMO |  // Trap IRQ exceptions (for now)
+                 HCR_FMO |  // Trap FIQ exceptions (effectively required for now)
+                 HCR_VM);   // Enable stage 2 translation
+#endif
+    hv_trap_smc_chicken();
+
+    /*
+     * Hold the guest's WFI at EL2 when the CPU retention policy cannot be set.
+     *
+     * hv_configure_guest_wfi_mode() below is the normal way to keep the
+     * register file across WFI, but it early-returns whenever CYC_OVRD is
+     * absent, and on T8142 that register takes an undefined instruction
+     * exception on write.  A guest that idles on such a core can return from
+     * WFI with its general-purpose registers cleared.
+     *
+     * That is not survivable for Windows.  ntoskrnl's idle path keeps the PRCB
+     * idle-nesting counter address live in x26 across the bare `wfi` inside
+     * HalProcessorIdle() and dereferences it in the very next instruction after
+     * the call returns, so a cleared x26 is a read of address 0 at
+     * DISPATCH_LEVEL -- bugcheck 0xA, reproduced at ntoskrnl RVA 0x2c3d8c on
+     * every J813 boot that gets that far.
+     *
+     * Trapping the instruction moves the wait to EL2, where _hv_entry has
+     * already spilled x0-x30 to the exception frame and _hv_return reloads all
+     * of them.  Whatever the hardware does to the register file is then
+     * invisible to the guest.  Cores that can set the retention policy keep
+     * running WFI natively; this costs them nothing.
+     */
+    if (!cpu_features->apple_sysregs_unlocked || caps->require_wfi_wfe_trap) {
+        hv_write_hcr(mrs(HCR_EL2) | HCR_TWI);
+        printf("HV: trapping guest WFI (no CYC_OVRD on this CPU, HCR_EL2=0x%lx)\n", mrs(HCR_EL2));
+    }
+    if (caps->require_wfi_wfe_trap && !(mrs(HCR_EL2) & HCR_TWI)) {
+        printf("HV: %s: HCR_EL2.TWI did not stick; refusing\n", caps->name);
+        return -1;
+    }
+    if (caps->require_wfi_wfe_trap) {
+        hv_write_hcr(mrs(HCR_EL2) | HCR_TWE);
+        if (!(mrs(HCR_EL2) & HCR_TWE)) {
+            printf("HV: %s: HCR_EL2.TWE did not stick; refusing\n", caps->name);
+            return -1;
+        }
+    }
+
+    if (caps->absent_pmuv3) {
+        u64 mdcr = mrs(MDCR_EL2);
+        mdcr &= ~(MDCR_EL2_HPMN | MDCR_EL2_HPME);
+        mdcr |= MDCR_EL2_TPMCR | MDCR_EL2_TPM;
+        msr(MDCR_EL2, mdcr);
+        sysop("isb");
+        printf("HV: %s: architectural PMUv3 trapped to synthetic EL2 backend (MDCR=0x%lx)\n",
+               caps->name, mdcr);
+    }
+
+    // No guest vectors initially
+    msr(VBAR_EL12, 0);
+
+    // Trap Apple IMPDEF PMUv3 accesses (bit 56) and, on Fast-IPI targets,
+    // trap EL1 IPI_RR/IPI_SR/IPI_CR accesses (bit 16 = HACR_TRAP_IPI) so EL2
+    // can tag guest-originated Fast-IPIs before the target core takes the FIQ.
+    // The generic Python HV.init() path sets hacr.TRAP_IPI=1, whereas
+    // boot_windows.py returns early to preserve C-owned HCR/HACR policy.
+    printf("DEBUG: setting up HACR\n");
+    if (cpu_features->apple_sysregs_unlocked) {
+        uint64_t hacr_val = mrs(HACR_EL2) | BIT(56);
+        if (cpu_features->fast_ipi)
+            hacr_val |= BIT(16);
+        msr(HACR_EL2, hacr_val);
+    }
+
+    //
+    // m1n1_windows change: initialize PSCI.
+    //
+    printf("DEBUG: setting up PSCI\n");
+    hv_psci_init();
+#ifdef ENABLE_VGIC_MODULE
+#ifndef ENABLE_NATIVE_AIC_PASSTHROUGH
+    //
+    // m1n1_windows change: set up the vGIC
+    //
+
+    //
+    hv_vgicv3_init();
+    init_vgic_irq_queues();
+#endif
+#endif
+
+    // Compute tick interval
+    hv_tick_interval = mrs(CNTFRQ_EL0) / HV_TICK_RATE;
+    hv_wfi_wake_interval = mrs(CNTFRQ_EL0) / HV_WFI_WAKE_RATE;
+
+    printf("HV: Host tick timer: %s\n", hv_host_timer_name());
+
+    hv_has_ecv = mrs(ID_AA64MMFR0_EL1) & (0xfULL << 60);
+
+    if (caps->ecv_broken && hv_has_ecv) {
+        printf("HV: %s: ECV disabled; using direct-counter fallback\n", caps->name);
+        hv_has_ecv = false;
+    }
+
+    if (hv_has_ecv) {
+        printf("HV: ECV enabled\n");
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+        msr(CNTHCTL_EL2, CNTHCTL_EL1NVVCT | CNTHCTL_EL1NVPCT | CNTHCTL_EL1TVT | CNTHCTL_EL1PCTEN);
+#else
+        reg_set(CNTHCTL_EL2, CNTHCTL_EL1NVVCT | CNTHCTL_EL1NVPCT | CNTHCTL_EL1TVT |
+                                 CNTHCTL_EL1PTEN | CNTHCTL_EL1PCTEN);
+#endif
+        hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
+    } else {
+        printf("HV: No ECV supported\n");
+        if (caps->trap_el1_cntpct && caps->trap_el1_cntp_timer) {
+            msr(CNTHCTL_EL2, 0);
+            printf("HV: %s: trapping EL1 CNTP timer and counter accesses for reflection\n",
+                   caps->name);
+        } else if (caps->trap_el1_cntp_timer) {
+            msr(CNTHCTL_EL2, CNTHCTL_EL1PCTEN);
+            printf("HV: %s: trapping EL1 CNTP timer accesses for reflection\n", caps->name);
+        } else {
+            msr(CNTHCTL_EL2, CNTHCTL_EL1PTEN | CNTHCTL_EL1PCTEN);
+        }
+
+        if (caps->lower_tick_when_fb_paused && caps->poll_timer_rearm &&
+            !(hv_windows_flags & HV_WINDOWS_FB_SHADOW)) {
+            hv_tick_interval = mrs(CNTFRQ_EL0) / HV_WFI_WAKE_RATE;
+            hv_secondary_tick_interval = hv_tick_interval;
+            printf("HV: %s: native FB active; host tick lowered to %u Hz\n",
+                   caps->name, HV_WFI_WAKE_RATE);
+        } else {
+            hv_secondary_tick_interval =
+                caps->slow_primary_tick ? mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE : hv_tick_interval;
+        }
+    }
+
+    if (caps->allows_no_fast_ipi && !hv_fast_ipi()) {
+        /* Polling IPI path: every guest CPU re-enters EL2 at least once a millisecond. */
+        u64 poll = mrs(CNTFRQ_EL0) / HV_WFI_WAKE_RATE;
+        if (hv_secondary_tick_interval > poll)
+            hv_secondary_tick_interval = poll;
+        printf("HV: %s: no Fast IPI; polling guest IPIs at %u Hz on every CPU\n",
+               caps->name, HV_WFI_WAKE_RATE);
+    } else if (caps->allows_no_fast_ipi) {
+        printf("HV: %s: kicking guest CPUs with Fast IPIs (measured, launcher opted in)\n",
+               caps->name);
+    }
+
+    hv_configure_guest_wfi_mode();
+    hv_enable_trap_smc();
+
+    sysop("dsb ishst");
+    sysop("tlbi alle1is");
+    sysop("dsb ish");
+    sysop("isb");
+    if (!hv_windows_mtp_prepare()) {
+        hv_windows_quarantine();
+        return -1;
+    }
+    hv_windows_ready = true;
+    return 0;
+}
+
+static void hv_set_gxf_vbar(void)
+{
+    msr(SYS_IMP_APL_VBAR_GL1, _hv_vectors_start);
+}
+
+
+/* Apply the explicit E boot state once, before any device handoff of guest entry. */
+static bool hv_windows_apply_ecpu(void)
+{
+    if (hv_soc_caps_get()->t6000_boot_pstate && !hv_windows_ecpu_attempted) {
+        hv_windows_ecpu_attempted = true;
+        if (cpufreq_t6000_windows_boot())
+            printf("HV: T6000 P-cluster boot state not applied\n");
+    }
+    if ((hv_windows_flags & HV_WINDOWS_CPUFREQ) && hv_soc_caps_get()->supports_t6031_boot_dvfs) {
+        if (hv_windows_ecpu_attempted)
+            return false;
+        hv_windows_ecpu_attempted = true;
+        if (cpufreq_t6031_windows_boot()) {
+            printf("HV: T6031 boot cpufreq not applied; reset before another session\n");
+            return false;
+        }
+        return true;
+    }
+    if (!hv_windows_ecpu_state)
+        return true;
+    if (hv_windows_ecpu_attempted)
+        return false;
+    hv_windows_ecpu_attempted = true;
+    if (cpufreq_t8142_ecpu_khz(hv_windows_ecpu_state) != hv_windows_ecpu_khz ||
+        cpufreq_t8142_raise_ecpu(hv_windows_ecpu_state)) {
+        printf("HV: E boot state %u not applied; reset before another session\n",
+               hv_windows_ecpu_state);
+        return false;
+    }
+    printf("HV: E cluster at command state %u (%u kHz table entry), P cluster unchanged\n",
+           hv_windows_ecpu_state, hv_windows_ecpu_khz);
+    return true;
+}
+
+/*
+ * T8152: hand the guest its EL1 virtual timer disabled (CNTV_CTL_EL0 = 0) with a compare
+ * value that never matches (CNTV_CVAL_EL0 = ~0).
+ *
+ * The CVAL half is from M3 run 2: the guest wrote CNTV_CTL = ENABLE | IMASK before it
+ * programmed CVAL, so the firmware's expired CVAL made ISTATUS 1 at once (cntv=7 for 200 s; see hv_t8152_gic_timer_update() for the
+ * interrupt storm that followed).  CVAL is UNKNOWN at reset architecturally, so no guest may
+ * rely on the old value, and ~0 cannot be reached by the counter.
+ *
+ * exception_initialize() leaves it ENABLE|IMASK on every CPU, with CVAL long expired, so
+ * ISTATUS is set.  T8152 has no VM_TMR_FIQ_ENA, so the carrier gates timers with the guest's
+ * own IMASK (vm_tmr_fiq_set/clr); in the Mu phase hv_timer_firing() does not look at IMASK
+ * (the OS phase does: gicv3_timer_gate()).  Mu never
+ * programs CNTV (its TimerDxe is the physical timer).  M3 run 1 measured at the Mu shell
+ * ~126k/s each of SMC, data aborts, sysreg traps and timer reflections (~380k exits/s) with
+ * cntv=7.  The inferred loop: every NTAIC completion cleared IMASK and the next exit reflected
+ * the same expired CNTV again (EVENT abort + trapped CNTP_CTL read + SMC).  With ENABLE clear
+ * the timer is never "firing" and nothing is reflected; that this removes the loop is
+ * confirmed only when run 2's g6 samples show it.  The
+ * architecture leaves CNTV_CTL.ENABLE UNKNOWN at reset, so no guest may rely on the old
+ * value; a guest that wants the virtual timer programs it.  PSCI CPU_OFF already parks a
+ * core with the same write (hv_psci.c).  T8142 keeps its old state.
+ */
+static void hv_t8152_quiesce_guest_vtimer(bool primary)
+{
+    if (!hv_soc_caps_get()->quiesce_guest_vtimer)
+        return;
+    u64 was = mrs(SYS_CNTV_CTL_EL02);
+    u64 was_cval = mrs(SYS_CNTV_CVAL_EL02);
+    msr(SYS_CNTV_CTL_EL02, 0);
+    msr(SYS_CNTV_CVAL_EL02, ~0UL);
+    sysop("isb");
+    if (primary)
+        printf("HV: T8152: guest CNTV_CTL 0x%lx -> 0, CVAL 0x%lx -> ~0 at entry (no stray "
+               "virtual timer)\n",
+               was, was_cval);
+}
+
+static int hv_start_session(void *entry, u64 regs[4]);
+
+/*
+ * D4: every way out of a guest session -- a PSCI SYSTEM_OFF/RESET return, a join failure, a
+ * refusal before entry -- passes here, so an attached USB controller is always halted and its
+ * DART streams taken down before the proxy (or the next owner) sees the machine.  G1 likewise
+ * turns GPU forwarding off.  The reset path (flush_and_reboot) has its own lock-free stops.
+ */
+int hv_start(void *entry, u64 regs[4])
+{
+    int ret = hv_start_session(entry, regs);
+    const char *why = ret == 1 ? "guest SYSTEM_OFF" :
+                      ret == 2 ? "guest SYSTEM_RESET" :
+                                 "guest session failed or refused";
+    hv_usb_teardown(why);
+    hv_sdxc_j804_teardown(why);
+    /* G1: GPU forwarding off and firmware regions unmapped; the GPU itself is left running. */
+    hv_gpu_teardown(why);
+    /* D5: an NVMe-backed disk closes with the controller shutdown before the proxy runs again. */
+    hv_ahci_session_end(ret);
+    return ret;
+}
+
+static bool standalone_mu_active;
+
+bool hv_standalone_mu_active(void)
+{
+    return standalone_mu_active;
+}
+
+static u64 standalone_uart_base;
+#define STANDALONE_UART_RING 65536
+static char standalone_uart_ring[STANDALONE_UART_RING];
+static u32 standalone_uart_total;
+
+static bool handle_standalone_uart(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    UNUSED(ctx);
+    UNUSED(width);
+    u64 off = addr - standalone_uart_base;
+    if (!write) {
+        *val = (off == 0x10) ? 0x6 : 0; /* UTRSTAT: TXBE | TXE */
+        return true;
+    }
+    if (off == 0x20) { /* UTXH */
+        u8 c = (u8)(*val & 0xff);
+        standalone_uart_ring[standalone_uart_total % STANDALONE_UART_RING] = (char)c;
+        standalone_uart_total++;
+#ifdef ESP_STAGE2
+        hv_logstrip_guest_putc(c);
+#endif
+    }
+    return true;
+}
+
+static bool hv_t8103_hpm_match(char *hpm_path, void *skip_idx_ptr)
+{
+    int skip_idx = skip_idx_ptr ? *(int *)skip_idx_ptr : -1;
+    if (skip_idx >= 0) {
+        size_t len = strlen(hpm_path);
+        if (len >= 4 && !memcmp(hpm_path + len - 4, "hpm", 3)) {
+            int idx = hpm_path[len - 1] - '0';
+            if (idx == skip_idx)
+                return false;
+        }
+    }
+    return true;
+}
+
+static int hv_t8103_hpm_wake_one(char *hpm_path, tps6598x_dev_t *tps, void *unused)
+{
+    (void)unused;
+    if (tps6598x_powerup(tps) < 0)
+        printf("HV: %s HPM %s: SSPS 0 (powerup) failed\n", hv_soc_caps_get()->name, hpm_path);
+    else
+        printf("HV: %s HPM %s: awake in S0 active state (VBUS sourcing enabled)\n",
+               hv_soc_caps_get()->name, hpm_path);
+    return HPM_ACTION_CONTINUE;
+}
+
+/*
+ * A standalone boot has no host to prepare the board, and the ESP path never runs usb_init().
+ * Power the built-in keyboard/trackpad SPI controller and wake every USB-C port controller from
+ * iBoot's sleep into S0, so the ports source VBUS for the guest. A part that is missing or does
+ * not answer is logged and skipped.
+ */
+static void hv_standalone_prepare_board(void)
+{
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+
+    if (!caps->standalone_board_prep)
+        return;
+    if (pmgr_adt_power_enable("/arm-io/spi3") < 0)
+        printf("HV: %s: /arm-io/spi3 not powered; no built-in keyboard or trackpad\n", caps->name);
+    if (tps6598x_foreach_hpm(hv_t8103_hpm_match, hv_t8103_hpm_wake_one, NULL) != HPM_FOREACH_MATCH)
+        printf("HV: %s: no USB-C port controller to wake\n", caps->name);
+}
+
+static bool t8103_board_prepared = false;
+
+static void hv_t8103_prepare_board(bool standalone)
+{
+    if (t8103_board_prepared)
+        return;
+    t8103_board_prepared = true;
+
+    cpufreq_init();
+    pmgr_adt_power_enable("/arm-io/uart0");
+    pmgr_adt_power_enable("/arm-io/gpio");
+    /* Power on BCM4378 Wi-Fi/BT radio rail via SMC (/amfm function-reg_on -> gP0d).
+     * smc_adt_function_set() calls smc_shutdown() before returning so Windows
+     * AppleSmcGpio cleanly starts its own RTKit session. */
+    smc_adt_function_set("/amfm", "function-reg_on", 1, 100);
+    if (pcie_init() == 0) {
+        /* Bring up T8103 pci-bridge0 (BCM4378 Wi-Fi/BT): RC run, REFCLK, PERST# GPIO, LTSSM, RID2SID. */
+        u64 rc_base = 0x680000000ULL;
+        u64 port0 = 0x681000000ULL;
+        u64 phy_lane = 0x680084000ULL;
+        u64 gpio_base = 0x23c100000ULL;
+        u32 perst_pin = 0x98;
+        u32 clkreq_pin = 0x96;
+        int br = adt_path_offset(adt, "/arm-io/apcie/pci-bridge0");
+        if (br >= 0) {
+            u32 fp[4];
+            if (adt_getprop_copy(adt, br, "function-perst", fp, sizeof(fp)) == sizeof(fp))
+                perst_pin = fp[2];
+            if (adt_getprop_copy(adt, br, "function-clkreq", fp, sizeof(fp)) == sizeof(fp))
+                clkreq_pin = fp[2];
+        }
+        if (!(read32(rc_base + 0x58) & BIT(0))) {
+            set32(rc_base + 0x50, BIT(0));
+            poll32(rc_base + 0x58, BIT(0), BIT(0), 250000);
+        }
+        u64 perst_reg = gpio_base + 4ULL * perst_pin;
+        u64 clkreq_reg = gpio_base + 4ULL * clkreq_pin;
+        /* Mux CLKREQ0# (pin 150) to PERIPH1 with input buffer enabled (t8103.dtsi pcie_pins). */
+        mask32(clkreq_reg, 0x26f, 0x220);
+        set32(port0 + 0x800, BIT(0) | BIT(8)); /* PORT_APPCLK_EN | PORT_APPCLK_CGDIS */
+        mask32(perst_reg, 0x27f, 0x202);       /* Assert PERST# GPIO low */
+        udelay(1000);
+        set32(phy_lane + 0x4, BIT(15));        /* PHY_LANE_CTL_CFGACC */
+        set32(phy_lane + 0x0, BIT(0));         /* REFCLK0REQ */
+        poll32(phy_lane + 0x0, BIT(2), BIT(2), 50000);
+        set32(phy_lane + 0x0, BIT(1));         /* REFCLK1REQ */
+        poll32(phy_lane + 0x0, BIT(3), BIT(3), 50000);
+        clear32(phy_lane + 0x4, BIT(15));
+        set32(phy_lane + 0x0, BIT(9) | BIT(10)); /* REFCLKEN */
+        set32(port0 + 0x810, BIT(0) | BIT(8));   /* PORT_REFCLK_EN | PORT_REFCLK_CGDIS */
+        udelay(1000);
+        set32(port0 + 0x814, BIT(0));          /* PORT_PERST_OFF */
+        mask32(perst_reg, 0x27f, 0x203);       /* Deassert PERST# GPIO high */
+        mdelay(110);
+        poll32(port0 + 0x804, BIT(0), BIT(0), 250000); /* PORT_STATUS_READY */
+        write32(port0 + 0x080, BIT(0));        /* PORT_LTSSMCTL_START */
+        int link_err = poll32(port0 + 0x208, BIT(0), BIT(0), 500000);
+        /* Map RID -> SID for Wi-Fi (01:00.0 -> SID 0), BT (01:00.1 -> SID 1), RP (00:00.0 -> SID 0). */
+        write32(port0 + 0x828 + 0, BIT(31) | (0u << 16) | (1u << 8) | 0u);
+        write32(port0 + 0x828 + 4, BIT(31) | (1u << 16) | (1u << 8) | 1u);
+        write32(port0 + 0x828 + 8, BIT(31) | (0u << 16) | 0u);
+        /* Arm apcie0 port0 hardware MSI doorbell (0xfffff040 for GICv2m under nested EL2,
+         * 0xfffff000 for native AIC1 [704, 736) bare-metal EL1). */
+        u32 msi_addr = hv_windows_nested_el2_enabled() ? 0xfffff040u : 0xfffff000u;
+        write32(port0 + 0x168, msi_addr);       /* PORT_MSIADDR */
+        write32(port0 + 0x128, 0u);             /* PORT_MSIBASE (vector 0 -> AIC1 704) */
+        write32(port0 + 0x124, (5u << 4) | 1u); /* PORT_MSICFG: ilog2(32)<<4 | PORT_MSICFG_EN */
+        /* Put pcie0_dart_0 (0x681008000, dart,t8020) into hardware bypass for all 16
+         * streams so BCM4378 Wi-Fi/BT can DMA directly to coherent physical RAM. */
+        u64 dart_base = 0x681008000ULL;
+        u32 cfg = read32(dart_base + 0x60);
+        if (!(cfg & BIT(15))) {
+            for (u32 sid = 0; sid < 16; sid++)
+                write32(dart_base + 0x100 + 4 * sid, BIT(8) | BIT(12));
+            write32(dart_base + 0xfc, 0xffff);
+            write32(dart_base + 0x34, 0xffff);
+            write32(dart_base + 0x20, BIT(20));
+            sysop("dsb sy");
+        }
+        u32 rp_id = read32(0x690000000ULL);
+        u32 ep0_id = 0xffffffff;
+        if (link_err == 0) {
+            u32 bus_val = (read32(0x690000018ULL) & 0xff000000u) | 0x00010100u;
+            write32(0x690000018ULL, bus_val);
+            sysop("dsb sy");
+            ep0_id = read32(0x690100000ULL);
+        }
+        printf("HV: T8103 pcie0 link=%s sts=0x%x rp=0x%08x ep0=0x%08x\n",
+               link_err == 0 ? "UP" : "DOWN", read32(port0 + 0x208), rp_id, ep0_id);
+    } else {
+        printf("HV: T8103 pcie_init() FAILED\n");
+    }
+    pmgr_adt_power_enable("/arm-io/nub-gpio");
+    pmgr_adt_power_enable("/arm-io/spi3");
+    pmgr_adt_power_enable("/arm-io/fpwm");
+    pmgr_adt_power_enable("/arm-io/i2c0");
+
+    /* Wake CD3217 USB-C PD controllers into S0 active DRP state so guest ports
+     * source 5V VBUS to unpowered USB devices/hubs. In proxy mode, skip the
+     * active USB CDC proxy port so the host link stays untouched. */
+    int skip_idx = -1;
+    if (!standalone && uartproxy_iodev >= IODEV_USB0 &&
+        uartproxy_iodev < IODEV_USB0 + USB_IODEV_COUNT)
+        skip_idx = (int)(uartproxy_iodev - IODEV_USB0);
+    tps6598x_foreach_hpm(hv_t8103_hpm_match, hv_t8103_hpm_wake_one, &skip_idx);
+}
+
+#define J316S_BOARD_ID        0x0aU
+#define J316S_DART0           0x581008000ULL
+#define J316S_ECAM            0x590000000ULL
+#define J316S_RC              0x580000000ULL
+#define J316S_PORT0           0x581000000ULL
+#define J316S_PORT0_PERST_PIN 4U
+#define J316S_BAR_BASE        0x5a0000000ULL
+#define J316S_BAR_SIZE        0x60000000ULL
+#define J316S_XHCI            0xf02280000ULL
+#define J316S_XHCI_ALIAS      0x60000000ULL
+#define J316S_XHCI_SIZE       0x10000ULL
+#define J316S_NWH2_MAGIC      0x3248574eU /* "NWH2" */
+#define J316S_SMC_GP0D        0x67503064U /* "gP0d" BCM4387 rail */
+#define J316S_SMC_GP1A        0x67503161U /* "gP1a" GL9755 rail */
+
+struct __attribute__((packed)) j316s_nwh2_desc_v2 {
+    u32 magic;
+    u16 version;
+    u16 header_size;
+    u32 port_count;
+    u16 sid;
+    u16 page_shift;
+    u64 reservation_base;
+    u64 reservation_size;
+    u64 guest_top;
+    u64 phys_top;
+    u64 dart_base;
+    u64 l1_phys;
+    u64 msi_l2_phys;
+    u64 desc_phys;
+    u32 l1_crc32;
+    u32 l2_crc32;
+    u32 desc_crc32;
+    u32 reserved;
+};
+_Static_assert(sizeof(struct j316s_nwh2_desc_v2) == 96, "NWH2 v2 descriptor must be 96 bytes");
+
+static inline u64 j316s_nwh2_pte(u64 pa)
+{
+    return (0xfffULL << 40) | (((pa >> 14) & 0x3fffffffULL) << 10) | 1ULL;
+}
+
+static inline void hv_j316s_gpio_out(u64 gpio0, u32 pin, bool level)
+{
+    u64 addr = gpio0 + 4ULL * pin;
+    write32(addr, (read32(addr) & ~0xfu) | (1u << 1) | (level ? 1u : 0u));
+}
+
+/* Power BCM4387 (gP0d) and GL9755 (gP1a) rails via SMC before hv_init() on standalone J316s. */
+static void hv_j316s_prepare_pcie_power(void)
+{
+    smc_dev_t *smc = smc_init_timed(2 * USEC_PER_SEC);
+    if (!smc) {
+        printf("HV: J316s standalone: SMC unavailable for PCIe rail power\n");
+        return;
+    }
+    if (smc_write_u32(smc, J316S_SMC_GP0D, SMC_GPIO_CMD_OUTPUT | 1U))
+        printf("HV: J316s standalone: SMC gP0d write failed\n");
+    if (smc_write_u32(smc, J316S_SMC_GP1A, SMC_GPIO_CMD_OUTPUT | 1U))
+        printf("HV: J316s standalone: SMC gP1a write failed\n");
+    smc_shutdown(smc);
+    mdelay(150);
+}
+
+static int hv_j316s_map_arm_io_ranges(void)
+{
+    int node = adt_path_offset(adt, "/arm-io");
+    u32 ranges_len = 0;
+    const u8 *ranges = node >= 0 ? adt_getprop(adt, node, "ranges", &ranges_len) : NULL;
+    if (!ranges || ranges_len < 24u || (ranges_len % 24u) != 0) {
+        printf("HV: J316s standalone: /arm-io ranges missing or invalid (len=%u)\n", ranges_len);
+        return -1;
+    }
+
+    int mapped = 0;
+    for (u32 off = 0; off + 24u <= ranges_len; off += 24u) {
+        u64 parent_addr = 0, size = 0;
+        memcpy(&parent_addr, ranges + off + 8u, sizeof(parent_addr));
+        memcpy(&size, ranges + off + 16u, sizeof(size));
+        if (!size)
+            continue;
+        if (parent_addr > UINT64_MAX - size) {
+            printf("HV: J316s standalone: /arm-io range overflow (0x%lx + 0x%lx)\n",
+                   (unsigned long)parent_addr, (unsigned long)size);
+            return -1;
+        }
+        u64 lo = ALIGN_DOWN(parent_addr, SZ_16K);
+        u64 hi = ALIGN_UP(parent_addr + size, SZ_16K);
+        if (hi <= lo || hv_map_hw(lo, lo, hi - lo) < 0) {
+            printf("HV: J316s standalone: failed to map MMIO [0x%lx, 0x%lx)\n",
+                   (unsigned long)lo, (unsigned long)hi);
+            return -1;
+        }
+        printf("HV: J316s standalone: MMIO [0x%lx, 0x%lx)\n",
+               (unsigned long)lo, (unsigned long)hi);
+        mapped++;
+    }
+    return mapped > 0 ? 0 : -1;
+}
+
+/*
+ * Standalone J316s (T6000 / board 0x0a) board handoff matching proxyclient windows_pcie_t6000.py:
+ * train apcie port 0 (BCM4387), program MSI/RID2SID, emit NWH2 v2 descriptor + dart-apcie0 SID 1,
+ * remap PCIe BAR window as Device-nGnRE, and alias usb-drd2 xHCI at IPA 0x60000000.
+ * Failures log diagnostics and remain non-fatal so Mu still boots without Wi-Fi.
+ */
+static void hv_j316s_prepare_board(void)
+{
+    int path[8];
+    u64 gpio0 = 0, dart_base = 0, xhci_base = 0;
+
+    if (adt_path_offset_trace(adt, "/arm-io/usb-drd2", path) > 0 &&
+        adt_get_reg(adt, path, "reg", 0, &xhci_base, NULL) == 0 && xhci_base == J316S_XHCI) {
+        if (hv_map_hw(J316S_XHCI_ALIAS, J316S_XHCI, J316S_XHCI_SIZE) < 0)
+            printf("HV: J316s standalone: failed to alias usb-drd2 xHCI\n");
+        else
+            printf("HV: J316s standalone: usb-drd2 xHCI 0x%lx at IPA 0x%lx\n",
+                   (unsigned long)J316S_XHCI, (unsigned long)J316S_XHCI_ALIAS);
+    } else {
+        printf("HV: J316s standalone: unexpected /arm-io/usb-drd2 base 0x%lx\n", xhci_base);
+    }
+
+    if (hv_map_hw_ngnre(J316S_BAR_BASE, J316S_BAR_BASE, J316S_BAR_SIZE) < 0)
+        printf("HV: J316s standalone: failed to remap PCIe BAR window as Device-nGnRE\n");
+
+    if (adt_path_offset_trace(adt, "/arm-io/gpio0", path) <= 0 ||
+        adt_get_reg(adt, path, "reg", 0, &gpio0, NULL) != 0 || !gpio0) {
+        printf("HV: J316s standalone: /arm-io/gpio0 missing; skipping PCIe\n");
+        return;
+    }
+    if (adt_path_offset_trace(adt, "/arm-io/dart-apcie0", path) <= 0 ||
+        adt_get_reg(adt, path, "reg", 0, &dart_base, NULL) != 0 || dart_base != J316S_DART0) {
+        printf("HV: J316s standalone: unexpected dart-apcie0 base 0x%lx; skipping PCIe\n",
+               dart_base);
+        return;
+    }
+    if (pcie_init() != 0) {
+        printf("HV: J316s standalone: pcie_init() failed; skipping PCIe\n");
+        return;
+    }
+
+    set32(J316S_RC + 0x24, BIT(0));
+    if (poll32(J316S_RC + 0x28, 0x10u, 0x10u, 200000)) {
+        printf("HV: J316s standalone: apcie PHYIF refclk timeout\n");
+        return;
+    }
+
+    u64 lane_cfg = J316S_RC + 0x84000ULL;
+    u64 lane_ctl = lane_cfg + 4ULL;
+    set32(J316S_PORT0 + 0x800, BIT(0));
+    hv_j316s_gpio_out(gpio0, J316S_PORT0_PERST_PIN, false);
+    set32(lane_ctl, BIT(15));
+    set32(lane_cfg, BIT(0));
+    if (poll32(lane_cfg, BIT(2), BIT(2), 200000)) {
+        printf("HV: J316s standalone: port 0 REFCLK0 ack timeout\n");
+        return;
+    }
+    set32(lane_cfg, BIT(1));
+    if (poll32(lane_cfg, BIT(3), BIT(3), 200000)) {
+        printf("HV: J316s standalone: port 0 REFCLK1 ack timeout\n");
+        return;
+    }
+    clear32(lane_ctl, BIT(15));
+    set32(lane_cfg, BIT(9) | BIT(10));
+    set32(J316S_PORT0 + 0x810, BIT(0));
+    udelay(1000);
+    set32(J316S_PORT0 + 0x814, BIT(0));
+    hv_j316s_gpio_out(gpio0, J316S_PORT0_PERST_PIN, true);
+    mdelay(110);
+    if (poll32(J316S_PORT0 + 0x804, BIT(0), BIT(0), 500000)) {
+        printf("HV: J316s standalone: port 0 not ready\n");
+        return;
+    }
+    clear32(J316S_PORT0 + 0x810, BIT(8));
+    clear32(J316S_PORT0 + 0x800, BIT(8));
+    if (poll32(J316S_PORT0 + 0x208, BIT(2), 0, 500000)) {
+        printf("HV: J316s standalone: port 0 link busy\n");
+        return;
+    }
+    write32(J316S_PORT0 + 0x80, BIT(0));
+    bool link_up = poll32(J316S_PORT0 + 0x208, BIT(0), BIT(0), 1000000) == 0;
+    u32 ep0 = 0xffffffffu, ep1 = 0xffffffffu;
+    if (link_up) {
+        write32(J316S_ECAM + 0x18, (read32(J316S_ECAM + 0x18) & 0xff000000u) | (1u << 16) | (1u << 8));
+        ep0 = read32(J316S_ECAM + (1u << 20));
+        ep1 = read32(J316S_ECAM + (1u << 20) + (1u << 12));
+    }
+
+    /* MSI doorbell 0xfffff000, 32 shared vectors from MSIBASE 0. */
+    write32(J316S_PORT0 + 0x168, 0xfffff000u);
+    write32(J316S_PORT0 + 0x128, 0u);
+    write32(J316S_PORT0 + 0x124, (5u << 4) | 1u);
+    write32(J316S_PORT0 + 0x104, 0xffffffffu);
+    write32(J316S_PORT0 + 0x100, 0xffffffffu);
+
+    if (!link_up || ep0 != 0x443314e4u) {
+        printf("HV: J316s standalone: BCM4387 link_up=%d ep0=0x%08x ep1=0x%08x; skipping NWH2\n",
+               link_up, ep0, ep1);
+        return;
+    }
+
+    /* Port 0 RID2SID: 01:00.0 and 01:00.1 -> SID 1 (Asahi t600x iommu-map). */
+    write32(J316S_PORT0 + 0x828, 0x80010100u);
+    write32(J316S_PORT0 + 0x82c, 0x80010101u);
+    if (read32(J316S_PORT0 + 0x828) != 0x80010100u) {
+        printf("HV: J316s standalone: port 0 RID2SID readback mismatch\n");
+        return;
+    }
+
+    u64 phys_top = (cur_boot_args.phys_base & ~0xffffffffULL) + mem_size_actual;
+    u64 guest_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    const u64 rsv_size = 0x10000ULL;
+    u64 rsv_base = (phys_top - rsv_size) & ~0x3fffULL;
+    if (rsv_base < guest_top + 0x4000ULL) {
+        printf("HV: J316s standalone: NWH2 reservation 0x%lx overlaps guest top 0x%lx\n",
+               rsv_base, guest_top);
+        return;
+    }
+
+    int def_node = adt_path_offset(adt, "/defaults");
+    u32 pmap_len = 0;
+    const u8 *pmap = def_node >= 0 ? adt_getprop(adt, def_node, "pmap-io-ranges", &pmap_len) : NULL;
+    if (!pmap || pmap_len < 24u) {
+        printf("HV: J316s standalone: /defaults pmap-io-ranges missing\n");
+        return;
+    }
+    /* Each PMAPIORanges ADT entry is 24 bytes: u64 addr, u64 size, u32 flags, u32 fourcc. */
+    for (u32 off = 0; off + 24u <= pmap_len; off += 24u) {
+        u64 eaddr = 0, esize = 0;
+        memcpy(&eaddr, pmap + off, sizeof(eaddr));
+        memcpy(&esize, pmap + off + 8u, sizeof(esize));
+        if (esize && eaddr <= UINT64_MAX - esize &&
+            rsv_base < eaddr + esize && eaddr < rsv_base + rsv_size) {
+            printf("HV: J316s standalone: NWH2 0x%lx overlaps pmap-io-range 0x%lx+0x%lx\n",
+                   rsv_base, eaddr, esize);
+            return;
+        }
+    }
+
+    u64 l1_phys = rsv_base;
+    u64 msi_l2_phys = rsv_base + 0x4000ULL;
+    u64 desc_phys = rsv_base + 0xc000ULL;
+    u8 *rsv = (u8 *)rsv_base;
+    memset(rsv, 0, rsv_size);
+
+    u64 l1_entry = j316s_nwh2_pte(msi_l2_phys);
+    u64 l2_entry = j316s_nwh2_pte(0xffffc000ULL);
+    memcpy(rsv + 127u * 8u, &l1_entry, sizeof(l1_entry));
+    memcpy(rsv + 0x4000u + 2047u * 8u, &l2_entry, sizeof(l2_entry));
+    u32 l1_crc = ahci_crc32(0, rsv, 0x4000u);
+    u32 l2_crc = ahci_crc32(0, rsv + 0x4000u, 0x4000u);
+
+    struct j316s_nwh2_desc_v2 d = {
+        .magic = J316S_NWH2_MAGIC,
+        .version = 2,
+        .header_size = sizeof(d),
+        .port_count = 1,
+        .sid = 1,
+        .page_shift = 14,
+        .reservation_base = rsv_base,
+        .reservation_size = rsv_size,
+        .guest_top = guest_top,
+        .phys_top = phys_top,
+        .dart_base = J316S_DART0,
+        .l1_phys = l1_phys,
+        .msi_l2_phys = msi_l2_phys,
+        .desc_phys = desc_phys,
+        .l1_crc32 = l1_crc,
+        .l2_crc32 = l2_crc,
+        .desc_crc32 = 0,
+        .reserved = 0,
+    };
+    d.desc_crc32 = ahci_crc32(0, &d, sizeof(d));
+    memcpy(rsv + 0xc000u, &d, sizeof(d));
+    dc_civac_range(rsv, rsv_size);
+    sysop("dsb sy");
+
+    /* dart,t6000 (T8020 register layout): SID 1 TTBR0 at 0x210, TCR at 0x104. */
+    write32(J316S_DART0 + 0x104, 0u);
+    write32(J316S_DART0 + 0x210, 0u);
+    write32(J316S_DART0 + 0x210, (1u << 31) | (u32)(l1_phys >> 12));
+    write32(J316S_DART0 + 0x104, 1u << 7);
+    set32(J316S_DART0 + 0xfc, 1u << 1);
+    write32(J316S_DART0 + 0x34, 1u << 1);
+    write32(J316S_DART0 + 0x20, 1u << 20);
+    if (poll32(J316S_DART0 + 0x20, 1u << 2, 0, 5000)) {
+        printf("HV: J316s standalone: dart-apcie0 SID 1 invalidate timeout\n");
+        return;
+    }
+
+    if (hv_map_hw(rsv_base, rsv_base, rsv_size) < 0)
+        printf("HV: J316s standalone: failed to map NWH2 reservation 0x%lx+0x%lx\n",
+               rsv_base, rsv_size);
+
+    printf("HV: J316s standalone: PCIe port0 UP (ep0=0x%08x ep1=0x%08x), NWH2 v2 @ 0x%lx crc=0x%08x\n",
+           ep0, ep1, rsv_base, d.desc_crc32);
+}
+
+#define SMC_KEY_MBSE  0x4d425345U /* MBSE */
+#define SMC_MBSE_OFFW 0x6f666677U /* offw */
+#define SMC_MBSE_OFF1 0x6f666631U /* off1 */
+#define SMC_MBSE_REST 0x72657374U /* rest */
+
+static void hv_windows_standalone_power_off(void)
+{
+    /* Windows blanks the display before SYSTEM_OFF, which can leave hv_sleep_prepared
+     * active (SLC off, s2idle_aon_auto set on NUB_SPMI0). Restore before NVMe/SMC/PMU. */
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
+    /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
+     * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
+    bool nvme_down = hv_ahci_nvme_reset_close() && hv_guest_nvme_reset_close();
+    if (!nvme_down) {
+        printf("HV: standalone power-off skipped: NVMe close not confirmed\n");
+        return;
+    }
+    /* Adopt the SMC session the guest's SMC driver left running, with bounded 2 s waits. */
+    smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
+    if (!smc) {
+        printf("HV: standalone power-off skipped: SMC unavailable\n");
+        return;
+    }
+    if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_OFFW))
+        printf("HV: standalone power-off: MBSE = offw failed\n");
+    if (pmu_prepare_shutdown(true))
+        printf("HV: standalone power-off: PMU shutdown flag unavailable, may restart\n");
+    iodev_console_flush();
+#ifdef ESP_STAGE2
+    hv_fb_logstrip_refresh();
+#endif
+    if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_OFF1)) {
+        printf("HV: standalone power-off: MBSE = off1 failed\n");
+    } else {
+        /* Give SMC up to 2 s to cut rails before assuming power-off did not take. */
+        mdelay(2000);
+    }
+    printf("HV: standalone power-off: still running after off1, clearing PMU flag and restarting\n");
+    pmu_prepare_shutdown(false);
+    smc_detach(smc);
+}
+
+static void hv_windows_standalone_prepare_restart(void)
+{
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
+    /* Clear any lingering PMU shutdown flag and best-effort notify SMC of restart.
+     * Keep SMC awake (smc_detach) so watchdog / SMC reset paths never hang. */
+    pmu_prepare_shutdown(false);
+    smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
+    if (smc) {
+        if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
+            printf("HV: standalone restart: MBSE = rest failed\n");
+        smc_detach(smc);
+    }
+}
+
+#define HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY "aura,windows-unified-display-v1"
+
+/*
+ * Sleep contract with Mu (all supported M-series chips). HV_WINDOWS_PSCI_SUSPEND_PROPERTY is
+ * always published: this aura answers PSCI CPU_SUSPEND (hv_psci_suspend_cpu()), so firmware may
+ * describe _LPI states that use it. HV_WINDOWS_S0IX_PROPERTY is published only for winsleep=1:
+ * Mu then sets the FADT LOW_POWER_S0_IDLE_CAPABLE flag and Windows offers Modern Standby.
+ * Without it Windows has no sleep state, as before.
+ */
+#define HV_WINDOWS_PSCI_SUSPEND_PROPERTY "aura,windows-psci-suspend-v1"
+#define HV_WINDOWS_S0IX_PROPERTY         "aura,windows-s0ix-v1"
+
+static bool hv_windows_s0ix_requested;
+
+void hv_windows_set_s0ix(bool on)
+{
+    hv_windows_s0ix_requested = on;
+}
+
+/*
+ * Windows hibernation (S4), T8142, opt-in with winhib=1.  Three things change on such a boot:
+ *
+ *  - the guest RAM window starts at a fixed offset from the start of RAM
+ *    (HV_WINDOWS_HIB_GUEST_OFFSET) instead of just above aura's heap, so the memory map Windows
+ *    saved in the image is the one it finds at resume.  If aura's heap ever reaches that far the
+ *    window moves up as before and the boot says so: winresume then sees a different map and
+ *    discards the image rather than restoring it;
+ *  - HV_WINDOWS_HIBER_WRITE_PROPERTY tells Mu's NAND driver to let the Windows NTFS volume be
+ *    written through the firmware Block I/O, which winresume needs to mark the image used.
+ *    Without it every later boot resumes the same image again;
+ *  - SYSTEM_OFF and every reset shut the guest's NVMe controller down first
+ *    (hv_guest_nvme_reset_close()), so the image Windows just wrote is on the media.
+ *
+ * Without winhib=1 none of this happens and the guest layout is unchanged.
+ */
+#define HV_WINDOWS_HIBER_WRITE_PROPERTY "aura,windows-hiber-write-v1"
+#define HV_WINDOWS_HIB_GUEST_OFFSET     (512UL << 20)
+
+void hv_windows_set_hib(bool on)
+{
+    hv_windows_hib_requested = on;
+}
+#define HV_J313_GPU_REGION_COUNT            7
+#define HV_J313_GPU_TEXT_SIZE               0x50000ULL
+#define HV_J313_GPU_DATA_SIZE               0x9C000ULL
+#define HV_J313_GPU_DATA_RO_SIZE            0x8000ULL
+#define HV_J313_GPU_UNIFIED_MAX             0x1000000ULL
+
+struct hv_j313_gpu_regions {
+    u64 base[HV_J313_GPU_REGION_COUNT];
+    u64 size[HV_J313_GPU_REGION_COUNT];
+};
+
+static bool hv_j313_overlaps_mcc_carveout(u64 base, u64 size)
+{
+    for (size_t i = 0; i < mcc_carveout_count; i++) {
+        u64 cb = mcc_carveouts[i].base;
+        u64 cs = mcc_carveouts[i].size;
+        if (cs && base < cb + cs && cb < base + size)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Validate J313 (T8103 / board 0x26, G13G macOS 27.2 26B131) preloaded iBoot
+ * GPU firmware and UAT carveouts before injecting the unified display marker
+ * or mapping high-DRAM UAT carveouts into Stage-2 for standalone Mu boots.
+ * Region order mirrors AURA6031 / AURA8101:
+ *   0 gfx-handoff, 1 gpu-region, 2 gfx-shared-region, 3 gfx-shared-l2-region,
+ *   4 gfx-text (__TEXT 0x50000), 5 gfx-data (__DATA 0x9c000),
+ *   6 gfx-data-shared-ro (__DATA_SHARED_RO 0x8000).
+ */
+static bool hv_windows_j313_gpu_handoff(u64 mem_top, struct hv_j313_gpu_regions *out)
+{
+    static const char *const sgx_names[HV_J313_GPU_REGION_COUNT] = {
+        "gfx-handoff",   "gpu-region", "gfx-shared-region", "gfx-shared-l2-region",
+        NULL, /* 4: gfx-text from /arm-io/gfx-asc segment-ranges[0] */
+        "gfx-data",      "gfx-data-shared-ro",
+    };
+    static const u64 min_size[HV_J313_GPU_REGION_COUNT] = {
+        0x648, 0x400, 0x40000, SZ_16K, HV_J313_GPU_TEXT_SIZE, HV_J313_GPU_DATA_SIZE,
+        HV_J313_GPU_DATA_RO_SIZE,
+    };
+    static const bool exact_size[HV_J313_GPU_REGION_COUNT] = {
+        false, false, false, false, true, true, true,
+    };
+    static const char seg_layout[] = "__TEXT;__DATA;__DATA_SHARED_RO";
+
+    if (!out || chip_id != T8103 || board_id != 0x26)
+        return false;
+    memset(out, 0, sizeof(*out));
+
+    const struct fw_version_info *fw = firmware_gfx_version(T8103);
+    if (!fw || (fw->version != V27_2 && fw->version != V27_3)) {
+        printf("HV: J313 GPU: g13g 27.2/27.3 firmware not identified; withholding unified handoff\n");
+        return false;
+    }
+
+    int sgx = adt_path_offset(adt, "/arm-io/sgx");
+    int asc = adt_path_offset(adt, "/arm-io/gfx-asc");
+    int nub = adt_path_offset(adt, "/arm-io/gfx-asc/iop-gfx-nub");
+    if (sgx < 0 || asc < 0 || nub < 0 || !adt_is_compatible(adt, sgx, "gpu,t8103") ||
+        adt_path_offset(adt, "/arm-io/dcp") < 0 || adt_path_offset(adt, "/arm-io/disp0") < 0) {
+        printf("HV: J313 GPU: required GPU/display ADT nodes missing; withholding unified handoff\n");
+        return false;
+    }
+
+    u32 seg_len = 0, nub_len = 0, names_len = 0, preloaded = 0;
+    const struct adt_segment_ranges *seg = adt_getprop(adt, asc, "segment-ranges", &seg_len);
+    const void *nub_seg = adt_getprop(adt, nub, "segment-ranges", &nub_len);
+    const char *seg_names = adt_getprop(adt, asc, "segment-names", &names_len);
+    if (!seg || seg_len != 3 * sizeof(*seg) || !nub_seg || nub_len != seg_len ||
+        memcmp(seg, nub_seg, seg_len) || !seg_names || names_len < sizeof(seg_layout) ||
+        memcmp(seg_names, seg_layout, sizeof(seg_layout)) ||
+        ADT_GETPROP(adt, nub, "pre-loaded", &preloaded) != sizeof(preloaded) || preloaded != 1) {
+        printf("HV: J313 GPU: invalid g13g 27.2 segment layout; withholding unified handoff\n");
+        return false;
+    }
+
+    struct adt_segment_ranges s[3];
+    memcpy(s, seg, sizeof(s));
+    for (int i = 0; i < 3; i++) {
+        if (!s[i].phys || s[i].phys != s[i].remap || !s[i].size || (s[i].size & (SZ_16K - 1))) {
+            printf("HV: J313 GPU: segment %d malformed; withholding unified handoff\n", i);
+            return false;
+        }
+    }
+
+    u64 rw_size = 0;
+    if (ADT_GETPROP(adt, sgx, "gfx-data-shared-rw-size", &rw_size) == sizeof(rw_size) && rw_size) {
+        printf("HV: J313 GPU: unexpected gfx-data-shared-rw (0x%lx); withholding unified handoff\n",
+               rw_size);
+        return false;
+    }
+
+    if (!ram_base || !mem_size_actual || ram_base + mem_size_actual < ram_base)
+        return false;
+    u64 dram_lo = ram_base;
+    u64 dram_hi = ram_base + mem_size_actual;
+
+    for (int i = 0; i < HV_J313_GPU_REGION_COUNT; i++) {
+        u64 base = 0, size = 0;
+        if (i == 4) {
+            base = s[0].phys;
+            size = s[0].size;
+        } else {
+            char prop[40];
+            snprintf(prop, sizeof(prop), "%s-base", sgx_names[i]);
+            if (ADT_GETPROP(adt, sgx, prop, &base) != sizeof(base))
+                return false;
+            snprintf(prop, sizeof(prop), "%s-size", sgx_names[i]);
+            if (ADT_GETPROP(adt, sgx, prop, &size) != sizeof(size))
+                return false;
+        }
+
+        if (i == 5 && (base != s[1].phys || size != s[1].size))
+            return false;
+        if (i == 6 && (base != s[2].phys || size != s[2].size ||
+                       s[2].phys != s[1].phys + s[1].size))
+            return false;
+
+        if (!size || ((base | size) & (SZ_16K - 1)) || base + size < base || base < dram_lo ||
+            base + size > dram_hi || size < min_size[i] ||
+            (exact_size[i] && size != min_size[i]) ||
+            (!exact_size[i] && size > HV_J313_GPU_UNIFIED_MAX) ||
+            (base < mem_top && cur_boot_args.phys_base < base + size) ||
+            hv_j313_overlaps_mcc_carveout(base, size)) {
+            printf("HV: J313 GPU: region %d (0x%lx+0x%lx) rejected; withholding unified handoff\n",
+                   i, base, size);
+            return false;
+        }
+
+        for (int j = 0; j < i; j++) {
+            if (base < out->base[j] + out->size[j] && out->base[j] < base + size) {
+                printf("HV: J313 GPU: regions %d and %d overlap; withholding unified handoff\n", j,
+                       i);
+                return false;
+            }
+        }
+        out->base[i] = base;
+        out->size[i] = size;
+    }
+
+    return true;
+}
+
+/*
+ * Map T6000 iBoot /arm-io/sgx DRAM carveouts sitting above mem_top (below AGBP
+ * or above orig_top) into Stage-2 for standalone Mu boots so AppleAgxWddm can
+ * access uat_ttbs, uat_pagetables, uat_handoff, and related regions.
+ */
+static int hv_j316s_map_non_tz_ram(u64 start, u64 end)
+{
+    u64 cur = ALIGN_DOWN(start, SZ_16K);
+    u64 lim = ALIGN_UP(end, SZ_16K);
+    while (cur < lim) {
+        u64 next_cut = lim;
+        u64 skip_to = lim;
+        bool skipped = false;
+        for (size_t i = 0; i < mcc_carveout_count; i++) {
+            u64 cb = ALIGN_DOWN(mcc_carveouts[i].base, SZ_16K);
+            u64 ce = ALIGN_UP(mcc_carveouts[i].base + mcc_carveouts[i].size, SZ_16K);
+            if (!mcc_carveouts[i].size || ce <= cur || cb >= lim)
+                continue;
+            if (cb <= cur) {
+                if (ce > cur)
+                    cur = ce;
+                skipped = true;
+                break;
+            }
+            if (cb < next_cut) {
+                next_cut = cb;
+                skip_to = ce;
+            }
+        }
+        if (skipped)
+            continue;
+        if (next_cut > cur) {
+            if (hv_map_hw(cur, cur, next_cut - cur) < 0) {
+                printf("HV: J316s fullram: failed to map [0x%lx, 0x%lx)\n", cur, next_cut);
+                return -1;
+            }
+            printf("HV: J316s fullram: mapped [0x%lx, 0x%lx)\n", cur, next_cut);
+            cur = skip_to;
+        }
+    }
+    return 0;
+}
+
+static int hv_j316s_map_gpu_carveouts(u64 mem_top)
+{
+    static const char *const names[] = {
+        "gpu-region",
+        "gfx-shared-region",
+        "gfx-handoff",
+        "gfx-shared-l2-region",
+    };
+
+    int sgx = adt_path_offset(adt, "/arm-io/sgx");
+    if (sgx < 0 || !ram_base || !mem_size_actual || ram_base > UINT64_MAX - mem_size_actual)
+        return 0;
+    u64 dram_hi = ram_base + mem_size_actual;
+
+    for (size_t i = 0; i < ARRAY_SIZE(names); i++) {
+        bool required = (i < 3);
+        char prop[40];
+        u64 base = 0, size = 0;
+        snprintf(prop, sizeof(prop), "%s-base", names[i]);
+        int blen = ADT_GETPROP(adt, sgx, prop, &base);
+        snprintf(prop, sizeof(prop), "%s-size", names[i]);
+        int slen = ADT_GETPROP(adt, sgx, prop, &size);
+        if (blen != (int)sizeof(base) || slen != (int)sizeof(size) || !size) {
+            if (required) {
+                printf("HV: J316s GPU: required /arm-io/sgx/%s missing\n", names[i]);
+                return -1;
+            }
+            continue;
+        }
+        if (base > UINT64_MAX - size) {
+            printf("HV: J316s GPU: /arm-io/sgx/%s overflows\n", names[i]);
+            return -1;
+        }
+        u64 lo = ALIGN_DOWN(base, SZ_16K);
+        u64 hi = ALIGN_UP(base + size, SZ_16K);
+        if (hi < lo || lo < ram_base || hi > dram_hi || hv_j313_overlaps_mcc_carveout(lo, hi - lo)) {
+            printf("HV: J316s GPU: /arm-io/sgx/%s (0x%lx+0x%lx) rejected\n", names[i], base, size);
+            return -1;
+        }
+        if (hi > mem_top) {
+            u64 map_lo = (lo < mem_top) ? mem_top : lo;
+            if (hv_map_hw(map_lo, map_lo, hi - map_lo) < 0) {
+                printf("HV: J316s GPU: failed to map %s [0x%lx, 0x%lx)\n", names[i], map_lo, hi);
+                return -1;
+            }
+            printf("HV: J316s GPU: mapped %s [0x%lx, 0x%lx)\n", names[i], map_lo, hi);
+        } else {
+            printf("HV: J316s GPU: %s [0x%lx, 0x%lx) inside guest RAM\n", names[i], lo, hi);
+        }
+    }
+    return 0;
+}
+
+extern int kboot_gpu_windows_t6000(void);
+
+int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
+{
+    if (!mu_image || !mu_size) {
+        printf("HV: standalone Mu image is empty\n");
+        return -1;
+    }
+
+    standalone_mu_active = true;
+
+    /*
+     * Keep the boot watchdog and USB device mode intact until all fallible
+     * initialization and Stage-2 setup succeed so any early error returns
+     * cleanly to normal payload failure handling.
+     */
+    if (chip_id == T8103) {
+        hv_t8103_prepare_board(true);
+
+        /* Switch T8103 DCP directly to native 32-bit BGRA so Windows scans out directly
+         * without 30bpp software shadow conversion. */
+        if ((cur_boot_args.video.depth & 0xff) == 30) {
+            if (display_configure(NULL) > 0) {
+                mdelay(50);
+                display_shutdown(DCP_QUIESCED);
+                printf("HV: T8103 switched DCP to native 32bpp BGRA (%lux%lu)\n",
+                       cur_boot_args.video.width, cur_boot_args.video.height);
+            } else {
+                display_shutdown(DCP_QUIESCED);
+                printf("HV: T8103 native 32bpp modeset unavailable, keeping 30bpp shadow\n");
+            }
+        }
+    }
+
+    if (chip_id == T6000 && board_id == J316S_BOARD_ID)
+        hv_j316s_prepare_pcie_power();
+
+    hv_standalone_prepare_board();
+
+    u64 flags = HV_WINDOWS_TSO;
+    if ((cur_boot_args.video.depth & 0xff) == 30 || chip_id == T8152)
+        flags |= HV_WINDOWS_FB_SHADOW;
+    if (chip_id == T8152)
+        flags |= HV_WINDOWS_T8152_SOFT_GIC | HV_WINDOWS_CPUFREQ;
+    if (hv_windows_configure(flags) < 0) {
+        printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
+        standalone_mu_active = false;
+        return -1;
+    }
+
+    if (hv_windows_secboot_attach_sep() < 0) {
+        printf("HV: standalone secboot SEP attach failed\n");
+        standalone_mu_active = false;
+        return -1;
+    }
+
+    if (hv_init() < 0) {
+        printf("HV: standalone hv_init() failed\n");
+        standalone_mu_active = false;
+        return -1;
+    }
+
+    if (chip_id == T8152) {
+        /*
+         * T8152 stage 2 is an allowlist: map only the AIC here; unified direct MMIO
+         * windows (ANS, non-proxy ATC1/ATC3 USB-C/USB4, DVFS, Borealis) are carved
+         * and audited before hv_t8152_verify() at guest entry.
+         */
+        if (!aic || !aic->base || hv_map_hw(aic->base, aic->base, 0x1cc000ULL) < 0) {
+            printf("HV: T8152 standalone failed to map AIC\n");
+            standalone_mu_active = false;
+            return -1;
+        }
+    } else if (chip_id == T6000 && board_id == J316S_BOARD_ID) {
+        /* Match tethered hv/__init__.py: map only real /arm-io MMIO ranges from ADT
+         * instead of identity-mapping 1 TiB of unpopulated fabric [0x4000, phys_base),
+         * which exposes dead addresses (e.g. 0x150bd000, 0x5300070000) to L2C SErrors. */
+        if (hv_j316s_map_arm_io_ranges() < 0) {
+            printf("HV: J316s standalone failed to map /arm-io MMIO ranges\n");
+            standalone_mu_active = false;
+            return -1;
+        }
+    } else {
+        /*
+         * Identity-map MMIO below DRAM first: hooks and service pages set up on top of it must come
+         * after it (a later hv_map_hw() replaces them), and the Stage-2 tables it allocates then sit
+         * below the guest RAM window computed next.
+         */
+        if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
+            printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
+            standalone_mu_active = false;
+            return -1;
+        }
+    }
+    if (chip_id == T8103) {
+        /* Apple T8103 apcie rejects Device-nGnRnE writes to PCIe BAR space with L2C
+         * ACCESS_FAULT (INF=1). Map [0x6a0000000, 0x700000000) as Stage-2 Device-nGnRE
+         * so guest Normal-NC (PAGE_WRITECOMBINE) BAR mappings combine to exact Device-nGnRE. */
+        if (hv_map_hw_ngnre(0x6a0000000ULL, 0x6a0000000ULL, 0x60000000ULL) < 0) {
+            printf("HV: failed to map T8103 PCIe BAR space as Device-nGnRE\n");
+            standalone_mu_active = false;
+            return -1;
+        }
+    }
+    if (chip_id == T6000 && board_id == J316S_BOARD_ID)
+        hv_j316s_prepare_board();
+
+    u64 t6000_gpu_orig_top = 0;
+    bool t6000_gpu_handoff = false;
+    if (chip_id == T6000 && board_id == J316S_BOARD_ID) {
+        u64 orig_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+        pmgr_adt_power_enable("/arm-io/sgx");
+        if (kboot_gpu_windows_t6000() == 0) {
+            t6000_gpu_orig_top = orig_top;
+            t6000_gpu_handoff = true;
+            printf("HV: J316s standalone: T6000 GPU AGBP+AGG1 handoff ready (0x%lx -> 0x%lx)\n",
+                   orig_top, cur_boot_args.phys_base + cur_boot_args.mem_size);
+        } else {
+            printf("HV: J316s standalone: T6000 GPU handoff unavailable; continuing without GPU\n");
+        }
+    }
+#ifdef WINDOWS_AUDIO
+    /* J813 AOP audio (hv_audio_j813.c): DMA arena, dart-aop streams and handoff for AppleAopAudio. */
+    if (hv_audio_j813_prepare() < 0)
+        printf("HV: standalone audio setup failed (non-fatal)\n");
+#endif
+#ifdef WINDOWS_TOUCHID
+    /* Touch ID (hv_sep_j804.c): SEP mailbox/GPIO aliases, RO handoff, and dart-sep SID 0 arena. */
+    if (chip_id != T8152 && hv_sep_j804_board_supported() && hv_sep_j804_prepare() < 0)
+        printf("HV: standalone Touch ID setup failed (non-fatal)\n");
+#endif
+
+    /*
+     * Isolate Aura's own code/data/heap (including hv_fb_shadow, secondary EL2
+     * stacks, and Stage-2 page tables) strictly below the guest RAM window,
+     * mirroring proxyclient/aura/hv/__init__.py.
+     */
+    u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    u64 guest_phys_base = ALIGN_UP(heapblock_high_water() + (64UL << 20), 16UL << 20);
+    if (chip_id == T8152) {
+        /*
+         * Bound Aura's heap and trim [guest_phys_base, mem_top) clear of any carve-out
+         * or CTXR/memory-map region so hv_t8152_set_guest_ram() accepts the window.
+         */
+        u64 heap_limit = ALIGN_UP(heapblock_high_water() + (32UL << 20), SZ_16K);
+        if (!heapblock_limit())
+            heapblock_set_limit((void *)heap_limit);
+        if (guest_phys_base < heap_limit)
+            guest_phys_base = ALIGN_UP(heap_limit, 16UL << 20);
+        int cnode = adt_path_offset(adt, "/chosen/carveout-memory-map");
+        if (cnode >= 0) {
+            ADT_FOREACH_PROPERTY(adt, cnode, prop)
+            {
+                u64 r[2];
+                if (prop->size != sizeof(r))
+                    continue;
+                memcpy(r, prop->value, sizeof(r));
+                if (!r[1] || (r[0] == cur_boot_args.phys_base && r[1] == cur_boot_args.mem_size))
+                    continue;
+                u64 r_end = r[0] + r[1];
+                if (r[0] <= guest_phys_base && r_end > guest_phys_base)
+                    guest_phys_base = ALIGN_UP(r_end, 16UL << 20);
+                else if (r[0] > guest_phys_base && r[0] < mem_top)
+                    mem_top = ALIGN_DOWN(r[0], SZ_16K);
+            }
+        }
+        if (guest_phys_base >= mem_top ||
+            hv_t8152_set_guest_ram(guest_phys_base, mem_top - guest_phys_base, heap_limit) < 0) {
+            printf("HV: T8152 standalone guest RAM window [0x%lx, 0x%lx) refused\n", guest_phys_base,
+                   mem_top);
+            standalone_mu_active = false;
+            return -1;
+        }
+    }
+    if (chip_id != T8152 && hv_windows_hib_requested) {
+        u64 hib_base = cur_boot_args.phys_base + HV_WINDOWS_HIB_GUEST_OFFSET;
+        if (guest_phys_base <= hib_base)
+            guest_phys_base = hib_base;
+        else
+            printf("HV: winhib: aura's heap reaches past RAM base + 0x%lx; guest RAM moves to "
+                   "0x%lx and a saved hibernation image will not resume\n",
+                   HV_WINDOWS_HIB_GUEST_OFFSET, guest_phys_base);
+        printf("HV: winhib: guest RAM [0x%lx, 0x%lx), RAM [0x%lx, +0x%lx)\n", guest_phys_base,
+               mem_top, cur_boot_args.phys_base, cur_boot_args.mem_size);
+    }
+    size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
+    size_t guest_adt_size = cur_boot_args.devtree_size;
+    u64 cursor = guest_phys_base + (16UL << 20);
+    void *guest_adt = (void *)cursor;
+    cursor += adt_cap;
+    cursor = ALIGN_UP(cursor, 64UL << 10);
+    void *mu_base = (void *)cursor;
+    cursor += ALIGN_UP(mu_size, SZ_16K);
+    struct boot_args *guest_ba = (struct boot_args *)cursor;
+    cursor += ALIGN_UP(sizeof(*guest_ba), SZ_16K);
+    u64 nvstore_pa = 0;
+    u32 nvstore_size = 0;
+    bool has_nvstore = hv_windows_secboot_has_nvstore(&nvstore_size, NULL);
+    if (has_nvstore || hv_windows_hib_requested) {
+        u32 reserve_size = has_nvstore ? nvstore_size : AURA_AUTHVARS_STORE_SIZE;
+        cursor = ALIGN_UP(cursor, SZ_16K);
+        nvstore_pa = has_nvstore ? cursor : 0;
+        cursor += ALIGN_UP(reserve_size, SZ_16K);
+    }
+
+    if (guest_phys_base >= mem_top || cursor >= mem_top) {
+        printf("HV: standalone guest RAM window [0x%lx, 0x%lx) too small\n", guest_phys_base,
+               mem_top);
+        standalone_mu_active = false;
+        return -1;
+    }
+
+    memset(guest_adt, 0, adt_cap);
+    memcpy(guest_adt, adt, cur_boot_args.devtree_size);
+    if (chip_id == T8142) {
+        struct windows_gpu_fw gpu_fw;
+        if (hv_windows_gpu_fw_measure(&gpu_fw) &&
+            !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw, sizeof(gpu_fw))) {
+            printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
+        }
+    } else if (chip_id == T8152) {
+        u32 one = 1;
+        struct windows_gpu_fw gpu_fw;
+        hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                     "aura,windows-usb-j804-v1", &one, sizeof(one));
+        hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                     "aura,windows-cpufreq-v1", &one, sizeof(one));
+        if (hv_windows_gpu_fw_measure(&gpu_fw)) {
+            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                              HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw,
+                                              sizeof(gpu_fw))) {
+                printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
+            }
+            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                              HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &one,
+                                              sizeof(one))) {
+                printf("HV: standalone failed to insert /chosen/%s\n",
+                       HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
+            }
+        }
+    }
+    {
+        u32 one = 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          HV_WINDOWS_PSCI_SUSPEND_PROPERTY, &one, sizeof(one)))
+            printf("HV: standalone failed to insert /chosen/%s\n",
+                   HV_WINDOWS_PSCI_SUSPEND_PROPERTY);
+        if (hv_windows_s0ix_requested) {
+            if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                             HV_WINDOWS_S0IX_PROPERTY, &one, sizeof(one)))
+                printf("HV: Modern Standby offered to the guest (winsleep=1)\n");
+            else
+                printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_S0IX_PROPERTY);
+        }
+        if (hv_windows_hib_requested) {
+            if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                             HV_WINDOWS_HIBER_WRITE_PROPERTY, &one, sizeof(one)))
+                printf("HV: Windows hibernation writes allowed (winhib=1)\n");
+            else
+                printf("HV: standalone failed to insert /chosen/%s\n",
+                       HV_WINDOWS_HIBER_WRITE_PROPERTY);
+        }
+    }
+    struct hv_j313_gpu_regions j313_gpu;
+    bool j313_gpu_handoff = false;
+    if (chip_id == T8103 && board_id == 0x26 &&
+        hv_windows_j313_gpu_handoff(mem_top, &j313_gpu)) {
+        u32 unified_val = 1;
+        if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                         HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &unified_val,
+                                         sizeof(unified_val))) {
+            j313_gpu_handoff = true;
+            printf("HV: J313 g13g 27.2 unified GPU+Display marker injected into guest ADT\n");
+        } else {
+            printf("HV: standalone failed to insert /chosen/%s\n",
+                   HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
+        }
+    }
+    if (hv_windows_secboot_prepare(guest_adt, &guest_adt_size, adt_cap, mu_image, mu_size,
+                                   guest_phys_base, mem_top - guest_phys_base, nvstore_pa) < 0) {
+        printf("HV: standalone secboot handoff preparation failed\n");
+        standalone_mu_active = false;
+        return -1;
+    }
+    memcpy(mu_base, mu_image, mu_size);
+
+    *guest_ba = cur_boot_args;
+    guest_ba->phys_base = guest_phys_base;
+    guest_ba->virt_base = cur_boot_args.virt_base + (guest_phys_base - cur_boot_args.phys_base);
+    guest_ba->mem_size = mem_top - guest_phys_base;
+    guest_ba->devtree = (void *)((u64)guest_adt - guest_ba->phys_base + guest_ba->virt_base);
+    guest_ba->devtree_size = guest_adt_size;
+    guest_ba->top_of_kernel_data = ALIGN_UP(cursor, SZ_16K);
+
+    dc_civac_range(guest_adt, adt_cap);
+    dc_civac_range(mu_base, ALIGN_UP(mu_size, SZ_16K));
+    dc_civac_range(guest_ba, ALIGN_UP(sizeof(*guest_ba), SZ_16K));
+    sysop("dsb sy");
+    ic_ialluis();
+    sysop("dsb ish");
+    sysop("isb");
+
+    if (hv_map_hw(guest_phys_base, guest_phys_base, guest_ba->mem_size) < 0) {
+        printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
+        standalone_mu_active = false;
+        return -1;
+    }
+    if (chip_id == T6000 && board_id == J316S_BOARD_ID) {
+        /* Match tethered hv/__init__.py: map RAM-LOW and all non-TZ RAM-HIGH above
+         * mem_top RW (including video.base, DCP/IOMFB buffers, and display DART tables),
+         * while keeping Aura's [cur_boot_args.phys_base, guest_phys_base) and all TZ
+         * carveouts strictly unmapped. */
+        if (ram_base && cur_boot_args.phys_base > ram_base) {
+            if (hv_j316s_map_non_tz_ram(ram_base, cur_boot_args.phys_base) < 0) {
+                printf("HV: J316s fullram: failed to map RAM-LOW\n");
+                standalone_mu_active = false;
+                return -1;
+            }
+        }
+        if (ram_base && mem_size_actual && ram_base <= UINT64_MAX - mem_size_actual &&
+            ram_base + mem_size_actual > mem_top) {
+            if (hv_j316s_map_non_tz_ram(mem_top, ram_base + mem_size_actual) < 0) {
+                printf("HV: J316s fullram: failed to map RAM-HIGH\n");
+                standalone_mu_active = false;
+                return -1;
+            }
+        }
+        (void)hv_j316s_map_gpu_carveouts;
+        (void)t6000_gpu_handoff;
+        (void)t6000_gpu_orig_top;
+    } else if (t6000_gpu_handoff && t6000_gpu_orig_top > mem_top) {
+        if (hv_map_hw(mem_top, mem_top, t6000_gpu_orig_top - mem_top) < 0) {
+            printf("HV: failed to map J316s GPU AGBP+AGG1 [0x%lx, 0x%lx)\n", mem_top,
+                   t6000_gpu_orig_top);
+            standalone_mu_active = false;
+            return -1;
+        }
+        if (hv_j316s_map_gpu_carveouts(mem_top) < 0) {
+            printf("HV: failed to map J316s GPU carveouts\n");
+            standalone_mu_active = false;
+            return -1;
+        }
+    }
+    if (j313_gpu_handoff) {
+        /* Map any validated iBoot GPU FW/UAT carveouts sitting outside [0x4000, phys_base)
+         * (specifically the four top-of-RAM UAT regions above mem_top) into Stage-2. */
+        for (int i = 0; i < HV_J313_GPU_REGION_COUNT; i++) {
+            u64 rbase = j313_gpu.base[i];
+            u64 rsize = j313_gpu.size[i];
+            if (rbase >= cur_boot_args.phys_base) {
+                if (hv_map_hw(rbase, rbase, rsize) < 0) {
+                    printf("HV: failed to map J313 GPU carveout %d [0x%lx, +0x%lx)\n", i, rbase,
+                           rsize);
+                    standalone_mu_active = false;
+                    return -1;
+                }
+            }
+        }
+        printf("HV: J313 g13g 27.2 GPU carveouts mapped (text=0x%lx data=0x%lx ro=0x%lx "
+               "handoff=0x%lx ttbat=0x%lx pt=0x%lx l2=0x%lx)\n",
+               j313_gpu.base[4], j313_gpu.base[5], j313_gpu.base[6], j313_gpu.base[0],
+               j313_gpu.base[1], j313_gpu.base[2], j313_gpu.base[3]);
+    }
+    if (!(flags & HV_WINDOWS_FB_SHADOW) && cur_boot_args.video.base &&
+        cur_boot_args.video.stride && cur_boot_args.video.height) {
+        u64 fb_base = ALIGN_DOWN(cur_boot_args.video.base, SZ_16K);
+        u64 fb_end = ALIGN_UP(cur_boot_args.video.base +
+                                  (u64)cur_boot_args.video.stride * cur_boot_args.video.height,
+                              SZ_16K);
+        if (fb_base < guest_phys_base || fb_end > mem_top) {
+            if (hv_map_hw(fb_base, fb_base, fb_end - fb_base) < 0) {
+                printf("HV: failed to map framebuffer [0x%lx, 0x%lx)\n", fb_base, fb_end);
+                standalone_mu_active = false;
+                return -1;
+            }
+        }
+    }
+
+    /*
+     * T6000 does not trap guest WFI, so idle cores never run hv_fb_convert_idle();
+     * with 30-bpp BGRA shadow conversion, keep HV_TICK_RATE (matching tethered ~61 fps)
+     * instead of 250 Hz (~6.7 fps). Native 32bpp BGRA needs only 100 Hz housekeeping.
+     */
+    u64 standalone_tick_hz = (flags & HV_WINDOWS_FB_SHADOW)
+                                 ? (chip_id == T6000 ? HV_TICK_RATE : 250)
+                                 : 100;
+    hv_tick_interval = mrs(CNTFRQ_EL0) / standalone_tick_hz;
+    hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
+
+    standalone_uart_total = 0;
+    standalone_uart_base = 0;
+    {
+        int uart_path[8];
+        if (adt_path_offset_trace(adt, "/arm-io/uart0", uart_path) > 0 &&
+            adt_get_reg(adt, uart_path, "reg", 0, &standalone_uart_base, NULL) == 0 &&
+            standalone_uart_base) {
+            hv_map_hook(standalone_uart_base, handle_standalone_uart, SZ_16K);
+            printf("HV: standalone UART0 capture hooked at 0x%lx\n", standalone_uart_base);
+        }
+    }
+
+    sysop("dsb ishst");
+    sysop("tlbi vmalls12e1is");
+    sysop("dsb ish");
+    sysop("isb");
+
+    /*
+     * Point of no return: all fallible setup has succeeded. Retire Aura's USB
+     * device-mode gadget, park T8103 USB-C controllers for Mu host bring-up,
+     * and disarm Aura's boot watchdog right before entering the guest.
+     * Any return from hv_start() reboots cleanly rather than returning to
+     * ordinary payload failure handling without USB or watchdog recovery.
+     */
+    if (chip_id == T8103) {
+        usb_iodev_shutdown();
+        for (int idx = 0; idx < 2; idx++) {
+            char path[32];
+            int drd_path[8];
+            u64 pipe_base = 0;
+
+            snprintf(path, sizeof(path), "/arm-io/atc-phy%d", idx);
+            pmgr_adt_power_enable(path);
+            snprintf(path, sizeof(path), "/arm-io/dart-usb%d", idx);
+            pmgr_adt_power_enable(path);
+            snprintf(path, sizeof(path), "/arm-io/usb-drd%d", idx);
+            pmgr_adt_power_enable(path);
+
+            if (adt_path_offset_trace(adt, path, drd_path) > 0 &&
+                adt_get_reg(adt, drd_path, "reg", 3, &pipe_base, NULL) == 0 && pipe_base) {
+                /* Hold DWC3 reset + force clamp (AON_GEN +0x1C: clear BIT0, set BIT4) */
+                clear32(pipe_base + 0x1c, BIT(0));
+                set32(pipe_base + 0x1c, BIT(4));
+                /* Park PIPE mux on DUMMY (MUX_CTRL +0x0C = 0x22) */
+                write32(pipe_base + 0x0c, 0x22);
+                sysop("dsb sy");
+                printf("HV: T8103 usb-drd%d parked for Mu USB-C host bringup (pipe=0x%lx)\n",
+                       idx, pipe_base);
+            }
+        }
+    }
+
+    wdt_disarm_boot();
+    wdt_disable();
+
+    u64 regs[4] = {(u64)guest_ba, 0, 0, 0};
+    printf("HV: standalone Windows Aura booting Mu at %p (guest RAM [0x%lx, 0x%lx), boot_args=%p, "
+           "size=0x%lx)\n",
+           mu_base, guest_phys_base, mem_top, guest_ba, mu_size);
+#ifdef ESP_STAGE2
+    hv_logstrip_start();
+#endif
+    int ret = hv_start(mu_base, regs);
+    /* Windows blanks the display before SYSTEM_OFF / SYSTEM_RESET, which can trigger
+     * HV_SLEEP_CTL_PREPARE (turning SLC off and setting s2idle_aon_auto on NUB_SPMI0).
+     * Always restore hardware sleep state before NVMe/SMC/PMU shutdown or reboot runs. */
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
+    if (ret == 2) {
+#ifdef ESP_STAGE2
+        hv_logstrip_clean_exit();
+#endif
+        printf("\nHV: STANDALONE SYSTEM_RESET (ret=%d)\n", ret);
+        hv_windows_standalone_prepare_restart();
+        flush_and_reboot();
+        return ret;
+    }
+    if (ret == 1) {
+        printf("\nHV: STANDALONE SYSTEM_OFF (ret=%d)\n", ret);
+        hv_windows_standalone_power_off();
+        flush_and_reboot();
+        return ret;
+    }
+    hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
+    fb_set_active(true);
+    printf("\nHV: STANDALONE EXIT ret=%d win_active=%d win_ready=%d uart_bytes=%u\n",
+           ret, hv_native_aic_windows_active(), hv_native_aic_windows_ready(),
+           standalone_uart_total);
+    printf("--- MU SERIAL TAIL ---\n");
+    u32 len = standalone_uart_total < 1800 ? standalone_uart_total : 1800;
+    u32 start = standalone_uart_total - len;
+    for (u32 i = 0; i < len; i++) {
+        char c = standalone_uart_ring[(start + i) % STANDALONE_UART_RING];
+        if (c == '\r')
+            continue;
+        if (c == '\n' || (c >= 0x20 && c <= 0x7e))
+            printf("%c", c);
+    }
+    printf("\n--- REBOOTING IN 3s (ret=%d) ---\n", ret);
+    iodev_console_flush();
+    mdelay(3000);
+    flush_and_reboot();
+    return ret;
+}
+
+static int hv_start_session(void *entry, u64 regs[4])
+{
+    if (boot_cpu_idx == -1) {
+        printf("Boot CPU has not been found, can't start hypervisor\n");
+        return -1;
+    }
+
+    if (hv_shutdown_failed || !hv_windows_ready || hv_windows_entered) {
+        printf("HV: Windows session is not ready\n");
+        return -1;
+    }
+
+    if (!hv_windows_apply_ecpu()) {
+        hv_windows_quarantine();
+        return -1;
+    }
+
+    /*
+     * regs[0] is the guest's boot_args pointer, written by the proxyclient just
+     * before this call and not yet read by anything. Last chance to redirect the
+     * framebuffer before the guest sees it.
+     */
+    hv_windows_entered = true;
+    if (!hv_windows_check_guest_ctxr((const struct boot_args *)regs[0]) ||
+        !hv_windows_mtp_map_guest() || !hv_fb_init((struct boot_args *)regs[0])) {
+        hv_windows_mtp_stop();
+        hv_windows_quarantine();
+        return -1;
+    }
+
+    memset(hv_should_exit, 0, sizeof(hv_should_exit));
+    memset(hv_started_cpus, 0, sizeof(hv_started_cpus));
+
+    hv_started_cpus[boot_cpu_idx] = true;
+
+    msr(VBAR_EL1, _hv_vectors_start);
+
+    if (gxf_enabled())
+        gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
+
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+    /*
+     * Windows needs the GICD/GICR MMIO records advertised by Mu only while it
+     * classifies the startup controller.  Initialize those register hooks after
+     * the host's broad mappings are complete, but leave HCR.IMO clear and never
+     * enable ICH/LRs: this is a topology carrier, not an interrupt-delivery path.
+     */
+#ifdef ENABLE_VGIC_MODULE
+    /*
+     * The carrier was deferred on T8142 because an earlier implementation reset
+     * the machine before Mu executed its first instruction, and the deferral was
+     * written to last only "after firmware and bootmgfw handoff are
+     * independently proven".  Both are now proven: firmware reaches
+     * ExitBootServices and the boot manager hands off to a kernel that runs.
+     *
+     * Keeping it deferred is no longer neutral.  Mu advertises GICD and GICR
+     * records in its MADT unconditionally, so with no carrier the kernel
+     * classifies its startup controller by reading GICD_PIDR2 at dist_base +
+     * 0xFFE8 and takes an unmapped-IPA fault on a region nothing backs.  This is
+     * still only a topology carrier: HCR.IMO stays clear and no list registers
+     * are enabled, so it answers the classification and delivers nothing.
+     */
+    printf("HV: windows-native-aic: initializing virtual IRQ queues\n");
+    hv_vgicv3_init();
+    printf("HV: windows-native-aic: vGIC MMIO carrier ready\n");
+    init_vgic_irq_queues();
+    printf("HV: windows-native-aic: virtual IRQ queues ready\n");
+    /*
+     * T6031 atc-phy2 axi2af lives at PA 0xF00000000 (+0x8000), shadowed by the
+     * 64 KiB vGIC startup-carrier distributor hook at IPA 0xF00000000..0xF00010000.
+     * Alias its 32 KiB register window to the adjacent unused IPA 0xF00100000
+     * when Port 2 is guest-owned (not carrying the Aura USB proxy) so guest
+     * AppleTypeC can apply tunable_ATC0AXI2AF without colliding with GICD.
+     */
+    if (hv_soc_caps_get()->alias_port2_axi2af) {
+        if (hv_map_hw(0xF00100000ULL, 0xF00000000ULL, 0x8000ULL) < 0)
+            printf("HV: WARNING: failed to alias atc-phy2 axi2af at 0xF00100000\n");
+    }
+#endif
+
+    /*
+     * Same reasoning as the hooks below: the host's broad mappings are done, so
+     * a mapping added here survives into the guest instead of being overwritten
+     * by a later pt_update.
+     */
+
+    /*
+     * Host MMIO mappings are complete before hv_start(), so these hooks persist.
+     *
+     * T8142 used to skip this and defer the hooks "during Mu/NVMe bring-up",
+     * because there was no CSRT and therefore no way for Windows to drive the
+     * AIC itself -- installing the hooks would have handed interrupts to an
+     * EL1 that could not service them.  T8142FamilyPkg now publishes a real
+     * AIC3 CSRT and the HAL extension binds to it, so the reason is gone and
+     * this SoC takes the same path as every other one.
+     */
+    hv_native_aic_transition_init();
+#endif
+
+    //
+    // windows-native-aic: this is the "secondary CPU path" half of the HCR_EL2 update
+    // in hv_init() above.  APs started by Windows apply the current pure-AIC phase
+    // policy in hv_init_secondary() rather than inheriting a stale Mu-era FIQ state.
+    //
+    hv_secondary_info.hcr = mrs(HCR_EL2);
+    if (cpu_features->apple_sysregs_unlocked)
+        hv_secondary_info.hacr = mrs(HACR_EL2);
+    hv_secondary_info.vtcr = mrs(VTCR_EL2);
+    hv_secondary_info.vttbr = mrs(VTTBR_EL2);
+    hv_secondary_info.mdcr = mrs(MDCR_EL2);
+    hv_secondary_info.mdscr = mrs(MDSCR_EL1);
+    if (!cpu_features->apple_sysregs_unlocked) {
+        printf("HV: skipping unavailable AMX/AP-key state\n");
+        hv_secondary_info.amx_ctl = 0;
+        hv_secondary_info.apvmkeylo = 0;
+        hv_secondary_info.apvmkeyhi = 0;
+        hv_secondary_info.apsts = 0;
+    } else {
+        hv_secondary_info.amx_ctl = mrs(SYS_IMP_APL_AMX_CTL_EL2);
+        hv_secondary_info.apvmkeylo = mrs(SYS_IMP_APL_APVMKEYLO_EL2);
+        hv_secondary_info.apvmkeyhi = mrs(SYS_IMP_APL_APVMKEYHI_EL2);
+        hv_secondary_info.apsts = mrs(SYS_IMP_APL_APSTS_EL12);
+    }
+    hv_windows_enable_tso();
+
+    hv_secondary_info.actlr_el2 = mrs(ACTLR_EL2);
+    hv_secondary_info.actlr_el1 = hv_guest_actlr_read();
+    hv_secondary_info.cnthctl = mrs(CNTHCTL_EL2);
+    if (!cpu_features->apple_sysregs_unlocked) {
+        printf("HV: skipping unavailable SPRR/GXF state\n");
+        hv_secondary_info.sprr_config = 0;
+        hv_secondary_info.gxf_config = 0;
+    } else {
+        hv_secondary_info.sprr_config = mrs(SYS_IMP_APL_SPRR_CONFIG_EL1);
+        if (hv_secondary_info.sprr_config & SPRR_CONFIG_EN)
+            hv_secondary_info.gxf_config = mrs(SYS_IMP_APL_GXF_CONFIG_EL1);
+    }
+
+#if defined(ENABLE_VGIC_MODULE) && !defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
+    hv_vgicv3_enable_virtual_interrupts();
+    hv_vgicv3_init_list_registers();
+#endif
+
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+
+    if (caps->disable_counter_redirect && cpu_features->counter_redirect) {
+        msr(SYS_IMP_APL_AGTCNTRDIR_EL1, AGTCNTRDIR_DISABLE | AGTCNTRDIR_EL0_TRAP_CTL);
+        msr(SYS_IMP_APL_AGTCNTRDIR_EL12, AGTCNTRDIR_DISABLE | AGTCNTRDIR_EL0_TRAP_CTL);
+        sysop("isb");
+        msr(CNTHCTL_EL2, hv_secondary_info.cnthctl);
+        sysop("isb");
+        printf("HV: chip 0x%x: architectural counter redirect selected for raw Mu guest\n",
+               chip_id);
+    }
+
+    if (cpu_features->counter_redirect) {
+        hv_secondary_info.agt_cnt_rdir_el1 = mrs(SYS_IMP_APL_AGTCNTRDIR_EL1);
+        hv_secondary_info.agt_cnt_rdir_el12 = mrs(SYS_IMP_APL_AGTCNTRDIR_EL12);
+    }
+
+    printf("HV: Timer state CNTHCTL_EL2=0x%lx HCR_EL2=0x%lx\n", mrs(CNTHCTL_EL2), mrs(HCR_EL2));
+    if (caps->slow_primary_tick) {
+        hv_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
+        printf("HV: %s: arming safe primary EL2 liveness tick\n", caps->name);
+        hv_arm_tick(false);
+    } else {
+        printf("HV: Arming primary host tick\n");
+        hv_arm_tick(false);
+    }
+    hv_pinned_cpu = -1;
+    hv_want_cpu = -1;
+    hv_cpus_in_guest = BIT(smp_id());
+
+    u64 adt_base = caps->adt_36bit_va ? ADT_EL2_36_BIT : ADT_EL2_42_BIT;
+
+    u64 adt_size = ALIGN_UP(cur_boot_args.devtree_size, SZ_16K);
+    u64 adt_guard = adt_size < 0x200000ULL ? 0x200000ULL : adt_size;
+    int adt_mapped = 0;
+    if (caps->map_el2_adt_alias) {
+        /*
+         * Standalone boot identity-maps [0x4000, phys_base), which covers the unpopulated
+         * EL2 ADT alias window (e.g. 0x5300000000 on T6000). Unmap a 2 MiB guard region
+         * before remapping the live ADT so guest drivers mapping a fixed ADT window (such
+         * as 0x7C000 in AppleAdtCore.h) cannot trigger an L2C fabric SError via speculative
+         * prefetch on [adt_base + adt_size, ...).
+         */
+        if (chip_id != T8152)
+            adt_mapped = hv_unmap(adt_base, adt_guard);
+        if (adt_mapped >= 0)
+            adt_mapped = hv_map_hw(adt_base, (u64)adt, adt_size);
+    }
+    if (adt_mapped < 0) {
+        printf("HV: cannot map the Mu ADT alias\n");
+        hv_windows_mtp_stop();
+        hv_windows_quarantine();
+        return -1;
+    }
+    if (caps->map_el2_adt_alias) {
+        sysop("dsb ishst");
+        sysop("tlbi vmalls12e1is");
+        sysop("dsb ish");
+        sysop("isb");
+    }
+
+    if (chip_id == T8103) {
+        /* Apple T8103 apcie rejects Device-nGnRnE accesses to PCIe BAR space with L2C
+         * ACCESS_FAULT (INF=1). Ensure [0x6a0000000, 0x700000000) is mapped Stage-2
+         * Device-nGnRE on both proxy and standalone boots. */
+        if (hv_map_hw_ngnre(0x6a0000000ULL, 0x6a0000000ULL, 0x60000000ULL) < 0) {
+            printf("HV: failed to map T8103 PCIe BAR space as Device-nGnRE\n");
+            hv_windows_mtp_stop();
+            hv_windows_quarantine();
+            return -1;
+        }
+    }
+
+#ifdef WINDOWS_AUDIO
+    /*
+     * AOP audio on a host-launched J813 (hv_audio_j813.c): the RO handoff page and the dart-aop
+     * DMA arena for AppleAopAudio, on top of the host's mappings, as the standalone boot does.
+     * Its buffers come from Aura's heap, below guest RAM. J8MEDCAP reports it to the driver
+     * only once it is ready. Not fatal.
+     */
+    if (chip_id == T8142 && !hv_standalone_mu_active() && hv_audio_j813_prepare() < 0)
+        printf("HV: T8142: audio setup failed (non-fatal)\n");
+#endif
+
+    hv_windows_secboot_guest_enter((const struct boot_args *)regs[0]);
+
+    /* T8152: wire Borealis (and any unified 4-tier direct pass-through) BEFORE verification. */
+    if (caps->needs_t8152_preflight) {
+        bool allow_usb = false;
+        bool allow_gpu_disp = false;
+        const struct boot_args *gba = (const struct boot_args *)regs[0];
+        u64 ram_lo = 0, ram_sz = 0;
+        if (hv_t8152_guest_ram(&ram_lo, &ram_sz) && gba &&
+            (u64)gba >= ram_lo && (u64)gba + sizeof(*gba) <= ram_lo + ram_sz &&
+            gba->devtree_size > 0 && gba->devtree_size <= (4UL << 20)) {
+            u64 gadt_pa = (u64)gba->devtree - gba->virt_base + gba->phys_base;
+            if (gadt_pa >= ram_lo && gadt_pa + gba->devtree_size <= ram_lo + ram_sz) {
+                int gchosen = adt_path_offset((const void *)gadt_pa, "/chosen");
+                u32 v = 0;
+                if (gchosen >= 0 &&
+                    ADT_GETPROP((const void *)gadt_pa, gchosen, "aura,windows-usb-j804-v1", &v) ==
+                        sizeof(v) &&
+                    v == 1)
+                    allow_usb = true;
+                v = 0;
+                if (gchosen >= 0 &&
+                    ((ADT_GETPROP((const void *)gadt_pa, gchosen,
+                                  HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &v) == sizeof(v) &&
+                      v == 1) ||
+                     adt_getprop((const void *)gadt_pa, gchosen, HV_WINDOWS_GPU_FW_PROPERTY, NULL)))
+                    allow_gpu_disp = true;
+            }
+        }
+        bool allow_cpufreq = hv_windows_cpufreq_owned();
+        bool unified_direct = hv_standalone_mu_active() || allow_usb || allow_cpufreq ||
+                              allow_gpu_disp || hv_windows_mtp_enabled();
+        bool allow_ans = unified_direct && !(hv_windows_flags & HV_WINDOWS_T8152_AHCI);
+        if (unified_direct) {
+            if (hv_borealis_j804_unified_prepare(allow_ans, allow_usb, allow_cpufreq,
+                                                 allow_gpu_disp) < 0) {
+                hv_host_timer_write_ctl(0);
+                hv_cpus_in_guest = 0;
+                hv_windows_mtp_stop();
+                hv_windows_quarantine();
+                return -1;
+            }
+            hv_aic_alias_t8152_unified(true);
+        }
+        if (hv_borealis_j804_prepare() < 0 ||
+            hv_t8152_verify((u64)entry, regs[0], hv_secondary_info.hcr,
+                            hv_windows_flags & HV_WINDOWS_FB_SHADOW) < 0 ||
+            hv_ahci_verify() < 0 || hv_input_verify() < 0 || hv_scanout_verify() < 0) {
+            if (unified_direct)
+                hv_aic_alias_t8152_unified(false);
+            hv_host_timer_write_ctl(0); /* the primary host tick armed above */
+            hv_cpus_in_guest = 0;
+            hv_windows_mtp_stop();
+            hv_windows_quarantine();
+            return -1;
+        }
+    }
+
+    hv_t8152_quiesce_guest_vtimer(true);
+    hv_ahci_guest_entered();
+    hv_input_guest_entered();
+    hv_scanout_guest_entered();
+    /* T8152 CPPC: raise E/P/M clusters to full clocks and hook the dynamic DVFS page. */
+    hv_cppc_guest_entered();
+    /* T8152 SMC Power: hook battery/AC + keyboard backlight page and sample SMC. */
+    hv_power_guest_entered();
+    hv_fatal_armed = caps->arm_hv_fatal;
+    if (caps->preferred_tick_cpu >= 0 && hv_tick_cpu_req == -1 &&
+        boot_cpu_idx != caps->preferred_tick_cpu && smp_is_alive(caps->preferred_tick_cpu)) {
+        hv_tick_cpu_req = caps->preferred_tick_cpu;
+        printf("HV: %s: offloading host tick to E-core CPU %d once online (boot CPU %d)\n",
+               caps->name, hv_tick_cpu_req, boot_cpu_idx);
+    }
+    hv_tick_cpu_last = -1;
+    if (hv_tick_cpu_req >= 0 && hv_tick_cpu_req != boot_cpu_idx)
+        printf("HV: host tick: CPU %d while it is in the guest, the boot CPU %d until then and "
+               "whenever it is not\n",
+               hv_tick_cpu_req, boot_cpu_idx);
+    else
+        printf("HV: host tick: the boot CPU %d\n", boot_cpu_idx);
+    printf("HV: Entering guest at %p (x0=0x%lx)\n", entry, regs[0]);
+    /* G5b: the once-a-minute status (GPU SUM) counts guest-run time from here. */
+    hv_status_guest_entered(mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0));
+    hv_nv2_cpu_arm();
+    hv_refresh_pmccntr_fastpath();
+    if (hv_standalone_mu_active()) {
+        if (cpu_features->apple_sysregs_unlocked) {
+            u64 sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+            if (sts & (L2C_ERR_STS_ACCESS_FAULT | L2C_ERR_STS_RECURSIVE_FAULT))
+                msr(SYS_IMP_APL_L2C_ERR_STS, sts);
+        }
+        fb_set_active(false);
+        hv_arm_tick(false);
+        sysop("isb");
+    }
+    hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
+    hv_pmccntr_fastpath_enabled = 0;
+
+    __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
+    spin_lock(&bhl);
+
+    hv_started_cpus[boot_cpu_idx] = false;
+    spin_unlock(&bhl);
+    int result = hv_join_cpus();
+    if (!result) {
+        if (!hv_windows_mtp_stop()) {
+            hv_windows_quarantine();
+            result = -1;
+        }
+        hv_windows_serial_finish();
+        /* G5b C-3: one of the few lines that may wait for the host, at most 2 s (no bhl here). */
+        iodev_console_must_deliver(2000);
+        printf("HV: All CPUs exited\n");
+        iodev_console_must_deliver(0);
+    }
+    /* Once, drained or not; see docs/windows-tlbi-trap-count.md. */
+    hv_report_tlbi_traps();
+    int status = result ? result : __atomic_load_n(&hv_windows_exit_reason, __ATOMIC_ACQUIRE);
+    hv_fatal_armed = false;
+    hv_ahci_guest_exited(status);
+    hv_input_guest_exited(status);
+    hv_scanout_guest_exited(status);
+    hv_power_guest_exited();
+    return status;
+}
+
+static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
+{
+    if (cpu_features->apple_sysregs_unlocked)
+        gxf_init();
+
+    msr(VBAR_EL1, _hv_vectors_start);
+
+    //
+    // windows-native-aic: secondary-CPU HCR_EL2 site. info->hcr is the value hv_init()
+    // computed on the boot CPU (see the primary HCR_EL2 comment there) captured by
+    // hv_start() above; this core gets the identical IMO-clear/FMO-set configuration,
+    // not a re-derived one, so there is nothing native-AIC-specific to add here beyond
+    // this note.
+    //
+    hv_write_hcr(info->hcr);
+    hv_trap_smc_chicken();
+    if (hv_soc_caps_get()->require_wfi_wfe_trap &&
+        (mrs(HCR_EL2) & (HCR_TWI | HCR_TWE)) != (HCR_TWI | HCR_TWE))
+        hv_safe_reset("secondary without HCR_EL2.TWI/TWE");
+    if (cpu_features->apple_sysregs_unlocked)
+        msr(HACR_EL2, info->hacr);
+    msr(VTCR_EL2, info->vtcr);
+    msr(VTTBR_EL2, info->vttbr);
+    msr(MDCR_EL2, info->mdcr);
+    msr(MDSCR_EL1, info->mdscr);
+    if (cpu_features->apple_sysregs_unlocked) {
+        msr(SYS_IMP_APL_AMX_CTL_EL2, info->amx_ctl);
+        msr(SYS_IMP_APL_APVMKEYLO_EL2, info->apvmkeylo);
+        msr(SYS_IMP_APL_APVMKEYHI_EL2, info->apvmkeyhi);
+        msr(SYS_IMP_APL_APSTS_EL12, info->apsts);
+    }
+    msr(ACTLR_EL2, info->actlr_el2);
+    hv_guest_actlr_write(info->actlr_el1);
+    if (cpu_features->apple_sysregs_unlocked) {
+        msr(SYS_IMP_APL_SPRR_CONFIG_EL1, info->sprr_config);
+        if (info->sprr_config & SPRR_CONFIG_EN)
+            msr(SYS_IMP_APL_GXF_CONFIG_EL1, info->gxf_config);
+    }
+
+    hv_t8152_quiesce_guest_vtimer(false);
+
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+    /* T8152: a CPU started by the guest OS gets a CPU interface fresh from reset. */
+    hv_t8152_gic_cpu_start();
+    /* APs started by Windows inherit the post-EBS FIQ bridge policy. */
+    hv_native_aic_enter_cpu();
+#elif defined(ENABLE_VGIC_MODULE)
+    hv_vgicv3_enable_virtual_interrupts();
+    hv_vgicv3_init_list_registers();
+#endif
+
+    hv_configure_guest_wfi_mode();
+    hv_enable_trap_smc();
+
+    // For M3 and up, CNTHCTL_EL2 must be written after the counter redirection
+    if (cpu_features->counter_redirect) {
+        msr(SYS_IMP_APL_AGTCNTRDIR_EL1, info->agt_cnt_rdir_el1);
+        msr(SYS_IMP_APL_AGTCNTRDIR_EL12, info->agt_cnt_rdir_el12);
+    }
+    sysop("isb");
+    msr(CNTHCTL_EL2, info->cnthctl);
+
+    if (gxf_enabled())
+        gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
+
+    if (hv_standalone_mu_active() && cpu_features->apple_sysregs_unlocked) {
+        u64 sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+        if (sts & (L2C_ERR_STS_ACCESS_FAULT | L2C_ERR_STS_RECURSIVE_FAULT))
+            msr(SYS_IMP_APL_L2C_ERR_STS, sts);
+        sysop("isb");
+    }
+
+    if (hv_soc_caps_get()->defer_secondary_tick)
+        printf("HV: %s: deferring secondary EL2 host tick during Mu/NVMe bring-up\n",
+               hv_soc_caps_get()->name);
+    else
+        hv_arm_tick(true);
+    if (arm_nv2)
+        hv_nv2_cpu_arm();
+    else if (hv_sw_vel2_active())
+        hv_sw_vel2_enter_nonvm_child();
+}
+
+/*
+ * Cached EL2 stacks for T8142 secondaries; see docs/windows-secondary-el2-stack.md.
+ *
+ * Production keeps these cores' own stacks in the SMP block that smp_t8142_block_init() maps
+ * with mmu_map_uncached(), i.e. Device-nGnRnE, because a core with its MMU off shares it.
+ * hv_enter_guest() erets with SP_EL2 on whatever stack it runs on, so a secondary used to
+ * take every guest exception -- frame, C handlers, restore -- through device memory: 20-27 us
+ * per EL2 entry on boot 144 against 0.3-0.5 us on the boot CPU.  Give each one a cached stack
+ * for the guest's lifetime instead.  Heap, never .bss/.data: iBoot can lock CTRR over the boot
+ * object so that a secondary's stores into the image fault.
+ */
+#define HV_SECONDARY_STACK_SIZE SECONDARY_STACK_SIZE
+
+static u8 *hv_secondary_stacks[MAX_CPUS];
+
+void hv_enter_guest_on_stack(u64 x0, u64 x1, u64 x2, u64 x3, void *entry, void *stack_top);
+
+/* Boot CPU, before the secondary's first guest entry.  On failure the CPU keeps today's stack. */
+static void hv_prepare_secondary_stack(int cpu)
+{
+    u64 smp_base, smp_size;
+
+    if (hv_secondary_stacks[cpu] || !smp_secondary_block(&smp_base, &smp_size))
+        return;
+
+    u8 *stack = memalign(SZ_16K, HV_SECONDARY_STACK_SIZE);
+    u64 start = (u64)stack, end = start + HV_SECONDARY_STACK_SIZE;
+    bool ctrr_overlap = false;
+    static const enum ctxr_range ro_ranges[] = {CTRR_RANGE_C, CTRR_RANGE_D};
+    for (size_t i = 0; stack && i < ARRAY_SIZE(ro_ranges); i++) {
+        u64 lo = 0, hi = 0;
+        if (ctxr_range(ro_ranges[i], &lo, &hi) && hv_ctxr_ranges_overlap(start, end, lo, hi))
+            ctrr_overlap = true;
+    }
+    if (!stack || ctrr_overlap || (start < (u64)_end && end > (u64)_base) ||
+        (start < smp_base + smp_size && end > smp_base)) {
+        printf("HV: CPU %d keeps its uncached SMP stack (no usable heap stack)\n", cpu);
+        return;
+    }
+    memset(stack, 0, HV_SECONDARY_STACK_SIZE);
+    /* Nothing stale at the point of coherency for a core that has had its caches off. */
+    dc_civac_range(stack, HV_SECONDARY_STACK_SIZE);
+    sysop("dsb sy");
+    hv_secondary_stacks[cpu] = stack;
+}
+
+static void hv_enter_secondary(void *entry, u64 regs[4])
+{
+    u8 *stack = hv_secondary_stacks[smp_id()];
+
+    if (stack) {
+        /*
+         * The trampoline moves SP with DAIF fully masked and restores DAIF before
+         * hv_enter_guest() reads it, so the guest's first PSTATE is unchanged.
+         * hv_exit_guest() comes back through it, and it puts SP back on this frame before
+         * we return to the SMP wait loop.
+         */
+        hv_enter_guest_on_stack(regs[0], regs[1], regs[2], regs[3], entry,
+                                stack + HV_SECONDARY_STACK_SIZE);
+    } else {
+        hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
+    }
+
+    spin_lock(&bhl);
+
+    printf("HV: Exiting from CPU %d\n", smp_id());
+
+    __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
+
+    hv_started_cpus[smp_id()] = false;
+    spin_unlock(&bhl);
+
+    /* PSCI CPU_OFF: this core is back in aura's spin table, ready for CPU_ON. */
+    hv_psci_cpu_parked(smp_id());
+}
+
+int hv_start_secondary(int cpu, void *entry, u64 regs[4])
+{
+    if (cpu < 0 || cpu >= MAX_CPUS || cpu == boot_cpu_idx || !regs || hv_shutdown_failed)
+        return -1;
+
+    printf("HV: Initializing secondary %d\n", cpu);
+    iodev_console_flush();
+
+    /*
+     * A core that the guest turned off with PSCI CPU_OFF may still be on its
+     * way out of hv_enter_secondary(); join that call before the next one.
+     */
+    u64 ignored;
+    if (smp_wait_timed(cpu, &ignored, 1000) == SMP_TIMEOUT)
+        return SMP_TIMEOUT;
+
+    hv_setup_pending[cpu] = true;
+    int ret = mmu_init_secondary(cpu);
+    if (ret)
+        goto setup_failed;
+    iodev_console_flush();
+    ret = smp_call4(cpu, hv_init_secondary, (u64)&hv_secondary_info,
+                    (u64)hv_nv2_cpu_in_vel2(), 0, 0);
+    if (!ret)
+        ret = smp_wait(cpu, NULL);
+    if (ret)
+        goto setup_failed;
+    hv_setup_pending[cpu] = false;
+    iodev_console_flush();
+
+    hv_prepare_secondary_stack(cpu);
+    printf("HV: Entering guest secondary %d at %p (EL2 stack %p)\n", cpu, entry,
+           hv_secondary_stacks[cpu] ? hv_secondary_stacks[cpu] + HV_SECONDARY_STACK_SIZE
+                                    : smp_secondary_stack(cpu) + SECONDARY_STACK_SIZE);
+    memcpy(hv_secondary_regs[cpu], regs, sizeof(hv_secondary_regs[cpu]));
+    hv_started_cpus[cpu] = true;
+    __atomic_or_fetch(&hv_cpus_in_guest, BIT(cpu), __ATOMIC_ACQUIRE);
+
+    iodev_console_flush();
+    /* An acknowledgement timeout can still have a late guest entry. Retain
+     * the guest CPU state so exit waits for it instead of declaring it gone. */
+    ret = smp_call4(cpu, hv_enter_secondary, (u64)entry, (u64)hv_secondary_regs[cpu], 0, 0);
+    if (ret == SMP_TIMEOUT)
+        hv_shutdown_failed = true;
+    else if (ret) {
+        hv_started_cpus[cpu] = false;
+        __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(cpu), __ATOMIC_ACQUIRE);
+    }
+    return ret;
+
+setup_failed:
+    if (ret == SMP_TIMEOUT)
+        hv_shutdown_failed = true;
+    else
+        hv_setup_pending[cpu] = false;
+    return ret;
+}
+
+/* May also run while the exception proxy holds bhl. Do not acquire it here.
+ * Failure wins over every voluntary exit, including a racing SYSTEM_OFF. */
+static void hv_windows_request_exit(int reason)
+{
+    if (reason < 0) {
+        __atomic_store_n(&hv_windows_exit_reason, reason, __ATOMIC_RELEASE);
+    } else {
+        int expected = 0;
+        __atomic_compare_exchange_n(&hv_windows_exit_reason, &expected, reason, false,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++)
+        __atomic_store_n(&hv_should_exit[cpu], true, __ATOMIC_RELEASE);
+    /*
+     * A flag alone is not enough: a CPU only sees it on its next EL2 entry.  With
+     * defer_secondary_tick (T8142) secondaries have no host tick, and a guest that is
+     * shutting down parks its other cores with their timers off, so such a core may
+     * never enter EL2 again; the boot CPU parked that way never returns from
+     * hv_enter_guest().  The kick is a Fast IPI (FIQ), and hv_exc_fiq() checks the
+     * flag first.  It is latched, so a CPU that is at EL2 now takes it on its eret.
+     */
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu != smp_id() && __atomic_load_n(&hv_started_cpus[cpu], __ATOMIC_ACQUIRE))
+            hv_kick_cpu(cpu);
+    }
+}
+
+/* Request first, then let the exception proxy rendezvous/unlock/exit.
+ * The boot CPU also observes this flag and performs the normal join path. */
+void hv_windows_abort_guest(void)
+{
+    hv_windows_request_exit(-1);
+}
+
+/* Called from the unlocked synchronous SMC path. End the virtual machine;
+ * the physical host remains in the proxy for an explicit subsequent boot. */
+void hv_windows_system_exit(bool reset)
+{
+    hv_windows_request_exit(reset ? 2 : 1);
+    __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
+#ifdef ESP_STAGE2
+    /* Keep the strip on the panel from here to the reset: a stall names its step. */
+    hv_logstrip_force();
+#endif
+    printf("HV: Windows requested SYSTEM_%s on CPU %d; draining guest CPUs\n",
+           reset ? "RESET" : "OFF", smp_id());
+#ifdef ESP_STAGE2
+    hv_fb_logstrip_refresh();
+#endif
+    hv_exit_guest();
+}
+
+void hv_exit_cpu(int cpu)
+{
+    if (cpu == -1)
+        cpu = smp_id();
+
+    printf("HV: Requesting exit of CPU#%d from the guest\n", cpu);
+    if (cpu >= 0 && cpu < MAX_CPUS)
+        __atomic_store_n(&hv_should_exit[cpu], true, __ATOMIC_RELEASE);
+}
+
+/*
+ * Rendezvous budget.
+ *
+ * The old budget was 1,000,000 iterations of a bare acquire load.  That is not
+ * a duration: once every other CPU is parked on bhl the line stays clean in
+ * this CPU's cache and the loop retires in a couple of cycles per iteration,
+ * so the real budget was somewhere around 0.3-1 ms.  Nothing about the system
+ * guarantees a collection inside that window:
+ *
+ *  - The only lever on a CPU that is running guest code is the IPI, and on
+ *    this SoC that is an Apple Fast IPI delivered as an FIQ.  It is latched in
+ *    IPI_SR_EL1 so it cannot be lost, but it is not taken while the target is
+ *    already at EL2 (exception entry masks DAIF and hv_exc_entry() only clears
+ *    the SError bit).  Every microsecond the target spends inside EL2 is a
+ *    microsecond the requester spends spinning.
+ *  - Several EL2 entries return to the guest without ever calling
+ *    hv_exc_entry(), so they hold the CPU's hv_cpus_in_guest bit for their
+ *    whole duration -- and some of them printf() to the console, which at UART
+ *    speeds is milliseconds per line.  See the enumeration above
+ *    hv_rendezvous_quiesce() in hv_exc.c.
+ *  - The self-collection fallback cannot help: hv_exc_fiq()'s fast path re-arms
+ *    a non-interruptible CPU with hv_secondary_tick_interval, which is one full
+ *    second when ECV is available (HV_SLOW_TICK_RATE in this file).  That is
+ *    three orders of magnitude past the old budget.
+ *
+ * So make the budget an actual duration, re-arm the IPI at a fixed cadence
+ * inside it rather than exactly once, and -- most importantly -- do not kill
+ * the machine when it expires.
+ *
+ * Measured on the J414s: roughly half of all Windows boots were lost to "HV:
+ * Failed to rendezvous".  Before 575ca6c9 it always named CPU 0; afterwards it
+ * named a different CPU each time (0x40/CPU 6 in one capture, whose breadcrumb
+ * trail `57*89+xs` shows it had *completed* a slow-path MMIO emulation and
+ * returned to the guest).  The rendezvous is a time-coherence measure for the
+ * proxy -- it exists so every CPU re-enters the guest with the same
+ * CNTVOFF_EL2/stolen_time -- not a safety property.  A CPU that misses one
+ * picks up the current stolen_time at its next real hv_exc_exit() anyway.
+ * Trading a transient timebase skew on one core against destroying the boot is
+ * not a close call.
+ *
+ * Escalate only on evidence of a genuine hang: a CPU that is wedged (a stalled
+ * MMIO access, a core that never took the FIQ) will miss every rendezvous, so
+ * count consecutive misses and panic once the count is unambiguous.  That is
+ * ~1.3s of accumulated stall, which no transient can produce.
+ */
+#define HV_RENDEZVOUS_TIMEOUT_US    20000
+#define HV_RENDEZVOUS_IPI_PERIOD_US 250
+#define HV_RENDEZVOUS_MAX_MISSES    64
+
+/*
+ * Every hv_rendezvous() caller holds bhl (_hv_exc_proxy(), and hv_switch_cpu()
+ * from the proxy request handler, which runs inside uartproxy_run()), so this
+ * needs no atomics.
+ */
+static u32 hv_rendezvous_misses;
+
+static u64 hv_usecs_to_ticks(u32 usecs)
+{
+    return (mrs(CNTFRQ_EL0) * (u64)usecs) / 1000000;
+}
+
+void hv_rendezvous(void)
+{
+    if (!__atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE))
+        return;
+
+    /*
+     * Publish BEFORE the IPIs.  A CPU already inside one of the fast paths will
+     * not take the IPI until it next opens an FIQ window, and if it is
+     * servicing a dense stream of IMPDEF MSR traps that window may never come.
+     * The flag lets that CPU notice the rendezvous from inside the fast path
+     * itself rather than depending on interrupt delivery.
+     */
+    __atomic_store_n(&hv_rendezvous_pending, 1, __ATOMIC_RELEASE);
+
+    u64 ipi_period = hv_usecs_to_ticks(HV_RENDEZVOUS_IPI_PERIOD_US);
+    u64 now = hv_host_counter();
+    u64 deadline = now + hv_usecs_to_ticks(HV_RENDEZVOUS_TIMEOUT_US);
+    u64 next_ipi = now; /* fire the first round immediately */
+    u64 missing;
+
+    for (;;) {
+        missing = __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE);
+        if (!missing) {
+            __atomic_store_n(&hv_rendezvous_pending, 0, __ATOMIC_RELEASE);
+            hv_rendezvous_misses = 0;
+            return;
+        }
+
+        now = hv_host_counter();
+
+        if ((s64)(now - next_ipi) >= 0) {
+            /*
+             * Re-IPI on a cadence, not just once.  A CPU that was at EL2 with
+             * FIQs masked when the first IPI landed does take it on its next
+             * eret, so the retry is usually redundant -- but it costs nothing
+             * here and it is the only recovery if an edge is ever dropped.
+             * Poke only the CPUs still marked in-guest: one that has already
+             * left is parked on bhl or legitimately back in the guest, and a
+             * spurious IPI there is a cost paid by the guest.
+             */
+            for (int i = 0; i < MAX_CPUS; i++) {
+                if (i != smp_id() && hv_started_cpus[i] && (missing & BIT(i))) {
+                    hv_kick_cpu(i);
+                }
+            }
+            next_ipi = now + ipi_period;
+        }
+
+        if ((s64)(now - deadline) >= 0)
+            break;
+    }
+
+    __atomic_store_n(&hv_rendezvous_pending, 0, __ATOMIC_RELEASE);
+
+    if (++hv_rendezvous_misses >= HV_RENDEZVOUS_MAX_MISSES)
+        hv_panic("HV: %u consecutive failed rendezvous, missing CPUs: 0x%lx (current: %d)\n",
+                 hv_rendezvous_misses, missing, smp_id());
+
+    /*
+     * Loud, but not fatal.  The missing CPU keeps running the guest with a
+     * stale CNTVOFF_EL2 until its next hv_exc_exit(); the proxy transaction we
+     * are about to run proceeds without it.
+     */
+    printf("HV: rendezvous incomplete after %d us (miss %u of %d), missing CPUs: 0x%lx "
+           "(current: %d); continuing\n",
+           HV_RENDEZVOUS_TIMEOUT_US, hv_rendezvous_misses, HV_RENDEZVOUS_MAX_MISSES, missing,
+           smp_id());
+}
+
+bool hv_switch_cpu(int cpu)
+{
+    if (cpu > MAX_CPUS || cpu < 0 || !hv_started_cpus[cpu]) {
+        printf("HV: CPU #%d is inactive or invalid\n", cpu);
+        return false;
+    }
+    printf("HV: switching to CPU #%d\n", cpu);
+    hv_want_cpu = cpu;
+    hv_rendezvous();
+    return true;
+}
+
+void hv_pin_cpu(int cpu)
+{
+    hv_pinned_cpu = cpu;
+}
+
+int hv_windows_set_tick_cpu(s64 cpu)
+{
+    if (hv_windows_entered) {
+        printf("HV: host tick CPU: refused, the guest session has already started\n");
+        return -1;
+    }
+    if (cpu == -1) {
+        hv_tick_cpu_req = -1;
+        return 0;
+    }
+    if (cpu < 0 || cpu >= MAX_CPUS || boot_cpu_idx == -1 ||
+        (cpu != boot_cpu_idx && !smp_is_alive(cpu))) {
+        printf("HV: host tick CPU: refused, CPU %ld is not a live CPU\n", (long)cpu);
+        return -1;
+    }
+    hv_tick_cpu_req = (int)cpu;
+    printf("HV: host tick CPU %d requested (boot CPU %d)\n", hv_tick_cpu_req, boot_cpu_idx);
+    return 0;
+}
+
+/*
+ * The CPU that runs hv_tick() now: the requested one while it is in the guest, else the boot
+ * CPU (before the guest OS starts it, after a PSCI CPU_OFF, and by default).  Read on every FIQ;
+ * the handover is self-correcting because each CPU re-arms its own timer by what this returns
+ * (hv_exc_fiq(): tick rate on the owner, the secondary interval elsewhere).
+ */
+int hv_tick_owner(void)
+{
+    int cpu = __atomic_load_n(&hv_tick_cpu_req, __ATOMIC_RELAXED);
+
+    if (cpu < 0 || cpu >= MAX_CPUS || cpu == boot_cpu_idx ||
+        !__atomic_load_n(&hv_started_cpus[cpu], __ATOMIC_ACQUIRE))
+        return boot_cpu_idx;
+    return cpu;
+}
+
+void hv_write_hcr(u64 val)
+{
+    val = hv_t8152_hcr_filter(val);
+    if (gxf_enabled() && !in_gl12())
+        gl2_call(hv_write_hcr, val, 0, 0, 0);
+    else
+        msr(HCR_EL2, val);
+}
+
+u64 hv_get_spsr(void)
+{
+    if (in_gl12())
+        return mrs(SYS_IMP_APL_SPSR_GL1);
+    else
+        return mrs(SPSR_EL2);
+}
+
+void hv_set_spsr(u64 val)
+{
+    if (in_gl12())
+        return msr(SYS_IMP_APL_SPSR_GL1, val);
+    else
+        return msr(SPSR_EL2, val);
+}
+
+u64 hv_get_esr(void)
+{
+    if (in_gl12())
+        return mrs(SYS_IMP_APL_ESR_GL1);
+    else
+        return mrs(ESR_EL2);
+}
+
+u64 hv_get_far(void)
+{
+    if (in_gl12())
+        return mrs(SYS_IMP_APL_FAR_GL1);
+    else
+        return mrs(FAR_EL2);
+}
+
+u64 hv_get_afsr1(void)
+{
+    if (in_gl12())
+        return mrs(SYS_IMP_APL_AFSR1_GL1);
+    else
+        return mrs(AFSR1_EL2);
+}
+
+u64 hv_get_elr(void)
+{
+    if (in_gl12())
+        return mrs(SYS_IMP_APL_ELR_GL1);
+    else
+        return mrs(ELR_EL2);
+}
+
+void hv_set_elr(u64 val)
+{
+    if (in_gl12())
+        return msr(SYS_IMP_APL_ELR_GL1, val);
+    else
+        return msr(ELR_EL2, val);
+}
+
+/*
+ * Bound a guest-WFI wait held at EL2; see HV_WFI_WAKE_RATE.
+ *
+ * Uses the same timer as the host tick. The per-CPU periodic deadline remains
+ * independent of this short wake: an early expiry services pending interrupts
+ * and fast host I/O, while full housekeeping waits for its genuine deadline.
+ * Arm the earlier deadline so repeated WFI wakes cannot postpone housekeeping.
+ */
+void hv_arm_wfi_wake(void)
+{
+    u64 wake = __atomic_load_n(&hv_wfi_wake_interval, __ATOMIC_RELAXED);
+    int primary = hv_pinned_cpu == -1 ? hv_tick_owner() : hv_pinned_cpu;
+    if (hv_sleep_is_prepared() && smp_id() != primary) {
+        u64 slow = mrs(CNTFRQ_EL0) / HV_STANDBY_SECONDARY_WFI_WAKE_RATE;
+        if (slow > wake)
+            wake = slow;
+    }
+
+    if (hv_host_timer_uses_cnthp()) {
+        u64 interval = smp_id() == primary ? __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE)
+                                           : hv_secondary_tick_interval;
+        u64 now = hv_host_counter();
+        struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
+        hv_tick_deadline_init(state, now, interval);
+        hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, wake));
+        hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
+    } else {
+        /* Never postpone an earlier armed host tick (e.g. T8152's 5 kHz scanout tick
+         * on the tick-owner CPU, where hv_tick_interval < hv_wfi_wake_interval).
+         * Unconditionally writing hv_wfi_wake_interval (1 ms) on every guest WFI
+         * starved hv_tick() -> hv_scanout_tick() to ~0.5-1 Hz whenever the tick CPU
+         * took short WFIs (< 1 ms), dropping guest vblank/scanout delivery to ~0.5 FPS. */
+        u64 ctl = mrs(CNTP_CTL_EL0);
+        s64 rem = (s64)(s32)mrs(CNTP_TVAL_EL0);
+        if (!(ctl & CNTx_CTL_ENABLE) || (ctl & CNTx_CTL_IMASK) || rem > (s64)wake) {
+            hv_host_timer_write_tval(wake);
+            hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
+        }
+    }
+}
+
+/*
+ * The guest's Modern Standby epoch.  Offered only where guest timers are the real EL02 timers and
+ * cross-CPU kicks are Fast IPIs: there the WFI wake delivers no timer or IPI, it only paces the
+ * idle-path polling.  The polling-IPI carrier (no Fast IPI, hv_kick_cpu()) and nested EL2 depend
+ * on the full rate and never advertise it.
+ */
+bool hv_standby_wake_supported(void)
+{
+    return hv_soc_caps_get()->supports_standby_wake && hv_fast_ipi() &&
+           !hv_windows_nested_el2_enabled();
+}
+
+static void hv_standby_apply_enter_locked(u64 standby_interval)
+{
+    u64 cur_tick = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
+
+    __atomic_store_n(&hv_standby_active, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&hv_standby_entries, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_wfi_wake_interval, standby_interval, __ATOMIC_RELEASE);
+    if (!hv_soc_caps_get()->slow_primary_tick && cur_tick < standby_interval) {
+        hv_standby_saved_tick_interval = cur_tick;
+        hv_standby_tick_lowered = true;
+        __atomic_store_n(&hv_tick_interval, standby_interval, __ATOMIC_RELEASE);
+    }
+}
+
+static void hv_standby_apply_exit_locked(u64 active_interval)
+{
+    __atomic_store_n(&hv_standby_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&hv_wfi_wake_interval, active_interval, __ATOMIC_RELEASE);
+    if (hv_standby_tick_lowered) {
+        __atomic_store_n(&hv_tick_interval, hv_standby_saved_tick_interval, __ATOMIC_RELEASE);
+        hv_standby_tick_lowered = false;
+    }
+}
+
+void hv_standby_pacing_enter(u32 client)
+{
+    u64 cntfrq = mrs(CNTFRQ_EL0);
+
+    spin_lock(&hv_standby_lock);
+    u32 prev = hv_standby_clients;
+    hv_standby_clients |= client;
+    if (!prev && hv_standby_clients)
+        hv_standby_apply_enter_locked(cntfrq / HV_STANDBY_WFI_WAKE_RATE);
+    spin_unlock(&hv_standby_lock);
+}
+
+void hv_standby_pacing_exit(u32 client)
+{
+    u64 cntfrq = mrs(CNTFRQ_EL0);
+
+    spin_lock(&hv_standby_lock);
+    u32 prev = hv_standby_clients;
+    hv_standby_clients &= ~client;
+    if (prev && !hv_standby_clients)
+        hv_standby_apply_exit_locked(cntfrq / HV_WFI_WAKE_RATE);
+    spin_unlock(&hv_standby_lock);
+}
+
+/* HV_STANDBY_CTL_*: see hv.h.  Reached from hv_handle_aura_call() on the unlocked fast path. */
+u64 hv_standby_ctl(u64 op)
+{
+    u64 cntfrq = mrs(CNTFRQ_EL0);
+
+    if (op == HV_STANDBY_CTL_QUERY)
+        return (u64)__atomic_load_n(&hv_standby_active, __ATOMIC_ACQUIRE) |
+               ((u64)__atomic_load_n(&hv_standby_entries, __ATOMIC_RELAXED) << 32);
+    if (op == HV_STANDBY_CTL_ENTER) {
+        if (!hv_standby_wake_supported())
+            return 0;
+        spin_lock(&hv_standby_lock);
+        u32 prev = hv_standby_clients;
+        hv_standby_clients |= HV_STANDBY_CLIENT_STBY;
+        if (!prev)
+            hv_standby_apply_enter_locked(cntfrq / HV_STANDBY_WFI_WAKE_RATE);
+        spin_unlock(&hv_standby_lock);
+        return 1;
+    }
+    if (op == HV_STANDBY_CTL_EXIT) {
+        /* Never refused, so the full rate always comes back. */
+        spin_lock(&hv_standby_lock);
+        u32 prev = hv_standby_clients;
+        hv_standby_clients &= ~HV_STANDBY_CLIENT_STBY;
+        if (prev && !hv_standby_clients)
+            hv_standby_apply_exit_locked(cntfrq / HV_WFI_WAKE_RATE);
+        spin_unlock(&hv_standby_lock);
+        return 1;
+    }
+    return 0;
+}
+
+void hv_arm_tick(bool secondary)
+{
+    u64 primary_interval = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
+    u64 interval = secondary ? hv_secondary_tick_interval : primary_interval;
+
+    if (hv_host_timer_uses_cnthp()) {
+        int primary = hv_pinned_cpu == -1 ? boot_cpu_idx : hv_pinned_cpu;
+        bool is_secondary = smp_id() != primary;
+        interval = is_secondary ? hv_secondary_tick_interval : primary_interval;
+        u64 now = hv_host_counter();
+        struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
+        hv_tick_deadline_init(state, now, interval);
+        if (is_secondary)
+            hv_tick_deadline_complete(state, now);
+        u64 delay_cap = interval;
+        if (!is_secondary && hv_soc_caps_get()->slow_primary_tick && hv_fb_shadow_active()) {
+            u64 fb_interval = mrs(CNTFRQ_EL0) / 15;
+            if (fb_interval && fb_interval < delay_cap)
+                delay_cap = fb_interval;
+        }
+        hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, delay_cap));
+        hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
+    } else {
+        hv_host_timer_write_tval(interval);
+        hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
+    }
+}
+
+bool hv_mask_pending_tick(void)
+{
+    u64 ctl = hv_host_timer_read_ctl();
+
+    if (ctl != (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE))
+        return false;
+
+    ctl = CNTx_CTL_ISTATUS | CNTx_CTL_IMASK | CNTx_CTL_ENABLE;
+    hv_host_timer_write_ctl(ctl);
+    /* Synchronize the IMASK write so ISR_EL1.F reflects the cleared timer FIQ immediately. */
+    sysop("isb");
+
+    return true;
+}
+
+void hv_maybe_exit(void)
+{
+    if (__atomic_load_n(&hv_should_exit[smp_id()], __ATOMIC_ACQUIRE)) {
+        hv_exit_guest();
+    }
+}
+
+#ifdef ENABLE_GUEST_PC_SAMPLER
+/*
+ * See ENABLE_GUEST_PC_SAMPLER in config.h.  Driven from the EL2 host tick, so
+ * it reports guest progress even when the guest has stopped producing output
+ * of its own -- which is the normal state once an EFI application takes the
+ * console.
+ *
+ * The per-sample PC delta is the useful part: a guest making progress moves by
+ * large and irregular amounts, while one wedged in a spin loop stays inside a
+ * span of a few dozen bytes.  SPSR and VBAR_EL1 then say which kind of stall
+ * it is:
+ *   - VBAR_EL1 moving off the firmware's vector table proves the guest has
+ *     installed its own exception handlers, so firmware-side assists no longer
+ *     see the guest's traps at all.
+ *   - SPSR.I separates a guest sitting with interrupts masked (typically
+ *     inside an exception handler) from one spinning with them enabled
+ *     (typically waiting on an interrupt that is never delivered).
+ */
+static void hv_sample_guest_pc(struct exc_info *ctx)
+{
+    static u32 ticks;
+    static u64 seq;
+    static u64 prev_pc;
+
+    /*
+     * The host tick rate is chip-dependent -- T8142 deliberately runs the
+     * primary tick at HV_SLOW_TICK_RATE, not HV_TICK_RATE -- so derive the
+     * reporting interval from the interval actually armed.  Keying off the
+     * compile-time constant instead silently stretches the report period by
+     * the ratio between the two rates.
+     */
+    u32 per_report = 1;
+    if (hv_tick_interval)
+        per_report = (u32)(mrs(CNTFRQ_EL0) / hv_tick_interval);
+    if (per_report < 1)
+        per_report = 1;
+
+    if (++ticks < per_report)
+        return;
+    ticks = 0;
+
+    u64 pc = ctx->elr;
+    s64 delta = (s64)(pc - prev_pc);
+
+    u64 n = seq++;
+
+    printf("HV: guest[%ld] pc=0x%lx d=%s0x%lx spsr=0x%lx EL%ld%s vbar_el1=0x%lx "
+           "sp_el1=0x%lx lr=0x%lx\n",
+           n, pc, delta < 0 ? "-" : "+", delta < 0 ? (u64)-delta : (u64)delta, ctx->spsr,
+           (ctx->spsr >> 2) & 3, (ctx->spsr & BIT(7)) ? " I-masked" : "", mrs(VBAR_EL12),
+           ctx->sp[1], ctx->regs[30]);
+
+    /*
+     * The guest's own EL1 fault state.  A guest stopped inside its exception
+     * path leaves the triage registers standing, and the ESR exception class
+     * names the failure outright rather than leaving it to inference.
+     *
+     * These MUST use the _EL12 aliases.  m1n1 runs at EL2 with HCR_EL2.E2H
+     * set, and under E2H the plain _EL1 register names are redirected to their
+     * _EL2 counterparts when named from EL2 -- so mrs(ESR_EL1) here would
+     * silently report ESR_EL2, i.e. m1n1's own last trap, not the guest's
+     * fault.  Same reason hv.c writes the guest's vectors via VBAR_EL12.
+     *
+     * x1/x2/x3 are printed alongside because a guest fault-capture stub has
+     * typically just read ELR/SPSR/ESR into them, so they corroborate the
+     * sysregs independently.
+     */
+    printf("HV: guest[%ld]   el1 esr=0x%lx ec=0x%lx elr=0x%lx far=0x%lx spsr_el1=0x%lx "
+           "x1=0x%lx x2=0x%lx x3=0x%lx\n",
+           n, mrs(ESR_EL12), (mrs(ESR_EL12) >> 26) & 0x3f, mrs(ELR_EL12), mrs(FAR_EL12),
+           mrs(SPSR_EL12), ctx->regs[1], ctx->regs[2], ctx->regs[3]);
+
+    /*
+     * For an undefined instruction, the opcode itself is the whole story: it
+     * names the register the hardware refused.  Fetch it rather than inferring
+     * from where the guest stopped.
+     */
+    if (mrs(ESR_EL12) == 0x02000000) {
+        u64 fault_pa = hv_translate(mrs(ELR_EL12), false, false, NULL);
+        if (fault_pa)
+            printf("HV: guest[%ld]   undef insn 0x%08x at 0x%lx\n", n, read32(fault_pa),
+                   mrs(ELR_EL12));
+    }
+
+    prev_pc = pc;
+}
+#endif
+
+static void hv_tick_host_io(struct exc_info *ctx)
+{
+    usb_proxy_ctl_service(uartproxy_iodev);
+    iodev_handle_events(uartproxy_iodev);
+    if (iodev_can_read(uartproxy_iodev)) {
+        printf("HV: User interrupt\n");
+        iodev_console_flush();
+        if (hv_pinned_cpu == -1 || hv_pinned_cpu == smp_id())
+            hv_exc_proxy(ctx, START_HV, HV_USER_INTERRUPT, NULL);
+    }
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+    /* Preserve the existing Mu/Windows readiness condition on every I/O service. */
+    if (!hv_host_timer_uses_cnthp() || hv_native_aic_mu_timer_active() ||
+        hv_native_aic_windows_active())
+#endif
+        hv_vuart_poll();
+}
+
+/*
+ * G5b C-3: the once-a-minute status block (hv_status.h), from the tick owner under bhl.  Every
+ * value is a counter some other path keeps; this only reads them (relaxed, no device access, no
+ * lock beyond the bhl it already holds) and prints through the console, which never waits.
+ */
+static void hv_status_tick(void)
+{
+    static u64 last_exits[HV_STATUS_CPUS];
+    u64 guest_s, now = mrs(CNTPCT_EL0), freq = mrs(CNTFRQ_EL0);
+    if (!hv_status_due(now, freq, &guest_s))
+        return;
+    struct hv_status_snapshot s = {
+        .guest_s = guest_s,
+        .soc_s = freq ? now / freq : 0,
+        .tick_cpu = smp_id(),
+        .boot_cpu = boot_cpu_idx,
+        .ahci_commands = hv_ahci_commands(),
+        .vuart_overruns = __atomic_load_n(&vuart_tx_overruns, __ATOMIC_RELAXED),
+    };
+    for (int cpu = 0; cpu < HV_STATUS_CPUS; cpu++) {
+        u64 n = cpu < MAX_CPUS ? __atomic_load_n(&hv_guest_diag[cpu].exits, __ATOMIC_RELAXED) : 0;
+        bool live = cpu < MAX_CPUS && __atomic_load_n(&hv_started_cpus[cpu], __ATOMIC_RELAXED);
+        s.exits[cpu] = live ? n - last_exits[cpu] : ~0UL;
+        last_exits[cpu] = n;
+    }
+    hv_input_counts(&s.input_ok, &s.input_bad);
+    struct iodev_console_stats con;
+    iodev_console_stats(uartproxy_iodev, &con);
+    s.con_dropped = con.dropped;
+    s.con_stalls = con.stalls;
+    s.con_longest_stall_us = con.longest_stall_us;
+    s.con_stalled_now_us = con.stalled_now_us;
+    s.con_longest_call_us = con.longest_call_us;
+    hv_status_print(&s);
+}
+
+void hv_tick(struct exc_info *ctx)
+{
+    struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
+    if (hv_host_timer_uses_cnthp()) {
+        u64 now = hv_host_counter();
+        hv_tick_deadline_init(state, now, hv_tick_interval);
+        if (!hv_tick_deadline_due(state, now)) {
+            /* A short WFI/FB expiry still refreshes the shadow and services host I/O,
+             * not the full 1 Hz scan/report housekeeping path. */
+            if (hv_soc_caps_get()->slow_primary_tick && hv_fb_shadow_active())
+                hv_fb_convert_tick();
+            hv_windows_serial_flush();
+            hv_tick_host_io(ctx);
+            return;
+        }
+    }
+    /*
+     * T8152: each stage below is announced with hv_fatal_stage(), which fences first
+     * (dsb sy; isb), so an SError a stage caused is taken at the next boundary with that
+     * stage still recorded for the fatal report.  D3 run 1's SError could not be placed
+     * between the converter and the translations that followed it; this is what tells them
+     * apart next time.  A no-op on other chips.
+     */
+    hv_wdt_pet();
+    if (smp_id() != hv_tick_cpu_last) {
+        /* SError A/B: the arm is in the log, with the time of each handover. */
+        printf("HV: host tick now on CPU %d (requested %d, boot CPU %d)\n", smp_id(),
+               hv_tick_cpu_req, boot_cpu_idx);
+        hv_tick_cpu_last = smp_id();
+    }
+    hv_windows_serial_flush();
+    hv_fatal_stage(HV_FATAL_STAGE_FB);
+    /* G6-S: the vblank clock (5 kHz: edges land within 200 us) and a floor band of a flip. */
+    hv_scanout_tick();
+    /*
+     * A floor, not the main path: this runs with the big hypervisor lock held,
+     * so it converts only a band. Idle cores parking in WFI do the bulk of the
+     * work, unlocked. See hv_fb_convert_slice().
+     */
+    if (hv_soc_caps_get()->slow_primary_tick)
+        hv_fb_convert_tick();
+    else
+        hv_fb_convert_slice(HV_FB_SLICE_TICK);
+    hv_fatal_stage(HV_FATAL_STAGE_REPORT);
+    /* Same budget rationale as the slice above: bounded work on an exit that
+     * was happening anyway. One tile row is 40 tiles of 64x64 on this panel. */
+    hv_fb_report();
+    /* G5b: once a minute of guest run, on the tick owner only (this function). */
+    hv_status_tick();
+#ifdef ENABLE_GUEST_PC_SAMPLER
+    hv_sample_guest_pc(ctx);
+#endif
+    /*
+     * The host tick is the only place EL2 regains control from a guest that
+     * has wedged itself, so it is where an absent-system-register hang has to
+     * be unwedged.  Costs one guest-PC read per tick when nothing is stuck.
+     */
+    hv_fatal_stage(HV_FATAL_STAGE_TRACK);
+    hv_track_t8142_undef_vector(ctx);
+    /*
+     * A redirect can be invalidated without VBAR_EL1 ever changing -- a guest
+     * that rebuilds its page tables can leave the vector VA resolving to a
+     * different physical page than the one we patched -- and tracking keyed on
+     * VBAR alone cannot see that.  Re-assert the redirects here, where the cost
+     * is per tick rather than per trap.
+     */
+    hv_fatal_stage(HV_FATAL_STAGE_VERIFY);
+    hv_verify_t8142_undef_vectors();
+    hv_fatal_stage(HV_FATAL_STAGE_MODULES);
+    hv_scan_t8142_guest_modules();
+    hv_fatal_stage(HV_FATAL_STAGE_PROCESS);
+    hv_report_t8142_process(ctx);
+    hv_report_t8142_gic_activity();
+    hv_report_t8142_el2_acct();
+    hv_nv2_report();
+    /* Bounded, non-allocating mailbox fallback for a guest that never idles.
+     * The primary servicer runs in the unlocked WFI path. */
+    hv_fatal_stage(HV_FATAL_STAGE_MTP);
+    hv_windows_mtp_poll();
+    hv_windows_mtp_report();
+    hv_fatal_stage(HV_FATAL_STAGE_BUGCHECK);
+    hv_check_t8142_bugcheck();
+    hv_dump_t8142_bugcheck_stack(ctx);
+    hv_fatal_stage(HV_FATAL_STAGE_RECOVER);
+    hv_recover_t8142_sysreg_undef(ctx);
+    hv_fatal_stage(HV_FATAL_STAGE_IO);
+    hv_tick_host_io(ctx);
+    /*
+     * I0: the host feed, right after the vUART poll has taken the CDC events: at most
+     * HV_INPUT_RX_BUDGET bytes per tick, then the held-key watchdog.  No-op unless attached.
+     * I1: first the MTP keyboard's service (1 ms floor; the WFI path does the same).
+     */
+    hv_input_poll();
+    hv_power_poll();
+    hv_pmp_j804_poll();
+    hv_fatal_stage(HV_FATAL_STAGE_DONE);
+    if (hv_host_timer_uses_cnthp())
+        hv_tick_deadline_complete(state, hv_host_counter());
+}

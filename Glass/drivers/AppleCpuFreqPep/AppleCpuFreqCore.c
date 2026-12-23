@@ -405,6 +405,17 @@ static const uint32_t kT6000PcpuMhz[16] = {
     0u, 600u, 828u, 1056u, 1296u, 1524u, 1752u, 1980u,
     2208u, 2448u, 2676u, 2904u, 3036u, 3132u, 3168u, 3228u
 };
+static const char kT6000DieKeys[5][4] = {
+    { 'T', 'V', 'D', '0' },
+    { 'T', 'p', '0', '0' },
+    { 'T', 'p', '0', '1' },
+    { 'T', 'p', '0', '5' },
+    { 'T', 'p', '0', 'E' },
+};
+static const char kT6000SkinKeys[2][4] = {
+    { 'T', 's', '0', 'P' },
+    { 'T', 's', '0', 'S' },
+};
 
 static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6000 = {
     .ChipId = 0x6000u,
@@ -468,10 +479,10 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6000 = {
         .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
         .DieCritUpDc = 1040, .DieCritDnDc = 1000,
         .UseSkinTemp = false,
-        .DieSmcKeyCount = 0u,
-        .DieSmcKeys = NULL,
-        .SkinSmcKeyCount = 0u,
-        .SkinSmcKeys = NULL,
+        .DieSmcKeyCount = 5u,
+        .DieSmcKeys = kT6000DieKeys,
+        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeys = kT6000SkinKeys,
     },
 };
 

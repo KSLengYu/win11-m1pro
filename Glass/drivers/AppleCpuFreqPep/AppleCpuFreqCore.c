@@ -412,9 +412,11 @@ static const char kT6000DieKeys[5][4] = {
     { 'T', 'p', '0', '5' },
     { 'T', 'p', '0', 'E' },
 };
-static const char kT6000SkinKeys[2][4] = {
+static const char kT6000SkinKeys[4][4] = {
     { 'T', 's', '0', 'P' },
     { 'T', 's', '0', 'S' },
+    { 'T', 's', '1', 'P' },
+    { 'T', 's', '1', 'S' },
 };
 
 static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6000 = {
@@ -481,7 +483,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6000 = {
         .UseSkinTemp = false,
         .DieSmcKeyCount = 5u,
         .DieSmcKeys = kT6000DieKeys,
-        .SkinSmcKeyCount = 2u,
+        .SkinSmcKeyCount = 4u,
         .SkinSmcKeys = kT6000SkinKeys,
     },
 };
@@ -1948,7 +1950,7 @@ AppleCpuFreqThermalUpdate(
     prev = State->Level;
     next = prev;
     State->LastDieDeciC = DieDeciC;
-    State->LastSkinDeciC = cfg->UseSkinTemp ? SkinDeciC : 0;
+    State->LastSkinDeciC = SkinDeciC;
 
     if (DieDeciC >= cfg->DieCritUpDc ||
         (cfg->UseSkinTemp && SkinDeciC >= cfg->SkinCritUpDc)) {

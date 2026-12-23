@@ -1359,7 +1359,7 @@ ThermalMonitorThread(PVOID Context)
                 BOOLEAN changed = AppleCpuFreqThermalUpdate(&gThermal, maxDie, maxSkin) ? TRUE : FALSE;
                 InterlockedIncrement(&gSmcPolls);
                 InterlockedExchange(&gDieDeciC, maxDie);
-                InterlockedExchange(&gSkinDeciC, cfg->UseSkinTemp ? maxSkin : 0);
+                InterlockedExchange(&gSkinDeciC, maxSkin);
                 InterlockedExchange(&gThermalLevel, (LONG)gThermal.Level);
                 if (changed && gThermal.Level > AppleCpuFreqThermalNormal)
                     InterlockedIncrement(&gThermalThrottleEvents);

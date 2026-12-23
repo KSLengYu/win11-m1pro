@@ -1625,6 +1625,10 @@ static void hv_t8103_prepare_board(bool standalone)
 #define J316S_RC              0x580000000ULL
 #define J316S_PORT0           0x581000000ULL
 #define J316S_PORT0_PERST_PIN 4U
+#define J316S_DART1           0x582008000ULL
+#define J316S_PORT1           0x582000000ULL
+#define J316S_PORT1_PERST_PIN 5U
+#define J316S_GL9755_ID       0x975517a0U
 #define J316S_BAR_BASE        0x5a0000000ULL
 #define J316S_BAR_SIZE        0x60000000ULL
 #define J316S_XHCI            0xf02280000ULL
@@ -1725,44 +1729,15 @@ static int hv_j316s_map_arm_io_ranges(void)
  * remap PCIe BAR window as Device-nGnRE, and alias usb-drd2 xHCI at IPA 0x60000000.
  * Failures log diagnostics and remain non-fatal so Mu still boots without Wi-Fi.
  */
-static void hv_j316s_prepare_board(void)
+static void hv_j316s_prepare_port0_wifi(u64 gpio0)
 {
     int path[8];
-    u64 gpio0 = 0, dart_base = 0, xhci_base = 0;
+    u64 dart_base = 0;
 
-    if (adt_path_offset_trace(adt, "/arm-io/usb-drd2", path) > 0 &&
-        adt_get_reg(adt, path, "reg", 0, &xhci_base, NULL) == 0 && xhci_base == J316S_XHCI) {
-        if (hv_map_hw(J316S_XHCI_ALIAS, J316S_XHCI, J316S_XHCI_SIZE) < 0)
-            printf("HV: J316s standalone: failed to alias usb-drd2 xHCI\n");
-        else
-            printf("HV: J316s standalone: usb-drd2 xHCI 0x%lx at IPA 0x%lx\n",
-                   (unsigned long)J316S_XHCI, (unsigned long)J316S_XHCI_ALIAS);
-    } else {
-        printf("HV: J316s standalone: unexpected /arm-io/usb-drd2 base 0x%lx\n", xhci_base);
-    }
-
-    if (hv_map_hw_ngnre(J316S_BAR_BASE, J316S_BAR_BASE, J316S_BAR_SIZE) < 0)
-        printf("HV: J316s standalone: failed to remap PCIe BAR window as Device-nGnRE\n");
-
-    if (adt_path_offset_trace(adt, "/arm-io/gpio0", path) <= 0 ||
-        adt_get_reg(adt, path, "reg", 0, &gpio0, NULL) != 0 || !gpio0) {
-        printf("HV: J316s standalone: /arm-io/gpio0 missing; skipping PCIe\n");
-        return;
-    }
     if (adt_path_offset_trace(adt, "/arm-io/dart-apcie0", path) <= 0 ||
         adt_get_reg(adt, path, "reg", 0, &dart_base, NULL) != 0 || dart_base != J316S_DART0) {
-        printf("HV: J316s standalone: unexpected dart-apcie0 base 0x%lx; skipping PCIe\n",
+        printf("HV: J316s standalone: unexpected dart-apcie0 base 0x%lx; skipping port 0\n",
                dart_base);
-        return;
-    }
-    if (pcie_init() != 0) {
-        printf("HV: J316s standalone: pcie_init() failed; skipping PCIe\n");
-        return;
-    }
-
-    set32(J316S_RC + 0x24, BIT(0));
-    if (poll32(J316S_RC + 0x28, 0x10u, 0x10u, 200000)) {
-        printf("HV: J316s standalone: apcie PHYIF refclk timeout\n");
         return;
     }
 
@@ -1915,6 +1890,144 @@ static void hv_j316s_prepare_board(void)
 
     printf("HV: J316s standalone: PCIe port0 UP (ep0=0x%08x ep1=0x%08x), NWH2 v2 @ 0x%lx crc=0x%08x\n",
            ep0, ep1, rsv_base, d.desc_crc32);
+}
+
+static void hv_j316s_prepare_port1_sdxc(u64 gpio0)
+{
+    int path[8];
+    u64 dart1_base = 0;
+
+    if (adt_path_offset_trace(adt, "/arm-io/dart-apcie1", path) <= 0 ||
+        adt_get_reg(adt, path, "reg", 0, &dart1_base, NULL) != 0 || dart1_base != J316S_DART1) {
+        printf("HV: J316s standalone: unexpected dart-apcie1 base 0x%lx; skipping port 1 SDXC\n",
+               dart1_base);
+        return;
+    }
+
+    u64 lane_cfg = J316S_RC + 0x88000ULL;
+    u64 lane_ctl = lane_cfg + 4ULL;
+    set32(J316S_PORT1 + 0x800, BIT(0));
+    hv_j316s_gpio_out(gpio0, J316S_PORT1_PERST_PIN, false);
+    set32(lane_ctl, BIT(15));
+    set32(lane_cfg, BIT(0));
+    if (poll32(lane_cfg, BIT(2), BIT(2), 200000)) {
+        printf("HV: J316s standalone: port 1 REFCLK0 ack timeout\n");
+        return;
+    }
+    set32(lane_cfg, BIT(1));
+    if (poll32(lane_cfg, BIT(3), BIT(3), 200000)) {
+        printf("HV: J316s standalone: port 1 REFCLK1 ack timeout\n");
+        return;
+    }
+    clear32(lane_ctl, BIT(15));
+    set32(lane_cfg, BIT(9) | BIT(10));
+    set32(J316S_PORT1 + 0x810, BIT(0));
+    udelay(1000);
+    set32(J316S_PORT1 + 0x814, BIT(0));
+    hv_j316s_gpio_out(gpio0, J316S_PORT1_PERST_PIN, true);
+    mdelay(110);
+    if (poll32(J316S_PORT1 + 0x804, BIT(0), BIT(0), 500000)) {
+        printf("HV: J316s standalone: port 1 not ready\n");
+        return;
+    }
+    clear32(J316S_PORT1 + 0x810, BIT(8));
+    clear32(J316S_PORT1 + 0x800, BIT(8));
+    if (poll32(J316S_PORT1 + 0x208, BIT(2), 0, 500000)) {
+        printf("HV: J316s standalone: port 1 link busy\n");
+        return;
+    }
+    write32(J316S_PORT1 + 0x80, BIT(0));
+    bool link_up = poll32(J316S_PORT1 + 0x208, BIT(0), BIT(0), 1000000) == 0;
+    u32 ep = 0xffffffffu;
+    if (link_up) {
+        u64 rc1 = J316S_ECAM + (1ULL << 15);
+        write32(rc1 + 0x18, (read32(rc1 + 0x18) & 0xff000000u) | (2u << 16) | (2u << 8));
+        ep = read32(J316S_ECAM + (2ULL << 20));
+    }
+
+    /* MSI doorbell 0xfffff000, 32 shared vectors from MSIBASE 0. */
+    write32(J316S_PORT1 + 0x168, 0xfffff000u);
+    write32(J316S_PORT1 + 0x128, 0u);
+    write32(J316S_PORT1 + 0x124, (5u << 4) | 1u);
+    write32(J316S_PORT1 + 0x104, 0xffffffffu);
+    write32(J316S_PORT1 + 0x100, 0xffffffffu);
+
+    if (!link_up || ep != J316S_GL9755_ID) {
+        printf("HV: J316s standalone: GL9755 link_up=%d ep=0x%08x; skipping port 1 SDXC\n",
+               link_up, ep);
+        return;
+    }
+
+    /* Port 1 RID2SID: 02:00.0 -> SID 1 (Asahi t600x iommu-map). */
+    write32(J316S_PORT1 + 0x828, 0x80010200u);
+    if (read32(J316S_PORT1 + 0x828) != 0x80010200u) {
+        printf("HV: J316s standalone: port 1 RID2SID readback mismatch\n");
+        return;
+    }
+
+    /*
+     * T6000 DRAM sits at 0x100_0000_0000 (41-bit PA) while dart-apcie1 (dart,t6000)
+     * only has a 36-bit IOVA bus, so 1:1 bypass cannot carry 64-bit ADMA2 DMA to
+     * guest RAM. Keep dart-apcie1 SID 1 quiesced/fail-closed and run AppleSdHost in
+     * fast-polled PIO mode (NtasiSdHostDartMode = 2) until a 32-bit IOVA mapper is
+     * added for T6000.
+     */
+    if ((read32(J316S_DART1 + 0x60) & BIT(15)) == 0) {
+        clear32(J316S_DART1 + 0xfc, 1u << 1);
+        write32(J316S_DART1 + 0x104, 0u);
+        write32(J316S_DART1 + 0x210, 0u);
+        write32(J316S_DART1 + 0x214, 0u);
+        write32(J316S_DART1 + 0x218, 0u);
+        write32(J316S_DART1 + 0x21c, 0u);
+        u32 derr = read32(J316S_DART1 + 0x40);
+        if (derr)
+            write32(J316S_DART1 + 0x40, derr);
+        write32(J316S_DART1 + 0x34, 1u << 1);
+        write32(J316S_DART1 + 0x20, 1u << 20);
+        (void)poll32(J316S_DART1 + 0x20, 1u << 2, 0, 5000);
+    }
+
+    printf("HV: J316s standalone: PCIe port1 UP (ep=0x%08x), dart-apcie1 SID 1 fail-closed (PIO mode)\n",
+           ep);
+}
+
+static void hv_j316s_prepare_board(void)
+{
+    int path[8];
+    u64 gpio0 = 0, xhci_base = 0;
+
+    if (adt_path_offset_trace(adt, "/arm-io/usb-drd2", path) > 0 &&
+        adt_get_reg(adt, path, "reg", 0, &xhci_base, NULL) == 0 && xhci_base == J316S_XHCI) {
+        if (hv_map_hw(J316S_XHCI_ALIAS, J316S_XHCI, J316S_XHCI_SIZE) < 0)
+            printf("HV: J316s standalone: failed to alias usb-drd2 xHCI\n");
+        else
+            printf("HV: J316s standalone: usb-drd2 xHCI 0x%lx at IPA 0x%lx\n",
+                   (unsigned long)J316S_XHCI, (unsigned long)J316S_XHCI_ALIAS);
+    } else {
+        printf("HV: J316s standalone: unexpected /arm-io/usb-drd2 base 0x%lx\n", xhci_base);
+    }
+
+    if (hv_map_hw_ngnre(J316S_BAR_BASE, J316S_BAR_BASE, J316S_BAR_SIZE) < 0)
+        printf("HV: J316s standalone: failed to remap PCIe BAR window as Device-nGnRE\n");
+
+    if (adt_path_offset_trace(adt, "/arm-io/gpio0", path) <= 0 ||
+        adt_get_reg(adt, path, "reg", 0, &gpio0, NULL) != 0 || !gpio0) {
+        printf("HV: J316s standalone: /arm-io/gpio0 missing; skipping PCIe\n");
+        return;
+    }
+    if (pcie_init() != 0) {
+        printf("HV: J316s standalone: pcie_init() failed; skipping PCIe\n");
+        return;
+    }
+
+    set32(J316S_RC + 0x24, BIT(0));
+    if (poll32(J316S_RC + 0x28, 0x10u, 0x10u, 200000)) {
+        printf("HV: J316s standalone: apcie PHYIF refclk timeout\n");
+        return;
+    }
+
+    hv_j316s_prepare_port0_wifi(gpio0);
+    hv_j316s_prepare_port1_sdxc(gpio0);
 }
 
 #define SMC_KEY_MBSE  0x4d425345U /* MBSE */

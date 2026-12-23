@@ -21,13 +21,14 @@ SPARSE="${AURORA_SPARSE:-}"
 ESP_PARTUUID="${ESP_PARTUUID:-}"
 MU_PATH="${MU_PATH:-EFI/Aurora/MACBOOKPRO16LATE2021_EFI.fd}"
 WINDOWS_TOUCHID="${WINDOWS_TOUCHID:-0}"
+WINSLEEP="${WINSLEEP:-0}"
 SSH_HOST="${SSH_HOST:-}"
 BACKUP_DIR="${BACKUP_DIR:-}"
 DEPLOY=1
 
 usage() {
     cat <<EOF
-Usage: $0 [--build-only] [--touchid] [--root PATH] [--tools PATH] [--sparse PATH]
+Usage: $0 [--build-only] [--touchid] [--winsleep] [--root PATH] [--tools PATH] [--sparse PATH]
           [--esp-partuuid UUID] [--mu-path PATH] [--ssh-host HOST] [--backup-dir PATH]
 EOF
 }
@@ -36,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --build-only)   DEPLOY=0; shift ;;
         --touchid)      WINDOWS_TOUCHID=1; shift ;;
+        --winsleep)     WINSLEEP=1; shift ;;
         --root)         ROOT="$2"; shift 2 ;;
         --tools)        TOOLS="$2"; shift 2 ;;
         --sparse)       SPARSE="$2"; shift 2 ;;
@@ -85,11 +87,16 @@ make -C "$TOOLS/aura-work" -j"$(sysctl -n hw.ncpu)" \
 cp -f "$TOOLS/aura-work/build/aura.bin" "$ROOT/dist/aura/aura-windows-esp-stage2.bin"
 rm -f "$ROOT/dist/aura/j316s-standalone/stage2.bin" "$ROOT/dist/aura/j316s-standalone/stage2.bin.json"
 
-python3 "$ROOT/Glass/targets/j316s/tools/compose-winmu-stage2.py" \
-    --aura-stage2 "$ROOT/dist/aura/aura-windows-esp-stage2.bin" \
-    --esp-partuuid "$ESP_PARTUUID" \
-    --mu-path "$MU_PATH" \
+compose_args=(
+    --aura-stage2 "$ROOT/dist/aura/aura-windows-esp-stage2.bin"
+    --esp-partuuid "$ESP_PARTUUID"
+    --mu-path "$MU_PATH"
     --output "$ROOT/dist/aura/j316s-standalone/stage2.bin"
+)
+if [[ "$WINSLEEP" == "1" ]]; then
+    compose_args+=(--winsleep)
+fi
+python3 "$ROOT/Glass/targets/j316s/tools/compose-winmu-stage2.py" "${compose_args[@]}"
 
 S2_SHA=$(shasum -a 256 "$ROOT/dist/aura/j316s-standalone/stage2.bin" | awk '{print $1}')
 echo "stage2.bin sha256: $S2_SHA"

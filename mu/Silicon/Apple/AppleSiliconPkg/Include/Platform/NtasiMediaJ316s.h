@@ -11,8 +11,8 @@
 #ifndef NTASI_MEDIA_J316S_H_
 #define NTASI_MEDIA_J316S_H_
 
-#if (NTASI_ENABLE_AOP_PUBLICATION || NTASI_ENABLE_ISP_PUBLICATION)
-#error "NtasiMediaJ316s.h defines MCA0 only; AOP and ISP publication are not yet defined for T6000"
+#if NTASI_ENABLE_ISP_PUBLICATION
+#error "NtasiMediaJ316s.h defines MCA0 and AOPA only; ISP publication is not yet defined for T6000"
 #endif
 
 #if NTASI_ENABLE_MCA_PUBLICATION
@@ -78,5 +78,67 @@ STATIC CONST NTASI_MEDIA_PROPERTY  mNtasiMcaProperties[] = {
 };
 
 #endif // NTASI_ENABLE_MCA_PUBLICATION
+
+#if NTASI_ENABLE_AOP_PUBLICATION
+STATIC_ASSERT (
+  FixedPcdGet32 (PcdAppleSocIdentifier) == 0x6000,
+  "AOP publication carries J316s (T6000) addresses; see Include/Platform/NtasiMediaJ316s.h"
+  );
+
+//
+// AOPA -- NTAS0081, the Always-On Processor internal PDM microphone array.
+// Window order matches NTASI_AOP_RES_* in Glass/drivers/AppleAopAudio/AppleAopAudio.h.
+// Window 1 uses the true physical SRAM base 0x293C00000 (t600x-die0.dtsi and
+// the AOPA.asl double-translation rule, NOT the translated 0x493C00000 trap).
+// Zero interrupts are published (AppleAopAudio is polled).
+//
+STATIC CONST NTASI_MEDIA_WINDOW  mNtasiAopWindows[] = {
+  { 0x293400000ULL, 0x6C000ULL  },  // 0: aop ASC control (mailbox at +0x8000)
+  { 0x293C00000ULL, 0x250000ULL },  // 1: aop SRAM / mmio window
+  { 0x293808000ULL, 0x4000ULL   },  // 2: aop_dart primary bank (T6000)
+  { 0x293980000ULL, 0x34000ULL  },  // 3: aop_admac (16 ch, mic = ch 1 RX)
+  { 0x29380C000ULL, 0x4000ULL   },  // 4: aop_dart auxiliary bank (reserved)
+};
+
+STATIC CONST NTASI_MEDIA_PROPERTY  mNtasiAopProperties[] = {
+  { "ntasp,aop-mic-rate-hz",              48000     },
+  { "ntasp,aop-mic-channels",             3         },
+  { "ntasp,aop-mic-sample-bits",          32        },
+  { "ntasp,aop-mic-period-bytes-min",     256       },
+  { "ntasp,aop-mic-period-bytes-max",     16384     },
+  { "ntasp,aop-admac-channel",            1         },
+  { "ntasp,aop-admac-irq-output-index",   2         },
+  { "ntasp,aop-dart-stream-aop",          0         },
+  { "ntasp,aop-dart-stream-admac",        7         },
+  { "ntasp,aop-dart-page-size",           16384     },
+  { "ntasp,aop-aic-mailbox-0",            582       },
+  { "ntasp,aop-aic-mailbox-1",            583       },
+  { "ntasp,aop-aic-mailbox-2",            584       },
+  { "ntasp,aop-aic-mailbox-3",            585       },
+  { "ntasp,aop-aic-dart",                 597       },
+  { "ntasp,aop-aic-admac",                600       },
+  { "ntasp,aop-interrupts-published",     0         },
+  { "ntasp,aop-csrt-ali2-required",       0         },
+  { "ntasp,aop-mailbox-offset",           0x8000    },
+  { "ntasp,aop-cpu-control-offset",       0x44      },
+  { "ntasp,aop-cpu-run-bit",              0x10      },
+  { "ntasp,aop-bootargs-ptr-offset",      0x22C     },
+  { "ntasp,aop-bootargs-size-offset",     0x230     },
+  { "ntasp,aop-firmware-preloaded",       1         },
+  { "ntasp,aop-pdm-frequency-hz",         2400000   },
+  { "ntasp,aop-pdmc-frequency-hz",        24000000  },
+  { "ntasp,aop-pdm-bytes-per-sample",     2         },
+  { "ntasp,aop-pdm-filter-lengths",       0x00542C47},
+  { "ntasp,aop-pdm-ratio1",               15        },
+  { "ntasp,aop-pdm-ratio2",               5         },
+  { "ntasp,aop-pdm-ratio3",               2         },
+  { "ntasp,aop-decimator-latency",        15        },
+  { "ntasp,aop-mic-turn-on-time-ms",      20        },
+  { "ntasp,aop-mic-settle-time-ms",       50        },
+  { "ntasp,aop-pdm-coefficient-taps",     100       },
+  { "ntasp,aop-pdm-coefficient-slots",    120       },
+};
+
+#endif // NTASI_ENABLE_AOP_PUBLICATION
 
 #endif // NTASI_MEDIA_J316S_H_

@@ -163,6 +163,8 @@ static void test_j316s_t6000_msi_profile(void)
         {UINT32_C(47), UINT32_C(1097)},
         {UINT32_C(46), UINT32_C(1062)},
         {UINT32_C(39), UINT32_C(1224)},
+        {UINT32_C(36), UINT32_C(1190)},
+        {UINT32_C(37), UINT32_C(1207)},
     };
     size_t i;
 

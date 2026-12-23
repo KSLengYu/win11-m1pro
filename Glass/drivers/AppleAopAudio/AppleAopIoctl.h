@@ -12,8 +12,8 @@
  * produces the answer whether or not the audio endpoint ever works.
  *
  * There is deliberately no IOCTL that writes a register, starts DMA, or
- * changes the boot policy.  The boot policy lives in the service's registry
- * key (BootPolicy) and is read once, in AddDevice.
+ * changes the boot policy. PrepareHardware reads the device's BootPolicy
+ * value, or J316sBootPolicy for the J316s resource layout.
  */
 
 #ifndef CTL_CODE
@@ -162,7 +162,7 @@ typedef enum _NTASI_AOP_DATAPATH_STATE {
     NtasiAopDataPathBypass = 1,        /* aop_dart streams bypass: DVA == PA  */
     NtasiAopDataPathBlockedTranslate = 2, /* DART is translating; refused     */
     NtasiAopDataPathBlockedStreamOff = 3, /* neither translate nor bypass     */
-    NtasiAopDataPathBlockedParams = 4,    /* PARAMS did not match T8110/16 KiB */
+    NtasiAopDataPathBlockedParams = 4,    /* DART geometry or bypass unsupported */
     NtasiAopDataPathBlockedNoDart = 5,    /* DART window absent                */
 } NTASI_AOP_DATAPATH_STATE;
 

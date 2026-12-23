@@ -1633,7 +1633,14 @@ static void hv_t8103_prepare_board(bool standalone)
 #define J316S_BAR_SIZE        0x60000000ULL
 #define J316S_XHCI            0xf02280000ULL
 #define J316S_XHCI_ALIAS      0x60000000ULL
+#define J316S_XHCI0           0x702280000ULL
+#define J316S_XHCI0_ALIAS     0x60010000ULL
+#define J316S_XHCI1           0xb02280000ULL
+#define J316S_XHCI1_ALIAS     0x60020000ULL
 #define J316S_XHCI_SIZE       0x10000ULL
+#define J316S_AOP_ASC         0x293400000ULL
+#define J316S_AOP_DART0       0x293808000ULL
+#define J316S_AOP_DART1       0x29380c000ULL
 #define J316S_NWH2_MAGIC      0x3248574eU /* "NWH2" */
 #define J316S_SMC_GP0D        0x67503064U /* "gP0d" BCM4387 rail */
 #define J316S_SMC_GP1A        0x67503161U /* "gP1a" GL9755 rail */
@@ -2025,21 +2032,95 @@ static void hv_j316s_prepare_port1_sdxc(u64 gpio0)
            ep, (unsigned long)l1_phys);
 }
 
+static void hv_j316s_alias_xhci(const char *adt_path, u64 expected_pa, u64 alias_ipa)
+{
+    int path[8];
+    u64 xhci_base = 0;
+
+    if (adt_path_offset_trace(adt, adt_path, path) > 0 &&
+        adt_get_reg(adt, path, "reg", 0, &xhci_base, NULL) == 0 && xhci_base == expected_pa) {
+        if (hv_map_hw(alias_ipa, expected_pa, J316S_XHCI_SIZE) < 0)
+            printf("HV: J316s standalone: failed to alias %s xHCI\n", adt_path);
+        else
+            printf("HV: J316s standalone: %s xHCI 0x%lx at IPA 0x%lx\n",
+                   adt_path, (unsigned long)expected_pa, (unsigned long)alias_ipa);
+    } else {
+        printf("HV: J316s standalone: unexpected %s base 0x%lx\n",
+               adt_path, (unsigned long)xhci_base);
+    }
+}
+
+static void hv_j316s_prepare_aop_dart(void)
+{
+    int path[8];
+    u64 aop_asc = 0, dart0 = 0, dart1 = 0;
+    u64 banks[2];
+    int bank_count = 0;
+
+    if (adt_path_offset_trace(adt, "/arm-io/aop", path) <= 0 ||
+        adt_get_reg(adt, path, "reg", 0, &aop_asc, NULL) != 0 || aop_asc != J316S_AOP_ASC) {
+        printf("HV: J316s standalone: unexpected /arm-io/aop base 0x%lx; skipping dart-aop\n",
+               (unsigned long)aop_asc);
+        return;
+    }
+    if (adt_path_offset_trace(adt, "/arm-io/dart-aop", path) <= 0 ||
+        adt_get_reg(adt, path, "reg", 0, &dart0, NULL) != 0 || dart0 != J316S_AOP_DART0) {
+        printf("HV: J316s standalone: unexpected /arm-io/dart-aop base 0x%lx; skipping dart-aop\n",
+               (unsigned long)dart0);
+        return;
+    }
+    banks[bank_count++] = dart0;
+    if (adt_get_reg(adt, path, "reg", 1, &dart1, NULL) == 0 && dart1 == J316S_AOP_DART1)
+        banks[bank_count++] = dart1;
+
+    u32 cpu_ctl = read32(aop_asc + 0x44);
+    for (int i = 0; i < bank_count; i++) {
+        u64 base = banks[i];
+        u32 params2 = read32(base + 0x04);
+        u32 cfg = read32(base + 0x60);
+        u32 stren = read32(base + 0xfc);
+        u32 tcr0 = read32(base + 0x100);
+        u32 tcr7 = read32(base + 0x11c);
+
+        printf("HV: J316s standalone: dart-aop[%d] cpu_ctl=0x%x params2=0x%x cfg=0x%x stren=0x%x tcr0=0x%x tcr7=0x%x\n",
+               i, cpu_ctl, params2, cfg, stren, tcr0, tcr7);
+
+        if ((cfg & BIT(15)) != 0 || (params2 & BIT(0)) == 0) {
+            printf("HV: J316s standalone: dart-aop[%d] locked or no bypass; leaving unchanged\n", i);
+            continue;
+        }
+
+        u32 sid_mask = 0;
+        /* Never yank a live running AOP out of translation. */
+        if (!(cpu_ctl & BIT(4)) || !(tcr0 & BIT(7))) {
+            write32(base + 0x100, BIT(8) | BIT(12));
+            sid_mask |= BIT(0);
+        }
+        if (!(tcr7 & BIT(7))) {
+            write32(base + 0x11c, BIT(8) | BIT(12));
+            sid_mask |= BIT(7);
+        }
+        if (sid_mask != 0) {
+            set32(base + 0xfc, sid_mask);
+            write32(base + 0x34, sid_mask);
+            write32(base + 0x20, BIT(20));
+            (void)poll32(base + 0x20, BIT(2), 0, 5000);
+            sysop("dsb sy");
+            printf("HV: J316s standalone: dart-aop[%d] bypass mask=0x%x -> stren=0x%x tcr0=0x%x tcr7=0x%x\n",
+                   i, sid_mask, read32(base + 0xfc), read32(base + 0x100), read32(base + 0x11c));
+        }
+    }
+}
+
 static void hv_j316s_prepare_board(void)
 {
     int path[8];
-    u64 gpio0 = 0, xhci_base = 0;
+    u64 gpio0 = 0;
 
-    if (adt_path_offset_trace(adt, "/arm-io/usb-drd2", path) > 0 &&
-        adt_get_reg(adt, path, "reg", 0, &xhci_base, NULL) == 0 && xhci_base == J316S_XHCI) {
-        if (hv_map_hw(J316S_XHCI_ALIAS, J316S_XHCI, J316S_XHCI_SIZE) < 0)
-            printf("HV: J316s standalone: failed to alias usb-drd2 xHCI\n");
-        else
-            printf("HV: J316s standalone: usb-drd2 xHCI 0x%lx at IPA 0x%lx\n",
-                   (unsigned long)J316S_XHCI, (unsigned long)J316S_XHCI_ALIAS);
-    } else {
-        printf("HV: J316s standalone: unexpected /arm-io/usb-drd2 base 0x%lx\n", xhci_base);
-    }
+    hv_j316s_alias_xhci("/arm-io/usb-drd2", J316S_XHCI, J316S_XHCI_ALIAS);
+    hv_j316s_alias_xhci("/arm-io/usb-drd0", J316S_XHCI0, J316S_XHCI0_ALIAS);
+    hv_j316s_alias_xhci("/arm-io/usb-drd1", J316S_XHCI1, J316S_XHCI1_ALIAS);
+    hv_j316s_prepare_aop_dart();
 
     if (hv_map_hw_ngnre(J316S_BAR_BASE, J316S_BAR_BASE, J316S_BAR_SIZE) < 0)
         printf("HV: J316s standalone: failed to remap PCIe BAR window as Device-nGnRE\n");

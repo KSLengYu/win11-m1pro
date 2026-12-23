@@ -205,7 +205,9 @@ static NTSTATUS AppleAopPatchBootargsAndStart(PNTASI_AOP_ADAPTER Adapter)
         blob[index] = (UCHAR)((value >> (8u * (index & 3u))) & 0xffu);
     }
 
-    rc = ntasi_aop_bootargs_t6020_patches(patches, RTL_NUMBER_OF(patches));
+    rc = Adapter->IsT6000
+             ? ntasi_aop_bootargs_t6000_patches(patches, RTL_NUMBER_OF(patches))
+             : ntasi_aop_bootargs_t6020_patches(patches, RTL_NUMBER_OF(patches));
     if (rc != NTASI_AOP_OK) {
         status = STATUS_INTERNAL_ERROR;
         goto done;
@@ -586,6 +588,8 @@ static NTSTATUS AppleAopAfkStartEndpoint(PNTASI_AOP_ADAPTER Adapter, ULONG Slot)
     NTSTATUS status;
     ULONG guard;
 
+    if (state->Shared.Virtual != NULL)
+        return STATUS_DEVICE_BUSY;
     ntasi_aop_afk_endpoint_init(&state->Core, endpoint);
 
     status = AppleAopSend(Adapter, NTASI_RTKIT_EP_MGMT,
@@ -626,14 +630,20 @@ static NTSTATUS AppleAopAfkStartEndpoint(PNTASI_AOP_ADAPTER Adapter, ULONG Slot)
 
             if (length == 0 || length > NTASI_AOP_AFK_BUFFER_MAX)
                 return STATUS_DEVICE_PROTOCOL_ERROR;
+            if (!NT_SUCCESS(AppleAopDartInspect(Adapter)))
+                return STATUS_DEVICE_NOT_READY;
             status = AppleAopAllocateShared(length, &state->Shared);
             if (!NT_SUCCESS(status))
                 return status;
             if (ntasi_aop_afk_msg_getbuf_ack(state->Shared.DeviceAddress, &doorbell) !=
-                NTASI_AOP_OK)
+                NTASI_AOP_OK) {
+                AppleAopFreeShared(&state->Shared);
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
             KeMemoryBarrier();
             status = AppleAopSend(Adapter, endpoint, doorbell);
+            if (!NT_SUCCESS(status))
+                AppleAopFreeShared(&state->Shared);
             break;
         }
 
@@ -684,6 +694,37 @@ static NTSTATUS AppleAopAfkStartEndpoint(PNTASI_AOP_ADAPTER Adapter, ULONG Slot)
             return STATUS_DEVICE_PROTOCOL_ERROR;
     }
     return STATUS_IO_TIMEOUT;
+}
+
+static VOID AppleAopAfkStopEndpoint(PNTASI_AOP_ADAPTER Adapter,
+                                    PNTASI_AOP_AFK_ENDPOINT_STATE State)
+{
+    NTASI_AOP_INBOUND inbound;
+    ULONG poll;
+
+    State->Present = FALSE;
+    State->Running = FALSE;
+    if (State->Shared.Virtual == NULL)
+        return;
+    if (!NT_SUCCESS(AppleAopSend(Adapter, State->Core.index,
+                                 ntasi_aop_afk_msg_shutdown())))
+        return;
+
+    for (poll = 0; poll < NTASI_AOP_CALL_POLL_LIMIT; poll++) {
+        NTSTATUS status = AppleAopReceive(Adapter, 1u, &inbound);
+
+        if (status == STATUS_IO_TIMEOUT)
+            continue;
+        if (!NT_SUCCESS(status))
+            return;
+        if (inbound.Message.endpoint == State->Core.index &&
+            ntasi_aop_afk_msg_opcode(inbound.Message.payload) ==
+                NTASI_AOP_AFK_OPC_SHUTDOWN_ACK) {
+            AppleAopFreeShared(&State->Shared);
+            return;
+        }
+    }
+    /* Retain the pages while firmware may still DMA to them. */
 }
 
 /* -------------------------------------------------------- EPIC traffic --- */
@@ -1189,80 +1230,101 @@ static NTSTATUS AppleAopSetPowerState(PNTASI_AOP_ADAPTER Adapter,
  * the wireless SID-1 handoff, not to this DART.  So: bypass is usable, and
  * anything else is refused with a named reason that one boot can confirm.
  *
- * T8110 TCR bits, from m1n1 src/dart.c (MIT):
- *   BIT(0) TRANSLATE_ENABLE, BIT(1) BYPASS_DART, BIT(2) BYPASS_DAPF.
+ * T6000 uses the T8020 register layout. See m1n1 src/dart.c and
+ * Asahi Linux's apple-dart.c and t600x-die0.dtsi for the register and SID
+ * assignments.
  */
-#define NTASI_AOP_DART_TCR_BYPASS_DART 0x00000002u
+#define NTASI_AOP_DART_T6000_STREAM_ENABLE  0x00fcu
+#define NTASI_AOP_DART_T6000_BYPASS_SUPPORT 0x00000001u
+
+typedef struct _NTASI_AOP_DART_LAYOUT {
+    ULONG TcrBase;
+    ULONG TtbrBase;
+    ULONG TtbrStride;
+    ULONG AdmacSid;
+    ULONG TranslateOrRemap;
+    ULONG BypassDart;
+} NTASI_AOP_DART_LAYOUT;
+
+static const NTASI_AOP_DART_LAYOUT AppleAopDartT6000 = {
+    0x0100u, 0x0200u, 0x0010u, 7u,
+    (1u << 7) | (1u << 24), (1u << 8)
+};
+
+static const NTASI_AOP_DART_LAYOUT AppleAopDartT8110 = {
+    NTASI_DART_T8110_TCR_BASE_OFFSET, NTASI_DART_T8110_TTBR_BASE_OFFSET,
+    NTASI_DART_T8110_TTBR_STRIDE, NTASI_AOP_DART_STREAM_ADMAC,
+    NTASI_DART_T8110_TCR_TRANSLATE_ENABLE | (1u << 7), (1u << 1)
+};
+
+static VOID AppleAopDartReadTcr(PNTASI_AOP_ADAPTER Adapter,
+                               const NTASI_AOP_DART_LAYOUT *Layout)
+{
+    PVOID dart = Adapter->Mapped[NTASI_AOP_RES_DART];
+
+    Adapter->Telemetry.DartTcrStreamAop =
+        AppleAopRead32(dart, Layout->TcrBase + NTASI_AOP_DART_STREAM_AOP * 4u);
+    Adapter->Telemetry.DartTcrStreamAdmac =
+        AppleAopRead32(dart, Layout->TcrBase + Layout->AdmacSid * 4u);
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DART_TCR;
+}
 
 NTSTATUS AppleAopDartInspect(PNTASI_AOP_ADAPTER Adapter)
 {
+    const NTASI_AOP_DART_LAYOUT *layout =
+        Adapter->IsT6000 ? &AppleAopDartT6000 : &AppleAopDartT8110;
     PVOID dart = Adapter->Mapped[NTASI_AOP_RES_DART];
-    ULONG params1;
-    ULONG params4;
+    NTASI_AOP_DATAPATH_STATE state = NtasiAopDataPathBlockedNoDart;
     ULONG log2PageSize;
-    ULONG streams;
-    ULONG tcrAop;
-    ULONG tcrAdmac;
+    ULONG enabledStreams = 0;
+    ULONG requiredStreams = 0;
+    BOOLEAN geometryValid;
 
-    if (dart == NULL) {
-        Adapter->Telemetry.DataPathState = NtasiAopDataPathBlockedNoDart;
-        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DATAPATH;
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (dart == NULL)
+        goto done;
+
+    Adapter->Telemetry.DartParams1 = AppleAopRead32(dart, NTASI_DART_T8110_PARAMS1_OFFSET);
+    Adapter->Telemetry.DartParams2 = AppleAopRead32(dart, NTASI_DART_T8110_PARAMS2_OFFSET);
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DART_PARAMS;
+    log2PageSize =
+        (Adapter->Telemetry.DartParams1 & NTASI_DART_T8110_PARAMS1_LOG2_PAGE_SIZE_MASK) >>
+        NTASI_DART_T8110_PARAMS1_LOG2_PAGE_SIZE_SHIFT;
+    if (Adapter->IsT6000) {
+        geometryValid =
+            (Adapter->Telemetry.DartParams2 & NTASI_AOP_DART_T6000_BYPASS_SUPPORT) != 0;
+        enabledStreams = AppleAopRead32(dart, NTASI_AOP_DART_T6000_STREAM_ENABLE);
+        requiredStreams = (1u << NTASI_AOP_DART_STREAM_AOP) | (1u << layout->AdmacSid);
+    } else {
+        Adapter->Telemetry.DartParams3 = AppleAopRead32(dart, NTASI_DART_T8110_PARAMS3_OFFSET);
+        Adapter->Telemetry.DartParams4 = AppleAopRead32(dart, NTASI_DART_T8110_PARAMS4_OFFSET);
+        geometryValid =
+            (Adapter->Telemetry.DartParams4 & NTASI_DART_T8110_PARAMS4_SID_COUNT_MASK) >=
+            NTASI_AOP_DART_MIN_STREAMS;
     }
 
-    params1 = AppleAopRead32(dart, NTASI_DART_T8110_PARAMS1_OFFSET);
-    Adapter->Telemetry.DartParams1 = params1;
-    Adapter->Telemetry.DartParams2 = AppleAopRead32(dart, NTASI_DART_T8110_PARAMS2_OFFSET);
-    Adapter->Telemetry.DartParams3 = AppleAopRead32(dart, NTASI_DART_T8110_PARAMS3_OFFSET);
-    params4 = AppleAopRead32(dart, NTASI_DART_T8110_PARAMS4_OFFSET);
-    Adapter->Telemetry.DartParams4 = params4;
-    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DART_PARAMS;
-
-    log2PageSize = (params1 & NTASI_DART_T8110_PARAMS1_LOG2_PAGE_SIZE_MASK) >>
-                   NTASI_DART_T8110_PARAMS1_LOG2_PAGE_SIZE_SHIFT;
-    streams = params4 & NTASI_DART_T8110_PARAMS4_SID_COUNT_MASK;
-
-    tcrAop = AppleAopRead32(dart, NTASI_DART_T8110_TCR_BASE_OFFSET +
-                                      NTASI_AOP_DART_STREAM_AOP *
-                                          NTASI_DART_T8110_TCR_STRIDE);
-    tcrAdmac = AppleAopRead32(dart, NTASI_DART_T8110_TCR_BASE_OFFSET +
-                                        NTASI_AOP_DART_STREAM_ADMAC *
-                                            NTASI_DART_T8110_TCR_STRIDE);
-    Adapter->Telemetry.DartTcrStreamAop = tcrAop;
-    Adapter->Telemetry.DartTcrStreamAdmac = tcrAdmac;
-    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DART_TCR;
+    AppleAopDartReadTcr(Adapter, layout);
     Adapter->Telemetry.DartTtbrStreamAop =
-        AppleAopRead32(dart, NTASI_DART_T8110_TTBR_BASE_OFFSET +
-                                 NTASI_AOP_DART_STREAM_AOP * NTASI_DART_T8110_TTBR_STRIDE);
+        AppleAopRead32(dart, layout->TtbrBase + NTASI_AOP_DART_STREAM_AOP * layout->TtbrStride);
     Adapter->Telemetry.DartTtbrStreamAdmac =
-        AppleAopRead32(dart, NTASI_DART_T8110_TTBR_BASE_OFFSET +
-                                 NTASI_AOP_DART_STREAM_ADMAC *
-                                     NTASI_DART_T8110_TTBR_STRIDE);
+        AppleAopRead32(dart, layout->TtbrBase + layout->AdmacSid * layout->TtbrStride);
     Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DART_TTBR;
 
-    if (log2PageSize != NTASI_DART_T8110_PAGE_SHIFT ||
-        streams < NTASI_AOP_DART_MIN_STREAMS) {
-        Adapter->Telemetry.DataPathState = NtasiAopDataPathBlockedParams;
-        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DATAPATH;
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
+    if (!geometryValid || log2PageSize != NTASI_DART_T8110_PAGE_SHIFT)
+        state = NtasiAopDataPathBlockedParams;
+    else if (((Adapter->Telemetry.DartTcrStreamAop |
+               Adapter->Telemetry.DartTcrStreamAdmac) & layout->TranslateOrRemap) != 0)
+        state = NtasiAopDataPathBlockedTranslate;
+    else if (((Adapter->Telemetry.DartTcrStreamAop &
+               Adapter->Telemetry.DartTcrStreamAdmac) & layout->BypassDart) == 0 ||
+             (enabledStreams & requiredStreams) != requiredStreams)
+        state = NtasiAopDataPathBlockedStreamOff;
+    else
+        state = NtasiAopDataPathBypass;
 
-    if ((tcrAdmac & NTASI_DART_T8110_TCR_TRANSLATE_ENABLE) != 0 ||
-        (tcrAop & NTASI_DART_T8110_TCR_TRANSLATE_ENABLE) != 0) {
-        Adapter->Telemetry.DataPathState = NtasiAopDataPathBlockedTranslate;
-        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DATAPATH;
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    if ((tcrAdmac & NTASI_AOP_DART_TCR_BYPASS_DART) == 0 ||
-        (tcrAop & NTASI_AOP_DART_TCR_BYPASS_DART) == 0) {
-        Adapter->Telemetry.DataPathState = NtasiAopDataPathBlockedStreamOff;
-        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DATAPATH;
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-
-    Adapter->Telemetry.DataPathState = NtasiAopDataPathBypass;
+done:
+    Adapter->Telemetry.DataPathState = state;
     Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DATAPATH;
-    return STATUS_SUCCESS;
+    return state == NtasiAopDataPathBypass ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
 /* ------------------------------------------------------------ bring-up --- */
@@ -1357,14 +1419,8 @@ VOID AppleAopTearDown(PNTASI_AOP_ADAPTER Adapter)
     AppleAopCaptureStop(Adapter);
     AppleAopCaptureRelease(Adapter);
 
-    for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
-        PNTASI_AOP_AFK_ENDPOINT_STATE state = &Adapter->Endpoints[slot];
-
-        if (state->Running && Adapter->AscReady)
-            (VOID)AppleAopSend(Adapter, state->Core.index, ntasi_aop_afk_msg_shutdown());
-        state->Running = FALSE;
-        AppleAopFreeShared(&state->Shared);
-    }
+    for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++)
+        AppleAopAfkStopEndpoint(Adapter, &Adapter->Endpoints[slot]);
 
     /*
      * The coprocessor is deliberately NOT stopped.  On an ATTACH boot it was
@@ -1518,7 +1574,8 @@ NTSTATUS AppleAopCaptureStart(PNTASI_AOP_ADAPTER Adapter)
     NTSTATUS status;
     ULONG index;
 
-    if (!Adapter->CaptureAvailable || !Adapter->AudioConfigured)
+    if (!Adapter->CaptureAvailable || !Adapter->AudioConfigured ||
+        !NT_SUCCESS(AppleAopDartInspect(Adapter)))
         return STATUS_DEVICE_NOT_READY;
     if (!ntasi_aop_capture_channel_is_rx(channel))
         return STATUS_INTERNAL_ERROR;
@@ -1764,19 +1821,9 @@ VOID AppleAopRefreshVolatile(PNTASI_AOP_ADAPTER Adapter)
         Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_ADMAC;
     }
 
-    if (Adapter->Mapped[NTASI_AOP_RES_DART] != NULL) {
-        PVOID dart = Adapter->Mapped[NTASI_AOP_RES_DART];
-
-        Adapter->Telemetry.DartTcrStreamAop =
-            AppleAopRead32(dart, NTASI_DART_T8110_TCR_BASE_OFFSET +
-                                     NTASI_AOP_DART_STREAM_AOP *
-                                         NTASI_DART_T8110_TCR_STRIDE);
-        Adapter->Telemetry.DartTcrStreamAdmac =
-            AppleAopRead32(dart, NTASI_DART_T8110_TCR_BASE_OFFSET +
-                                     NTASI_AOP_DART_STREAM_ADMAC *
-                                         NTASI_DART_T8110_TCR_STRIDE);
-        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DART_TCR;
-    }
+    if (Adapter->Mapped[NTASI_AOP_RES_DART] != NULL)
+        AppleAopDartReadTcr(Adapter, Adapter->IsT6000 ? &AppleAopDartT6000
+                                                     : &AppleAopDartT8110);
 
     if (Adapter->Mapped[NTASI_AOP_RES_ASC] != NULL)
         Adapter->Telemetry.CpuControl =

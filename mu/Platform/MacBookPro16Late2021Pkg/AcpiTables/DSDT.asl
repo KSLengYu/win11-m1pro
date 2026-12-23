@@ -172,6 +172,38 @@ DefinitionBlock ("DSDT.aml", "DSDT", 0x02, "Apple", "J316S", 0x00000001) {
         }
 #endif
 
+#if NTASI_ENABLE_XHC01
+        Device (XHC0) {
+            Name (_HID, "PNP0D15")
+            Name (_UID, 0x00)
+            Name (_CCA, One)
+            Name (_STA, 0x0F)
+
+            Name (_CRS, ResourceTemplate () {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                    NonCacheable, ReadWrite, 0,
+                    0x0000000060010000, 0x000000006001FEFF, 0,
+                    0x000000000000FF00)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 36 }
+            })
+        }
+
+        Device (XHC1) {
+            Name (_HID, "PNP0D15")
+            Name (_UID, 0x01)
+            Name (_CCA, One)
+            Name (_STA, 0x0F)
+
+            Name (_CRS, ResourceTemplate () {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+                    NonCacheable, ReadWrite, 0,
+                    0x0000000060020000, 0x000000006002FEFF, 0,
+                    0x000000000000FF00)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 37 }
+            })
+        }
+#endif
+
         Device (COM0) {
             Name (_HID, "APPL8900")
             Name (_UID, Zero)

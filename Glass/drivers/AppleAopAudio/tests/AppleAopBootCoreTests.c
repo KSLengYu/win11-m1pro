@@ -117,6 +117,15 @@ static void test_bootargs_patch(void)
     check(patches[0].value == NTASI_AOP_BOOTARG_EC0P_T6020);
     check(patches[2].value == 64);
 
+    check(ntasi_aop_bootargs_t6000_patches(patches, NTASI_AOP_BOOTARG_PATCH_COUNT) ==
+          NTASI_AOP_OK);
+    check(patches[0].key == ntasi_aop_fourcc("EC0p"));
+    check(patches[0].value == NTASI_AOP_BOOTARG_EC0P_T6000);
+    check(patches[2].value == 64);
+
+    check(ntasi_aop_bootargs_t6020_patches(patches, NTASI_AOP_BOOTARG_PATCH_COUNT) ==
+          NTASI_AOP_OK);
+
     check(ntasi_aop_bootargs_patch(blob, length, patches, NTASI_AOP_BOOTARG_PATCH_COUNT,
                                    &applied) == NTASI_AOP_OK);
     check(applied == NTASI_AOP_BOOTARG_PATCH_COUNT);

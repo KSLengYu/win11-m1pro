@@ -42,6 +42,7 @@ LPS0_C = DXE / "AuraLps0Publisher.c"
 LPS0_H = DXE / "AuraLps0Publisher.h"
 
 SOC_CPUS_ASLS = [
+    ROOT / "Silicon/Apple/T600XFamilyPkg/AcpiTables/Cpus.asl",
     ROOT / "Silicon/Apple/T6002FamilyPkg/AcpiTables/Cpus.asl",
     ROOT / "Silicon/Apple/T6030FamilyPkg/AcpiTables/Cpus.asl",
     ROOT / "Silicon/Apple/T6031FamilyPkg/AcpiTables/Cpus.asl",
@@ -54,6 +55,7 @@ SOC_CPUS_ASLS = [
 
 CPUS_PAIRED_DSDTS = [
     ROOT / "Platform/GenericBoardPkg/AcpiTables/DSDT.asl",
+    ROOT / "Platform/MacBookPro16Late2021Pkg/AcpiTables/DSDT.asl",
     ROOT / "Platform/J514sBoardPkg/AcpiTables/DSDT.asl",
     ROOT / "Platform/J516cBoardPkg/AcpiTables/DSDT.asl",
     ROOT / "Platform/J613BoardPkg/AcpiTables/DSDT.asl",

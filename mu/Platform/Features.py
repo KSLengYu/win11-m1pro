@@ -35,6 +35,8 @@ FEATURES = {
     "display-interrupts": ("BLD_*_NTASI_ENABLE_DISPLAY_INTERRUPTS", "flag"),
     "wireless":           ("BLD_*_NTASI_ENABLE_WIRELESS_DART_HANDOFF", "flag"),
     "xhc2":               ("BLD_*_NTASI_ENABLE_XHC2", "flag"),
+    "xhc01":              ("BLD_*_NTASI_ENABLE_XHC01", "flag"),
+    "touchid":            ("BLD_*_NTASI_ENABLE_TOUCHID", "flag"),
     "mca":                ("BLD_*_NTASI_ENABLE_MCA_PUBLICATION", "flag"),
     "aop":                ("BLD_*_NTASI_ENABLE_AOP_PUBLICATION", "flag"),
     "isp":                ("BLD_*_NTASI_ENABLE_ISP_PUBLICATION", "flag"),
@@ -233,13 +235,13 @@ DEVICES = {
         "fd": "MACBOOKPRO16LATE2021_EFI.fd",
         "on": ("gpu", "gpu-acpi"),
     },
-    # Full J316s desktop profile with MCA0 (NTAS0080) audio ACPI publication.
+    # Full J316s desktop profile with MCA0/AOPA audio, XHC0/1/2, and Touch ID.
     # Includes xhc2 so USB3 PIPE mask stays 0x4 (matches running desktop build).
     "j316s-full-audio": {
         "platform": "MacBookPro16Late2021",
-        "description": "MacBook Pro (16-inch, M1 Pro, 2021), Full + MCA Audio ACPI",
+        "description": "MacBook Pro (16-inch, M1 Pro, 2021), Full + MCA/AOP Audio + XHC0/1/2 + Touch ID",
         "fd": "MACBOOKPRO16LATE2021_EFI.fd",
-        "on": ("storage", "gpu", "gpu-acpi", "wireless", "xhc2", "battery", "mca"),
+        "on": ("storage", "gpu", "gpu-acpi", "wireless", "xhc2", "xhc01", "battery", "mca", "aop", "touchid"),
     },
     "j314c": {
         "platform": "MacBookPro14MaxLate2021",

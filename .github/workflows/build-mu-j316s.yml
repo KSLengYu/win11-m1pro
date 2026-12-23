@@ -1,0 +1,113 @@
+name: Build J316s Mu Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: Device profile from mu/Platform/Features.py
+        default: j316s-full-audio
+      without:
+        description: Space-separated features to turn off
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-mu-j316s-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ github.event.inputs.device || 'j316s-full-audio' }}
+    runs-on: macos-15
+    timeout-minutes: 35
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - name: Initialize required MU_BASECORE nested submodules
+        run: |
+          set -eu
+          git -C mu/MU_BASECORE submodule update --init --depth 1 \
+            BaseTools/Source/C/BrotliCompress/brotli \
+            MdeModulePkg/Library/BrotliCustomDecompressLib/brotli \
+            MdePkg/Library/BaseFdtLib/libfdt
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Compute MU_BASECORE pin key
+        id: pins
+        run: |
+          echo "mu_basecore=$(git ls-tree HEAD mu/MU_BASECORE | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache CryptoPkg NuGet binaries
+        uses: actions/cache@v4
+        with:
+          path: mu/MU_BASECORE/CryptoPkg/Binaries
+          key: mu-cryptopkg-binaries-${{ steps.pins.outputs.mu_basecore }}
+
+      - name: Install build dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+        run: brew install llvm lld acpica nasm
+
+      - name: Run Mu config and _LPI contract tests
+        run: |
+          set -eu
+          python3 mu/Tests/test_platform_configs.py
+          python3 mu/Tests/test_lps0_and_lpi.py
+
+      - name: Build and seal Mu firmware
+        env:
+          DEVICE: ${{ github.event.inputs.device || 'j316s-full-audio' }}
+          WITHOUT: ${{ github.event.inputs.without }}
+          NTASI_MU_OUTPUT_ROOT: ${{ github.workspace }}/build-out
+        run: |
+          set -eu
+          cd mu
+          args=""
+          for feature in $WITHOUT; do args="$args --without $feature"; done
+          sh Tools/mu-build "$DEVICE" $args
+
+      - name: Verify FD image, checksum, and override proof
+        run: |
+          python3 - <<'PY'
+          import hashlib, pathlib
+
+          out = pathlib.Path("build-out")
+          fds = list(out.rglob("artifacts/*.fd"))
+          assert fds, "No .fd artifact produced"
+          fd = fds[0]
+          data = fd.read_bytes()
+          assert len(data) > 0x100000, f"Unexpectedly small FD: {len(data)}"
+          assert data[0x38:0x3C] == b"ARMd", f"Missing ARMd header magic: {data[0x38:0x3C]!r}"
+          assert b"_FVH" in data, "Missing _FVH firmware volume header"
+
+          sha = hashlib.sha256(data).hexdigest()
+          sha_path = fd.with_suffix(fd.suffix + ".sha256")
+          sha_path.write_text(f"{sha}  {fd.name}\n", encoding="utf-8")
+
+          proofs = list(out.rglob("OVERRIDE_PROOF.txt"))
+          assert proofs, "Missing OVERRIDE_PROOF.txt"
+          proof_text = proofs[0].read_text(encoding="utf-8")
+          print(proof_text)
+          assert "FAIL" not in proof_text, "OVERRIDE_PROOF reported FAIL"
+          print(f"Verified {fd} ({len(data)} bytes, sha256={sha})")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mu-j316s-${{ github.event.inputs.device || 'j316s-full-audio' }}
+          path: |
+            build-out/**/artifacts/*.fd
+            build-out/**/artifacts/*.sha256
+            build-out/**/artifacts/manifest.json
+            build-out/**/OVERRIDE_PROOF.txt
+          if-no-files-found: error

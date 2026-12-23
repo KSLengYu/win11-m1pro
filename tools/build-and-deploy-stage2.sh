@@ -4,28 +4,30 @@
 # into the target Windows ESP over SSH (mountvol S: /S).
 #
 # Environment variables:
-#   AURORA_ROOT   Workspace root containing aura/, Glass/, and dist/ (default: parent dir of this repo)
+#   AURORA_ROOT   Monorepo root containing aura/, Glass/, and dist/ (default: repo root)
 #   AURORA_TOOLS  Directory containing llvm/bin, cargo, rustup, and tmp (required)
 #   AURORA_SPARSE Optional sparsebundle path to attach if AURORA_TOOLS/llvm/bin is missing
 #   ESP_PARTUUID  Lowercase GPT PARTUUID of the target WINESP partition (required to compose stage2.bin)
 #   MU_PATH       ESP-relative path to Mu FD (default: EFI/Aurora/MACBOOKPRO16LATE2021_EFI.fd)
+#   WINDOWS_TOUCHID Set to 1 to enable T6000/J316s Touch ID SEP handoff (default: 0)
 #   SSH_HOST      SSH host alias or user@host for deploy (required unless --build-only)
 #   BACKUP_DIR    Optional backup directory for built artifacts
 set -euo pipefail
 
 SCRIPT_DIR=${0:A:h}
-ROOT="${AURORA_ROOT:-${SCRIPT_DIR:h:h}}"
+ROOT="${AURORA_ROOT:-${SCRIPT_DIR:h}}"
 TOOLS="${AURORA_TOOLS:-}"
 SPARSE="${AURORA_SPARSE:-}"
 ESP_PARTUUID="${ESP_PARTUUID:-}"
 MU_PATH="${MU_PATH:-EFI/Aurora/MACBOOKPRO16LATE2021_EFI.fd}"
+WINDOWS_TOUCHID="${WINDOWS_TOUCHID:-0}"
 SSH_HOST="${SSH_HOST:-}"
 BACKUP_DIR="${BACKUP_DIR:-}"
 DEPLOY=1
 
 usage() {
     cat <<EOF
-Usage: $0 [--build-only] [--root PATH] [--tools PATH] [--sparse PATH]
+Usage: $0 [--build-only] [--touchid] [--root PATH] [--tools PATH] [--sparse PATH]
           [--esp-partuuid UUID] [--mu-path PATH] [--ssh-host HOST] [--backup-dir PATH]
 EOF
 }
@@ -33,6 +35,7 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --build-only)   DEPLOY=0; shift ;;
+        --touchid)      WINDOWS_TOUCHID=1; shift ;;
         --root)         ROOT="$2"; shift 2 ;;
         --tools)        TOOLS="$2"; shift 2 ;;
         --sparse)       SPARSE="$2"; shift 2 ;;
@@ -70,11 +73,13 @@ make -C "$TOOLS/aura-work" -j1 \
     TOOLCHAIN="$TOOLS/llvm/bin/" \
     LLDDIR="$TOOLS/llvm/bin/" \
     RELEASE=1 WINDOWS=1 CHAINLOADING=1 ESP_STAGE2=1 LAB_PROXY=1 FILE_LIMIT=0x200000 \
+    WINDOWS_TOUCHID="$WINDOWS_TOUCHID" \
     build-cfg build-tag
 make -C "$TOOLS/aura-work" -j"$(sysctl -n hw.ncpu)" \
     TOOLCHAIN="$TOOLS/llvm/bin/" \
     LLDDIR="$TOOLS/llvm/bin/" \
     RELEASE=1 WINDOWS=1 CHAINLOADING=1 ESP_STAGE2=1 LAB_PROXY=1 FILE_LIMIT=0x200000 \
+    WINDOWS_TOUCHID="$WINDOWS_TOUCHID" \
     build/aura.bin
 
 cp -f "$TOOLS/aura-work/build/aura.bin" "$ROOT/dist/aura/aura-windows-esp-stage2.bin"

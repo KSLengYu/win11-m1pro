@@ -29,3 +29,10 @@ dist/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Upstream tracked source assets inside imported subtrees
+!aura/data/secboot/test-ed25519.key
+!aura/data/*.bin
+!aura/font/*.bin
+!Glass/integration/**/*.bin
+!Glass/**/*.cdf

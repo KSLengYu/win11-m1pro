@@ -101,6 +101,13 @@ class ApplePlatformSettings:
         return TARGETS_SUPPORTED
 
     def GetRequiredSubmodules(self):
+        # When mu/ lives inside a monorepo (no mu/.git), the superproject's
+        # .gitmodules manages mu/<submodule> and stuart_setup cannot resolve
+        # relative submodule paths from mu/. Overrides.check_pins() still
+        # enforces every pinned SHA during PlatformPreBuild.
+        ws = pathlib.Path(WORKSPACE_ROOT)
+        if not (ws / ".git").exists() and all((ws / p / ".git").exists() for p in SUBMODULES):
+            return []
         return [RequiredSubmodule(path, True) for path in SUBMODULES]
 
     def SetArchitectures(self, list_of_requested_architectures):

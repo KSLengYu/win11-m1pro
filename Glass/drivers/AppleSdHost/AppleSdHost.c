@@ -1197,6 +1197,10 @@ static VOID AppleSdHostPublishTelemetry(PAPPLE_SDHOST_SLOT Slot)
                                    Slot->LastToggleEnable);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostCardChangeIsrSequence",
                                    (ULONG)Slot->CardChangeIsrSequence);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostPowerCycleCount",
+                                   (ULONG)Slot->PowerCycleCount);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostLastPowerControl",
+                                   Slot->LastPowerControl);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostLastCardChangeBits",
                                    Slot->LastCardChangeBits);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostLastCardChangePresentState",
@@ -2387,6 +2391,27 @@ static VOID AppleSdHostGetSlotCapabilities(PVOID PrivateExtension,
     Capabilities->Supported.SaveContext = 0;
 }
 
+static VOID AppleSdHostDelayMs(PAPPLE_SDHOST_SLOT Slot, ULONG Milliseconds)
+{
+    if (Milliseconds == 0u) {
+        return;
+    }
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        LARGE_INTEGER interval;
+        interval.QuadPart = -(LONGLONG)Milliseconds * 10000LL;
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        return;
+    }
+    /* Bound busy-wait at elevated IRQL. */
+    {
+        ULONG limit = Milliseconds < 5u ? Milliseconds : 5u;
+        ULONG i;
+        for (i = 0u; i < limit; ++i) {
+            ntasi_sdhost_stall(&Slot->Bus, 1000u);
+        }
+    }
+}
+
 static NTSTATUS AppleSdHostSetClock(PAPPLE_SDHOST_SLOT Slot, ULONG FrequencyKhz)
 {
     uint16_t control;
@@ -2394,23 +2419,21 @@ static NTSTATUS AppleSdHostSetClock(PAPPLE_SDHOST_SLOT Slot, ULONG FrequencyKhz)
     uint32_t iterations = 0;
     enum ntasi_sdhost_poll settled;
 
-    /* Disable GL9755 vendor SSC/PLL before stopping or changing the SDHCI
-     * clock, matching Linux sdhci_gl9755_set_clock. */
+    /* Stop SD bus clock and SDHCI PLL first while keeping INTERNAL_ENABLE live
+     * so GL9755's card-detect debouncer is never disrupted, then disable the
+     * vendor SSC/PLL (matching Linux sdhci_gl9755_set_clock ordering). */
+    ntasi_sdhost_write16(&Slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL,
+                         NTASI_SDHOST_CLOCK_INTERNAL_ENABLE);
+    (VOID)ntasi_sdhost_wait_clock(&Slot->Bus, NULL);
+
     if (Slot->PciBusInterfaceValid) {
         (VOID)AppleSdHostSetVendorPll(Slot, 0u);
     }
 
     if (FrequencyKhz == 0u) {
-        /* Stop SD bus clock and PLL, but keep the internal clock running so
-         * GL9755 card-detect debouncing and hotplug MSI stay live while idle. */
-        ntasi_sdhost_write16(&Slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL,
-                             NTASI_SDHOST_CLOCK_INTERNAL_ENABLE);
-        (VOID)ntasi_sdhost_wait_clock(&Slot->Bus, NULL);
         Slot->CurrentClockKhz = 0;
         return STATUS_SUCCESS;
     }
-
-    ntasi_sdhost_write16(&Slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL, 0u);
 
     if (!Slot->Caps.base_clock_sampled) {
         /* We never measured a base clock, so we cannot compute a divider.
@@ -2442,6 +2465,11 @@ static NTSTATUS AppleSdHostSetClock(PAPPLE_SDHOST_SLOT Slot, ULONG FrequencyKhz)
 
     if (settled != NtasiSdhostPollSettled) {
         return STATUS_DEVICE_NOT_READY;
+    }
+
+    if (FrequencyKhz <= 400u) {
+        /* Provide >400 init clock cycles at <=400 kHz before CMD0/CMD8. */
+        ntasi_sdhost_stall(&Slot->Bus, 1000u);
     }
 
     Slot->CurrentClockKhz = actual;
@@ -2479,6 +2507,8 @@ static NTSTATUS AppleSdHostApplyPower(PAPPLE_SDHOST_SLOT Slot,
 
     if (On) {
         UCHAR current;
+        BOOLEAN forceCycle =
+            InterlockedExchange(&Slot->HotplugPowerCyclePending, 0) != 0;
 
         if (!ntasi_sdhost_gl9755_power_sequence(Voltage, &sequence))
             return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -2487,11 +2517,13 @@ static NTSTATUS AppleSdHostApplyPower(PAPPLE_SDHOST_SLOT Slot,
                                      NTASI_SDHOST_REG_POWER_CONTROL);
         if (current == 0xFFu)
             return STATUS_DEVICE_NOT_CONNECTED;
-        /* Match Linux's software-cached host->pwr contract. A new driver
-         * instance starts with a zero cache even if a previous instance left
-         * the register powered, forcing the off/main/VDD2 sequence once. */
-        if (Slot->CurrentPowerControl == sequence.both_rails &&
+        /* Match Linux's software-cached host->pwr contract, except force a
+         * full power cycle after any hotplug event so a card inserted onto a
+         * still-energized slot gets a clean cold reset. */
+        if (!forceCycle &&
+            Slot->CurrentPowerControl == sequence.both_rails &&
             current == sequence.both_rails) {
+            Slot->LastPowerControl = current;
             ntasi_sdhost_set_bus_power_event(&Slot->Bus, true);
             return STATUS_SUCCESS;
         }
@@ -2502,27 +2534,65 @@ static NTSTATUS AppleSdHostApplyPower(PAPPLE_SDHOST_SLOT Slot,
      * request error; this brackets the sequence exactly like Linux gl9755. */
     ntasi_sdhost_set_bus_power_event(&Slot->Bus, false);
     status = AppleSdHostWritePowerControl(Slot, 0u);
-    if (!NT_SUCCESS(status) || !On)
+    if (!NT_SUCCESS(status) || !On) {
+        Slot->LastPowerControl = ntasi_sdhost_read8(&Slot->Bus,
+                                                    NTASI_SDHOST_REG_POWER_CONTROL);
         return status;
+    }
 
     /* A power cycle must leave the card rail off long enough to discharge.
      * Linux's MMC core provides two 1 ms waits around a power cycle before
      * the GL9755 callback restores the rails.  SDPORT does not provide that
      * contract to a miniport, so enforce the same minimum here. */
     ntasi_sdhost_stall(&Slot->Bus, 2000u);
-
-    status = AppleSdHostWritePowerControl(Slot, sequence.main_rail);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        AppleSdHostDelayMs(Slot, 8u);
     }
-    ntasi_sdhost_stall(&Slot->Bus, 5000u);
 
-    status = AppleSdHostWritePowerControl(Slot, sequence.both_rails);
-    if (NT_SUCCESS(status)) {
-        ntasi_sdhost_stall(&Slot->Bus, 5000u);
-        ntasi_sdhost_set_bus_power_event(&Slot->Bus, true);
+    {
+        ULONG attempt;
+        for (attempt = 0u; attempt < 2u; ++attempt) {
+            UCHAR observed;
+
+            status = AppleSdHostWritePowerControl(Slot, sequence.main_rail);
+            if (!NT_SUCCESS(status)) {
+                return status;
+            }
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                AppleSdHostDelayMs(Slot, 10u);
+            } else {
+                ntasi_sdhost_stall(&Slot->Bus, 5000u);
+            }
+
+            status = AppleSdHostWritePowerControl(Slot, sequence.both_rails);
+            if (!NT_SUCCESS(status)) {
+                return status;
+            }
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                AppleSdHostDelayMs(Slot, 20u);
+            } else {
+                ntasi_sdhost_stall(&Slot->Bus, 5000u);
+            }
+
+            /* Clear any transient inrush overcurrent latch before re-enabling
+             * the bus-power error bit, and retry once if GL9755 dropped power. */
+            ntasi_sdhost_write32(&Slot->Bus, NTASI_SDHOST_REG_INT_STATUS,
+                                 NTASI_SDHOST_ERR_CURRENT_LIMIT);
+            observed = ntasi_sdhost_read8(&Slot->Bus,
+                                          NTASI_SDHOST_REG_POWER_CONTROL);
+            if (observed == sequence.both_rails) {
+                Slot->LastPowerControl = observed;
+                InterlockedIncrement(&Slot->PowerCycleCount);
+                ntasi_sdhost_set_bus_power_event(&Slot->Bus, true);
+                return STATUS_SUCCESS;
+            }
+            if (attempt == 0u) {
+                (VOID)AppleSdHostWritePowerControl(Slot, 0u);
+                AppleSdHostDelayMs(Slot, 10u);
+            }
+        }
     }
-    return status;
+    return STATUS_IO_DEVICE_ERROR;
 }
 
 static NTSTATUS AppleSdHostSetVoltage(PAPPLE_SDHOST_SLOT Slot,
@@ -2636,6 +2706,15 @@ static NTSTATUS AppleSdHostResetBus(PAPPLE_SDHOST_SLOT Slot,
         return STATUS_INVALID_PARAMETER;
     }
 
+    if (Type == SdResetTypeAll) {
+        ntasi_sdhost_write16(&Slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL,
+                             NTASI_SDHOST_CLOCK_INTERNAL_ENABLE);
+        (VOID)ntasi_sdhost_wait_clock(&Slot->Bus, NULL);
+        if (Slot->PciBusInterfaceValid) {
+            (VOID)AppleSdHostSetVendorPll(Slot, 0u);
+        }
+    }
+
     settled = ntasi_sdhost_reset(&Slot->Bus, mask, &iterations);
     if (settled == NtasiSdhostPollAllOnes) {
         return STATUS_DEVICE_NOT_CONNECTED;
@@ -2645,6 +2724,8 @@ static NTSTATUS AppleSdHostResetBus(PAPPLE_SDHOST_SLOT Slot,
     }
 
     if (Type == SdResetTypeAll) {
+        Slot->CurrentPowerControl = 0u;
+        Slot->CurrentClockKhz = 0u;
         AppleSdHostEnsureInternalClock(Slot);
         ntasi_sdhost_write32(&Slot->Bus,
                              NTASI_SDHOST_REG_INT_STATUS_ENABLE, 0xFFFFFFFFu);
@@ -2796,6 +2877,40 @@ static BOOLEAN AppleSdHostGetCardDetectState(PVOID PrivateExtension)
         return FALSE;
     }
 
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        InterlockedExchange(&slot->HotplugSettlePending, 0) != 0) {
+        ULONG elapsedMs;
+
+        /* Cut slot power and SD clock before the 200 ms debounce delay so a
+         * card inserted onto an energized slot discharges to 0V before probe. */
+        ntasi_sdhost_set_bus_power_event(&slot->Bus, false);
+        (VOID)AppleSdHostWritePowerControl(slot, 0u);
+        ntasi_sdhost_write16(&slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL,
+                             NTASI_SDHOST_CLOCK_INTERNAL_ENABLE);
+        (VOID)ntasi_sdhost_wait_clock(&slot->Bus, NULL);
+        if (slot->PciBusInterfaceValid) {
+            (VOID)AppleSdHostSetVendorPll(slot, 0u);
+        }
+        slot->CurrentClockKhz = 0u;
+
+        /* Match Linux mmc_detect_change(200 ms) so mechanical contacts finish
+         * latching before power-up and CMD8 probing begin. */
+        AppleSdHostDelayMs(slot, 200u);
+        for (elapsedMs = 0u; elapsedMs < 100u; elapsedMs += 5u) {
+            uint32_t settleState = ntasi_sdhost_read32(
+                &slot->Bus, NTASI_SDHOST_REG_PRESENT_STATE);
+            if (settleState == 0xFFFFFFFFu ||
+                (settleState & NTASI_SDHOST_STATE_CARD_STABLE) != 0u) {
+                break;
+            }
+            AppleSdHostDelayMs(slot, 5u);
+        }
+        /* Clear any mechanical-bounce card-change latches accrued while
+         * waiting so they do not interrupt the upcoming enumeration. */
+        ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS,
+                             APPLE_SDHOST_CARD_CHANGE_SIGNAL_MASK);
+    }
+
     state = ntasi_sdhost_read32(&slot->Bus, NTASI_SDHOST_REG_PRESENT_STATE);
     if (state == 0xFFFFFFFFu) {
         /* Not a measurement.  Report "no card" rather than "card present"
@@ -2805,6 +2920,20 @@ static BOOLEAN AppleSdHostGetCardDetectState(PVOID PrivateExtension)
 
     slot->CardPresent =
         (state & NTASI_SDHOST_STATE_CARD_INSERTED) != 0u ? TRUE : FALSE;
+    if (!slot->CardPresent) {
+        /* Ensure an empty slot never remains energized at 3.3V. */
+        ntasi_sdhost_set_bus_power_event(&slot->Bus, false);
+        (VOID)AppleSdHostWritePowerControl(slot, 0u);
+        ntasi_sdhost_write16(&slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL,
+                             NTASI_SDHOST_CLOCK_INTERNAL_ENABLE);
+        (VOID)ntasi_sdhost_wait_clock(&slot->Bus, NULL);
+        if (slot->PciBusInterfaceValid) {
+            (VOID)AppleSdHostSetVendorPll(slot, 0u);
+        }
+        slot->CurrentClockKhz = 0u;
+    }
+    slot->LastPowerControl = ntasi_sdhost_read8(&slot->Bus,
+                                                NTASI_SDHOST_REG_POWER_CONTROL);
     slot->LastCardDetectPresentState = state;
     InterlockedIncrement(&slot->CardDetectQuerySequence);
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
@@ -2881,6 +3010,13 @@ static BOOLEAN AppleSdHostInterrupt(PVOID PrivateExtension,
     slot->LastCardChangeBits = cardBits;
     slot->LastCardChangePresentState = ntasi_sdhost_read32(
         &slot->Bus, NTASI_SDHOST_REG_PRESENT_STATE);
+    InterlockedExchange(&slot->HotplugPowerCyclePending, 1);
+    if ((cardBits & NTASI_SDHOST_INT_CARD_INSERT) != 0u) {
+        InterlockedExchange(&slot->HotplugSettlePending, 1);
+    }
+    if ((cardBits & NTASI_SDHOST_INT_CARD_REMOVE) != 0u) {
+        InterlockedExchange(&slot->HotplugSettlePending, 0);
+    }
     InterlockedIncrement(&slot->CardChangeIsrSequence);
 
     if (Events != NULL) {

@@ -150,15 +150,39 @@ static void test_aliases_never_overlap_msi(void)
     assert(aliases[3].physical_irq == NTASI_AIC2_T6020_UART_PHYSICAL_IRQ);
 }
 
-static void test_j316s_profile_is_unchanged(void)
+static void test_j316s_t6000_msi_profile(void)
 {
     struct ntasi_aic2_csrt_v1 j316s = ntasi_aic2_t6000_j316s_fixture();
     struct ntasi_aic2_csrt_v1 t6020 = ntasi_aic2_t6020_m2_pro_fixture();
+    static const struct {
+        uint32_t gsiv;
+        uint32_t phys;
+    } j316s_aliases[] = {
+        {UINT32_C(38), UINT32_C(1613)},
+        {UINT32_C(40), UINT32_C(1109)},
+        {UINT32_C(47), UINT32_C(1097)},
+        {UINT32_C(46), UINT32_C(1062)},
+        {UINT32_C(39), UINT32_C(1224)},
+    };
+    size_t i;
 
     assert(!ntasi_aic2_is_t6020_m2_pro_msi_profile(
         j316s.aic_version, j316s.chip_id, j316s.nr_irq));
     assert(j316s.chip_id == UINT32_C(0x6000));
     assert(j316s.nr_irq == UINT32_C(1806));
+    assert(ntasi_aic2_is_t6000_m1_pro_msi_profile(
+        j316s.aic_version, j316s.chip_id, j316s.nr_irq));
+    assert(!ntasi_aic2_is_t6000_m1_pro_msi_profile(
+        j316s.aic_version, j316s.chip_id, UINT32_C(1805)));
+    assert(NTASI_AIC2_T6000_MSI_COUNT == UINT32_C(32));
+    assert(!ntasi_aic2_t6000_msi_contains(UINT32_C(1580)));
+    assert(ntasi_aic2_t6000_msi_contains(UINT32_C(1581)));
+    assert(ntasi_aic2_t6000_msi_contains(UINT32_C(1612)));
+    assert(!ntasi_aic2_t6000_msi_contains(UINT32_C(1613)));
+    for (i = 0; i < sizeof(j316s_aliases) / sizeof(j316s_aliases[0]); ++i) {
+        assert(!ntasi_aic2_t6000_msi_contains(j316s_aliases[i].gsiv));
+        assert(!ntasi_aic2_t6000_msi_contains(j316s_aliases[i].phys));
+    }
     assert(ntasi_aic2_is_t6020_m2_pro_msi_profile(
         t6020.aic_version, t6020.chip_id, t6020.nr_irq));
     assert(!ntasi_aic2_is_t6020_m2_pro_msi_profile(
@@ -171,7 +195,7 @@ int main(void)
     test_post_graft_partition();
     test_partition_fails_closed();
     test_aliases_never_overlap_msi();
-    test_j316s_profile_is_unchanged();
-    puts("aic2-msi-lines: T6020 initial/grafted partitions passed");
+    test_j316s_t6000_msi_profile();
+    puts("aic2-msi-lines: T6020/T6000 MSI partitions passed");
     return 0;
 }

@@ -29,6 +29,16 @@
 #define NTASI_AIC2_T6020_CARRIER_MAX UINT32_C(1024)
 #define NTASI_AIC2_T6020_LINE_RANGE_COUNT 3u
 
+#define NTASI_AIC2_T6000_MSI_FIRST UINT32_C(1581)
+#define NTASI_AIC2_T6000_MSI_LAST  UINT32_C(1613)
+#define NTASI_AIC2_T6000_MSI_COUNT                                      \
+    (NTASI_AIC2_T6000_MSI_LAST - NTASI_AIC2_T6000_MSI_FIRST)
+#define NTASI_AIC2_T6000_MSI_ADDRESS UINT64_C(0xfffff000)
+#define NTASI_AIC2_T6000_MSI_DATA    UINT32_C(0)
+#define NTASI_AIC2_T6000_NR_IRQ      UINT32_C(1806)
+#define NTASI_AIC2_T6000_CARRIER_MIN UINT32_C(32)
+#define NTASI_AIC2_T6000_CARRIER_MAX UINT32_C(1024)
+
 /*
  * Windows' architectural GIC arbiter accepts fixed GSIVs 32..1019, while
  * T6020's native AIC2 exposes device lines above that range.  Mu publishes
@@ -169,6 +179,19 @@ static inline int ntasi_aic2_t6020_msi_contains(uint32_t line)
 {
     return line >= NTASI_AIC2_T6020_MSI_FIRST &&
            line < NTASI_AIC2_T6020_MSI_LAST;
+}
+
+static inline int ntasi_aic2_is_t6000_m1_pro_msi_profile(
+    uint32_t generation, uint32_t chip_id, uint32_t nr_irq)
+{
+    return generation == 2 && chip_id == UINT32_C(0x6000) &&
+           nr_irq == NTASI_AIC2_T6000_NR_IRQ;
+}
+
+static inline int ntasi_aic2_t6000_msi_contains(uint32_t line)
+{
+    return line >= NTASI_AIC2_T6000_MSI_FIRST &&
+           line < NTASI_AIC2_T6000_MSI_LAST;
 }
 
 /*

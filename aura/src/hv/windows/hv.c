@@ -1968,27 +1968,61 @@ static void hv_j316s_prepare_port1_sdxc(u64 gpio0)
     /*
      * T6000 DRAM sits at 0x100_0000_0000 (41-bit PA) while dart-apcie1 (dart,t6000)
      * only has a 36-bit IOVA bus, so 1:1 bypass cannot carry 64-bit ADMA2 DMA to
-     * guest RAM. Keep dart-apcie1 SID 1 quiesced/fail-closed and run AppleSdHost in
-     * fast-polled PIO mode (NtasiSdHostDartMode = 2) until a 32-bit IOVA mapper is
-     * added for T6000.
+     * guest RAM. Keep AppleSdHost in fast-polled PIO mode (NtasiSdHostDartMode = 2),
+     * and map ONLY the single 16 KiB PCIe MSI doorbell page (0xffffc000 -> 0xffffc000)
+     * on dart-apcie1 SID 1 so GL9755 CARD_INSERT/CARD_REMOVE MSI reaches the root
+     * port while all stray DMA remains blocked.
      */
-    if ((read32(J316S_DART1 + 0x60) & BIT(15)) == 0) {
+    if ((read32(J316S_DART1 + 0x60) & BIT(15)) != 0) {
+        printf("HV: J316s standalone: dart-apcie1 locked; SID 1 left unchanged (PIO mode)\n");
+        return;
+    }
+
+    clear32(J316S_DART1 + 0xfc, 1u << 1);
+    write32(J316S_DART1 + 0x104, 0u);
+    write32(J316S_DART1 + 0x210, 0u);
+    write32(J316S_DART1 + 0x214, 0u);
+    write32(J316S_DART1 + 0x218, 0u);
+    write32(J316S_DART1 + 0x21c, 0u);
+    u32 derr = read32(J316S_DART1 + 0x40);
+    if (derr)
+        write32(J316S_DART1 + 0x40, derr);
+    write32(J316S_DART1 + 0x34, 1u << 1);
+    write32(J316S_DART1 + 0x20, 1u << 20);
+    (void)poll32(J316S_DART1 + 0x20, 1u << 2, 0, 5000);
+
+    u8 *tbl = heapblock_alloc_aligned(2 * SZ_16K, SZ_16K);
+    u64 l1_phys = (u64)tbl;
+    u64 l2_phys = l1_phys + SZ_16K;
+    if (!tbl || (l1_phys >> 12) > 0x7fffffffULL) {
+        printf("HV: J316s standalone: dart-apcie1 SID 1 table alloc invalid (0x%lx); fail-closed (PIO mode)\n",
+               (unsigned long)l1_phys);
+        return;
+    }
+
+    memset(tbl, 0, 2 * SZ_16K);
+    u64 l1_entry = j316s_nwh2_pte(l2_phys);
+    u64 l2_entry = j316s_nwh2_pte(0xffffc000ULL);
+    memcpy(tbl + 127u * 8u, &l1_entry, sizeof(l1_entry));
+    memcpy(tbl + SZ_16K + 2047u * 8u, &l2_entry, sizeof(l2_entry));
+    dc_civac_range(tbl, 2 * SZ_16K);
+    sysop("dsb sy");
+
+    write32(J316S_DART1 + 0x210, (1u << 31) | (u32)(l1_phys >> 12));
+    write32(J316S_DART1 + 0x104, 1u << 7);
+    set32(J316S_DART1 + 0xfc, 1u << 1);
+    write32(J316S_DART1 + 0x34, 1u << 1);
+    write32(J316S_DART1 + 0x20, 1u << 20);
+    if (poll32(J316S_DART1 + 0x20, 1u << 2, 0, 5000)) {
         clear32(J316S_DART1 + 0xfc, 1u << 1);
         write32(J316S_DART1 + 0x104, 0u);
         write32(J316S_DART1 + 0x210, 0u);
-        write32(J316S_DART1 + 0x214, 0u);
-        write32(J316S_DART1 + 0x218, 0u);
-        write32(J316S_DART1 + 0x21c, 0u);
-        u32 derr = read32(J316S_DART1 + 0x40);
-        if (derr)
-            write32(J316S_DART1 + 0x40, derr);
-        write32(J316S_DART1 + 0x34, 1u << 1);
-        write32(J316S_DART1 + 0x20, 1u << 20);
-        (void)poll32(J316S_DART1 + 0x20, 1u << 2, 0, 5000);
+        printf("HV: J316s standalone: dart-apcie1 SID 1 invalidate timeout; fail-closed (PIO mode)\n");
+        return;
     }
 
-    printf("HV: J316s standalone: PCIe port1 UP (ep=0x%08x), dart-apcie1 SID 1 fail-closed (PIO mode)\n",
-           ep);
+    printf("HV: J316s standalone: PCIe port1 UP (ep=0x%08x), dart-apcie1 SID 1 MSI-only @ 0x%lx (PIO mode)\n",
+           ep, (unsigned long)l1_phys);
 }
 
 static void hv_j316s_prepare_board(void)

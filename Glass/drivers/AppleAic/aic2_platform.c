@@ -5,6 +5,12 @@ _Static_assert(NTASI_AIC2_T6020_MSI_COUNT == 32,
                "T6020 PCIe0 exposes exactly 32 MSI inputs");
 _Static_assert(NTASI_AIC2_T6020_MSI_LAST < NTASI_AIC2_T6020_NR_IRQ,
                "T6020 MSI bank must fit inside the physical AIC line space");
+_Static_assert(NTASI_AIC2_T6000_MSI_COUNT == 32,
+               "T6000 PCIe exposes exactly 32 MSI inputs");
+_Static_assert(NTASI_AIC2_T6000_MSI_LAST < NTASI_AIC2_T6000_NR_IRQ,
+               "T6000 MSI bank must fit inside the physical AIC line space");
+_Static_assert(NTASI_AIC2_T6000_MSI_FIRST > NTASI_AIC2_T6000_CARRIER_MAX,
+               "T6000 MSI bank must sit above the GIC carrier window");
 _Static_assert(NTASI_AIC2_T6020_XHCI_PUBLISHED_GSIV >=
                    NTASI_AIC2_T6020_CARRIER_MIN &&
                    NTASI_AIC2_T6020_XHCI_PUBLISHED_GSIV <

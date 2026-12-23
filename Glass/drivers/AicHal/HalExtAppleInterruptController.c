@@ -3879,6 +3879,24 @@ static BOOLEAN NtasiQueryMsiBankProfile(
         }
         return TRUE;
     }
+    if (ntasi_aic2_is_t6000_m1_pro_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC2_T6000_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC2_T6000_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = NTASI_AIC2_T6000_NR_IRQ;
+        }
+        if (CarrierMaxOut != NULL) {
+            *CarrierMaxOut = NTASI_AIC2_T6000_CARRIER_MAX;
+        }
+        return TRUE;
+    }
     if (ntasi_aic2_is_t6020_m2_pro_msi_profile(
             (uint32_t)Context->Firmware.generation,
             Context->Firmware.chip_id,
@@ -4084,15 +4102,17 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
     gNtasiMsiProfileExpectedNrIrq =
         Context->Firmware.chip_id == UINT32_C(0x8103)
             ? NTASI_AIC1_T8103_NR_IRQ
-            : (Context->Firmware.chip_id == UINT32_C(0x6031)
-                   ? NTASI_AIC3_T6031_NR_IRQ
-                   : (Context->Firmware.chip_id == UINT32_C(0x6030)
-                          ? NTASI_AIC3_T6030_NR_IRQ
-                          : (Context->Firmware.chip_id == UINT32_C(0x8122)
-                                 ? NTASI_AIC3_T8122_NR_IRQ
-                                 : (Context->Firmware.chip_id == UINT32_C(0x8152)
-                                        ? NTASI_AIC3_T8152_NR_IRQ
-                                        : NTASI_AIC2_T6020_NR_IRQ))));
+            : (Context->Firmware.chip_id == UINT32_C(0x6000)
+                   ? NTASI_AIC2_T6000_NR_IRQ
+                   : (Context->Firmware.chip_id == UINT32_C(0x6031)
+                          ? NTASI_AIC3_T6031_NR_IRQ
+                          : (Context->Firmware.chip_id == UINT32_C(0x6030)
+                                 ? NTASI_AIC3_T6030_NR_IRQ
+                                 : (Context->Firmware.chip_id == UINT32_C(0x8122)
+                                        ? NTASI_AIC3_T8122_NR_IRQ
+                                        : (Context->Firmware.chip_id == UINT32_C(0x8152)
+                                               ? NTASI_AIC3_T8152_NR_IRQ
+                                               : NTASI_AIC2_T6020_NR_IRQ)))));
     gNtasiMsiProfileGeneration = (ULONG)Context->Firmware.generation;
     gNtasiMsiProfileChipId = (ULONG)Context->Firmware.chip_id;
     gNtasiMsiProfileNrIrq = (ULONG)Context->Layout.nr_irq;
@@ -4109,7 +4129,8 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
         (((ULONG)Context->Firmware.generation == 1 &&
           Context->Firmware.chip_id == UINT32_C(0x8103)) ||
          ((ULONG)Context->Firmware.generation == 2 &&
-          Context->Firmware.chip_id == UINT32_C(0x6020)) ||
+          (Context->Firmware.chip_id == UINT32_C(0x6000) ||
+           Context->Firmware.chip_id == UINT32_C(0x6020))) ||
          ((ULONG)Context->Firmware.generation == 3 &&
           (Context->Firmware.chip_id == UINT32_C(0x6031) ||
            Context->Firmware.chip_id == UINT32_C(0x6030) ||

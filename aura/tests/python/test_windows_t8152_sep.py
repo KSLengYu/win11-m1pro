@@ -669,6 +669,15 @@ static void build_disk(void)
     memset(synth_disk, 0, sizeof(synth_disk));
     u8 *hdr = synth_disk[1];
     memcpy(hdr, "EFI PART", 8);
+    static const u8 disk_guid[16] = {
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+        0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01,
+    };
+    static const u8 part_guid[16] = {
+        0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98,
+        0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f, 0x1e,
+    };
+    memcpy(hdr + 0x38, disk_guid, 16);
     wr64(hdr, 0x48, 2); wr32(hdr, 0x50, 4); wr32(hdr, 0x54, 128);
     static const u8 isc_guid[16] = {
         0x61, 0x69, 0x64, 0x69, 0x00, 0x67, 0xaa, 0x11,
@@ -676,6 +685,7 @@ static void build_disk(void)
     };
     u8 *ent = synth_disk[2];
     memcpy(ent, isc_guid, 16);
+    memcpy(ent + 0x10, part_guid, 16);
     wr64(ent, 0x20, SYNTH_ISC_FIRST); wr64(ent, 0x28, SYNTH_ISC_FIRST + SYNTH_ISC_BLOCKS - 1);
     u8 *p = synth_disk[SYNTH_ISC_FIRST];
     u8 *nxsb = p;
@@ -774,19 +784,50 @@ int main(void)
     assert((h->flags & J804_MESA_FLAG_SPI_MODE2) != 0);
     assert((h->flags & J804_MESA_FLAG_XART_FOUND) != 0);
     assert((h->flags & J804_MESA_FLAG_XART_WRITE_OK) == 0);
-    assert((h->flags & J804_MESA_FLAG_XART_NATIVE_WINDOW) == 0);
+    assert((h->flags & J804_MESA_FLAG_XART_NATIVE_WINDOW) != 0);
 
-    /* Read works; ARM_WRITES and WRITE_BLOCK must ALWAYS be refused on J316s */
+    static const u8 expected_disk_guid[16] = {
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+        0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01,
+    };
+    static const u8 expected_part_guid[16] = {
+        0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98,
+        0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f, 0x1e,
+    };
+    const struct j804_mesa_xart_window *w =
+        (const struct j804_mesa_xart_window *)((const u8 *)(uintptr_t)handoff_pa + J804_MESA_XART_WINDOW_OFFSET);
+    assert(w->magic == J804_MESA_XART_WINDOW_MAGIC);
+    assert(w->version == J804_MESA_XART_WINDOW_VERSION);
+    assert(w->block_size == 4096U);
+    assert(w->first_lba == SYNTH_ISC_FIRST + SYNTH_GL_PADDR);
+    assert(w->blocks == 1536U);
+    assert(w->disk_blocks == SYNTH_DISK_BLOCKS);
+    assert(w->part_first_lba == SYNTH_ISC_FIRST);
+    assert(w->part_last_lba == SYNTH_ISC_FIRST + SYNTH_ISC_BLOCKS - 1);
+    assert(memcmp(w->disk_guid, expected_disk_guid, 16) == 0);
+    assert(memcmp(w->part_guid, expected_part_guid, 16) == 0);
+
+    /* Read works; WINXART1 and pre-arm WRITE_BLOCK must be refused; WINXART2 updates RAM copy only */
     u64 r[4] = { HV_WINDOWS_J804_SEP_XART_CALL, HV_SEP_XART_OP_INFO, 0, 0 };
-    assert(hv_sep_j804_xart_hvc(r) && r[1] == 0 && r[2] == 1536 && r[3] == 1ULL);
+    assert(hv_sep_j804_xart_hvc(r) && r[1] == 0 && r[2] == 1536 &&
+           r[3] == (1ULL | HV_SEP_XART_INFO_NATIVE_WINDOW));
     r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_READ_BLOCK; r[2] = 0; r[3] = 0;
     assert(hv_sep_j804_xart_hvc(r) && r[1] == 0 && ((u8 *)(uintptr_t)arena_pa)[0] == 0x42);
     r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_ARM_WRITES; r[2] = HV_SEP_XART_ARM_MAGIC; r[3] = 0;
     assert(hv_sep_j804_xart_hvc(r) && r[1] != 0);
-    r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_ARM_WRITES; r[2] = HV_SEP_XART_ARM_NATIVE_MAGIC; r[3] = 0;
-    assert(hv_sep_j804_xart_hvc(r) && r[1] != 0);
     r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_WRITE_BLOCK; r[2] = 0; r[3] = 0;
     assert(hv_sep_j804_xart_hvc(r) && r[1] != 0);
+    r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_ARM_WRITES; r[2] = HV_SEP_XART_ARM_NATIVE_MAGIC; r[3] = 0;
+    assert(hv_sep_j804_xart_hvc(r) && r[1] == 0);
+    r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_INFO; r[2] = 0; r[3] = 0;
+    assert(hv_sep_j804_xart_hvc(r) && r[1] == 0 &&
+           r[3] == (1ULL | 4ULL | HV_SEP_XART_INFO_NATIVE_WINDOW));
+    memset((u8 *)(uintptr_t)arena_pa, 0x77, 4096);
+    r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_WRITE_BLOCK; r[2] = 0; r[3] = 0;
+    assert(hv_sep_j804_xart_hvc(r) && r[1] == 0);
+    memset((u8 *)(uintptr_t)arena_pa, 0x00, 4096);
+    r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_READ_BLOCK; r[2] = 0; r[3] = 0;
+    assert(hv_sep_j804_xart_hvc(r) && r[1] == 0 && ((u8 *)(uintptr_t)arena_pa)[0] == 0x77);
 
     /* Verify TZ0 (ep=0xFF, ty=0x05) sets sep_warm_shmem_sent (OP_INFO bit 3) */
     hv_hook_t *mbox_hook = hooks[0].fn;

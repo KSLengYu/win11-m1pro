@@ -153,7 +153,7 @@ static const struct sep_hw sep_hw_table[] = {
         .sensor_r3 = true,
         .spi_mode2 = true,
         .sepos13 = true,
-        .read_only_only = true,
+        .read_only_only = false,
     },
 };
 

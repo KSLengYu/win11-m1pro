@@ -10,7 +10,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=$(mktemp -d "${TMPDIR:-/tmp}/apple-isp-tests.XXXXXX")
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
-CFLAGS="-std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror"
+CFLAGS="-std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror -I$root/../../common/adt"
 compiler=${CC:-cc}
 
 # Every suite links against AppleIspCore.c: it carries the mode table, the

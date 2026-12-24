@@ -229,22 +229,33 @@ static const T8142_MMIO_WIN g_T8142FwMmio[] = {
 
 static BOOLEAN AppleIspT8142Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
 {
-    if (Translated == NULL || Translated->Count == 0u)
-        return TRUE; /* ROOT\AURORA_ISP self-maps T8142 MMIO */
-
-    PCM_PARTIAL_RESOURCE_LIST partial = &Translated->List[0].PartialResourceList;
     ULONG memCount = 0;
-    for (ULONG i = 0; i < partial->Count; ++i) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &partial->PartialDescriptors[i];
-        if (d->Type == CmResourceTypeMemory || d->Type == CmResourceTypeMemoryLarge) {
-            if (memCount == 0u &&
-                (ULONGLONG)d->u.Memory.Start.QuadPart == NTASI_ISP_T8142_COPROC_PA) {
-                return TRUE;
+
+    if (Translated != NULL && Translated->Count > 0u) {
+        PCM_PARTIAL_RESOURCE_LIST partial = &Translated->List[0].PartialResourceList;
+        for (ULONG i = 0; i < partial->Count; ++i) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &partial->PartialDescriptors[i];
+            if (d->Type == CmResourceTypeMemory || d->Type == CmResourceTypeMemoryLarge) {
+                if (memCount == 0u &&
+                    (ULONGLONG)d->u.Memory.Start.QuadPart == NTASI_ISP_T8142_COPROC_PA) {
+                    return TRUE;
+                }
+                memCount++;
             }
-            memCount++;
         }
+        if (memCount > 0u)
+            return FALSE;
     }
-    return (memCount == 0u) ? TRUE : FALSE;
+
+    /* ROOT\AURORA_ISP self-maps T8142 MMIO; verify chip-id != other SoCs. */
+    PHYSICAL_ADDRESS adtPa;
+    adtPa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
+    PUCHAR adtMap = (PUCHAR)MmMapIoSpaceEx(adtPa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+    if (adtMap == NULL)
+        return TRUE;
+    uint32_t chipId = AppleAdtDetectChipId(adtMap, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace(adtMap, APPLE_ADT_PROBE_BYTES);
+    return (chipId == 0x8142u || chipId == 0u) ? TRUE : FALSE;
 }
 
 

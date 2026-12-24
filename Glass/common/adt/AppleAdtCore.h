@@ -91,7 +91,7 @@ typedef struct _APPLE_ADT_INFO {
 static __inline uint16_t
 AppleAdtRd16(const uint8_t *p)
 {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
 }
 
 static __inline uint32_t
@@ -239,6 +239,30 @@ AppleAdtParseDapf(const uint8_t *val, uint32_t len,
         outRanges[i].R20   = AppleAdtRd32(r + 16);
         outRanges[i].R4    = AppleAdtRd32(r + 24);
         outRanges[i].R0    = ((uint32_t)r[49] << 4) | (uint32_t)r[50];
+        outRanges[i].Reserved = 0u;
+    }
+    *outCount = n;
+}
+
+static __inline void
+AppleAdtParseDapfT8020(const uint8_t *val, uint32_t len,
+                       uint32_t *outCount, APPLE_ADT_DAPF_RANGE *outRanges)
+{
+    /* Each ADT filter-data-instance-0 record (struct dapf_t8020_config) is 24 bytes:
+     *   +0x00 u64 start, +0x08 u64 end, +0x10 u8 unk1, +0x11 u8 r0_hi,
+     *   +0x12 u8 r0_lo, +0x13 u8 unk2, +0x14 u32 r4. */
+    if (len == 0u || (len % 24u) != 0u)
+        return;
+    uint32_t n = len / 24u;
+    if (n > APPLE_ADT_MAX_DAPF_RANGES)
+        n = APPLE_ADT_MAX_DAPF_RANGES;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint8_t *r = val + i * 24u;
+        outRanges[i].Start    = AppleAdtRd64(r + 0);
+        outRanges[i].End      = AppleAdtRd64(r + 8);
+        outRanges[i].R20      = 0u;
+        outRanges[i].R0       = ((uint32_t)r[17] << 4) | (uint32_t)r[18];
+        outRanges[i].R4       = AppleAdtRd32(r + 20);
         outRanges[i].Reserved = 0u;
     }
     *outCount = n;
@@ -681,9 +705,15 @@ AppleAdtInfoCallback(
     }
     if (isDartAne && AppleAdtStrEq(pName, 32u, "dapf-instance-0")) {
         AppleAdtParseDapf(val, pSize, &info->AneDapfCount, info->AneDapf);
+    } else if (isDartAne && AppleAdtStrEq(pName, 32u, "filter-data-instance-0") &&
+               info->AneDapfCount == 0u) {
+        AppleAdtParseDapfT8020(val, pSize, &info->AneDapfCount, info->AneDapf);
     }
     if (isDartIsp && AppleAdtStrEq(pName, 32u, "dapf-instance-0")) {
         AppleAdtParseDapf(val, pSize, &info->IspDapfCount, info->IspDapf);
+    } else if (isDartIsp && AppleAdtStrEq(pName, 32u, "filter-data-instance-0") &&
+               info->IspDapfCount == 0u) {
+        AppleAdtParseDapfT8020(val, pSize, &info->IspDapfCount, info->IspDapf);
     }
     return 1;
 }
@@ -1425,6 +1455,165 @@ AppleAdtQueryAneH13(const uint8_t *buf, uint32_t size, APPLE_ADT_ANE_H13_TOPOLOG
             out->DartCount == APPLE_ADT_ANE_H13_MAX_DARTS &&
             out->EnginePa != 0ULL &&
             out->EngineSize >= 0x1c28000ULL) ? 1 : 0;
+}
+
+/* -------------------------------------------------------------------------
+ * T6000 (M1 Pro) ISP11 (/arm-io/isp + /arm-io/dart-isp) topology discovery
+ * from live ADT.
+ * ------------------------------------------------------------------------- */
+
+#define APPLE_ADT_ISP_T6000_MAX_DARTS 3u
+#define APPLE_ADT_ISP_T6000_MAX_REGS  12u
+
+typedef struct _APPLE_ADT_ISP_T6000_TOPOLOGY {
+    uint32_t ChipId;
+    uint32_t CompatChipId;
+    uint32_t CoprocValid;
+    uint32_t DartCount;
+    uint32_t DapfValid;
+    uint64_t CoprocPa;
+    uint64_t CoprocSize;
+    uint64_t DartPa[APPLE_ADT_ISP_T6000_MAX_DARTS];
+    uint64_t DartSize[APPLE_ADT_ISP_T6000_MAX_DARTS];
+    uint64_t DapfPa;
+    uint64_t DapfSize;
+} APPLE_ADT_ISP_T6000_TOPOLOGY;
+
+typedef struct _APPLE_ADT_ISP_T6000_SCAN {
+    APPLE_ADT_ISP_T6000_TOPOLOGY *Out;
+    uint32_t RangeCount;
+    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+
+    uint64_t CoprocBus;
+    uint32_t DartRegCount;
+    uint64_t DartRegBus[APPLE_ADT_ISP_T6000_MAX_REGS];
+    uint64_t DartRegSize[APPLE_ADT_ISP_T6000_MAX_REGS];
+    const uint8_t *DartInstance;
+    uint32_t DartInstanceLen;
+} APPLE_ADT_ISP_T6000_SCAN;
+
+static __inline int
+AppleAdtIspT6000ScanCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_ISP_T6000_SCAN *s = (APPLE_ADT_ISP_T6000_SCAN *)userCtx;
+    APPLE_ADT_ISP_T6000_TOPOLOGY *o = s->Out;
+    (void)propRawSize;
+
+    if (depth == 1u) {
+        if (AppleAdtStrEq(path[1], pathLen[1], "chosen")) {
+            if (AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
+                uint32_t c = AppleAdtRd32(propVal);
+                if (c >= 0x6000u && c <= 0xFFFFu)
+                    o->ChipId = c;
+            }
+        } else if (AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
+            if (AppleAdtStrEq(propName, 32u, "compatible")) {
+                o->CompatChipId = AppleAdtChipIdFromCompatible(propVal, propSize);
+            } else if (AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
+                s->RangeCount = AppleAdtParseArmIoRanges(
+                    propVal, propSize, s->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
+            }
+        }
+        return 1;
+    }
+
+    if (depth != 2u || !AppleAdtStrEq(path[1], pathLen[1], "arm-io"))
+        return 1;
+
+    if (AppleAdtStrEq(path[2], pathLen[2], "isp") ||
+        AppleAdtStrEq(path[2], pathLen[2], "isp0")) {
+        if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u && !o->CoprocValid) {
+            s->CoprocBus = AppleAdtRd64(propVal + 0u);
+            o->CoprocSize = AppleAdtRd64(propVal + 8u);
+            o->CoprocValid = (o->CoprocSize != 0ULL) ? 1u : 0u;
+        }
+    } else if (AppleAdtStrEq(path[2], pathLen[2], "dart-isp") ||
+               AppleAdtStrEq(path[2], pathLen[2], "dart-isp0")) {
+        if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u && s->DartRegCount == 0u) {
+            uint32_t n = propSize / 16u;
+            if (n > APPLE_ADT_ISP_T6000_MAX_REGS)
+                n = APPLE_ADT_ISP_T6000_MAX_REGS;
+            for (uint32_t i = 0u; i < n; ++i) {
+                s->DartRegBus[i] = AppleAdtRd64(propVal + (size_t)i * 16u);
+                s->DartRegSize[i] = AppleAdtRd64(propVal + (size_t)i * 16u + 8u);
+            }
+            s->DartRegCount = n;
+        } else if (AppleAdtStrEq(propName, 32u, "instance") &&
+                   propSize >= 16u && (propSize % 16u) == 0u &&
+                   s->DartInstance == NULL) {
+            s->DartInstance = propVal;
+            s->DartInstanceLen = propSize;
+        }
+    }
+    return 1;
+}
+
+static __inline int
+AppleAdtQueryIspT6000(const uint8_t *buf, uint32_t size, APPLE_ADT_ISP_T6000_TOPOLOGY *out)
+{
+    APPLE_ADT_ISP_T6000_SCAN scan;
+    uint8_t *p;
+
+    if (!buf || size < 64u || !out)
+        return 0;
+
+    p = (uint8_t *)out;
+    for (size_t i = 0; i < sizeof(*out); ++i)
+        p[i] = 0;
+    p = (uint8_t *)&scan;
+    for (size_t i = 0; i < sizeof(scan); ++i)
+        p[i] = 0;
+
+    scan.Out = out;
+    if (!AppleAdtWalkProps(buf, size, AppleAdtIspT6000ScanCallback, &scan))
+        return 0;
+
+    if (out->ChipId == 0u)
+        out->ChipId = out->CompatChipId;
+
+    if (out->CoprocValid) {
+        out->CoprocPa = AppleAdtTranslateArmIoAddr(
+            scan.Ranges, scan.RangeCount, scan.CoprocBus, out->CoprocSize);
+    }
+
+    if (scan.DartInstance != NULL && scan.DartInstanceLen >= 16u) {
+        uint32_t nInst = scan.DartInstanceLen / 16u;
+        for (uint32_t i = 0u; i < nInst && i < scan.DartRegCount; ++i) {
+            const uint8_t *tag = scan.DartInstance + (size_t)i * 16u;
+            if (tag[0] == 'F' && tag[1] == 'P' && tag[2] == 'A' && tag[3] == 'D' &&
+                !out->DapfValid && scan.DartRegSize[i] != 0ULL) {
+                out->DapfSize = scan.DartRegSize[i];
+                out->DapfPa = AppleAdtTranslateArmIoAddr(
+                    scan.Ranges, scan.RangeCount, scan.DartRegBus[i], out->DapfSize);
+                out->DapfValid = 1u;
+            } else if (tag[0] == 'T' && tag[1] == 'R' && tag[2] == 'A' && tag[3] == 'D' &&
+                       out->DartCount < APPLE_ADT_ISP_T6000_MAX_DARTS &&
+                       scan.DartRegSize[i] != 0ULL) {
+                uint32_t d = out->DartCount++;
+                out->DartSize[d] = scan.DartRegSize[i];
+                out->DartPa[d] = AppleAdtTranslateArmIoAddr(
+                    scan.Ranges, scan.RangeCount, scan.DartRegBus[i], out->DartSize[d]);
+            }
+        }
+    }
+
+    /* Fallback to default reg[5] for DAPF when instance property is absent. */
+    if (!out->DapfValid && scan.DartRegCount > 5u && scan.DartRegSize[5] != 0ULL) {
+        out->DapfSize = scan.DartRegSize[5];
+        out->DapfPa = AppleAdtTranslateArmIoAddr(
+            scan.Ranges, scan.RangeCount, scan.DartRegBus[5], out->DapfSize);
+        out->DapfValid = 1u;
+    }
+
+    return (out->ChipId == 0x6000u) ? 1 : 0;
 }
 
 #endif /* APPLE_ADT_CORE_H_ */

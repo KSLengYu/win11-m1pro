@@ -22,6 +22,7 @@ sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
 compiler=${CLANG_CL:-/opt/homebrew/opt/llvm/bin/clang-cl}
 linker=${LINKER:-/opt/homebrew/bin/lld-link}
 readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
+dlltool=${LLVM_DLLTOOL:-/opt/homebrew/opt/llvm/bin/llvm-dlltool}
 out=${OUT_DIR:-$project_dir/build/apple-isp}
 shim=$out/wdk-clang-include
 wdk_include=$wdk/Include/10.0.26100.0
@@ -82,6 +83,7 @@ sources=(
     "$driver/AppleIspStream.c"
     "$driver/AppleIspDirect.c"
     "$driver/AppleIspAne.c"
+    "$driver/AppleIspT6000.c"
     "$driver/AppleIspT6031.c"
     "$driver/AppleIspT8142.c"
     "$driver/AppleIspT8152.c"
@@ -152,7 +154,7 @@ QueryPerformanceFrequency
 QueryPerformanceCounter
 ExitProcess
 DEF
-    /opt/homebrew/opt/llvm/bin/llvm-dlltool -m arm64 -d "$out/kernel32.def" -l "$out/kernel32.lib"
+    "$dlltool" -m arm64 -d "$out/kernel32.def" -l "$out/kernel32.lib"
     "$linker" /machine:arm64 /subsystem:console /osversion:10.0 /nodefaultlib \
         /entry:mainCRTStartup /timestamp:0 /dynamicbase /nxcompat \
         "/out:$out/isp-capture.exe" "$out/isp-capture.obj" "$out/kernel32.lib"

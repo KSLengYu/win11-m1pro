@@ -18,7 +18,7 @@
 
 ## 目录说明
 
-- `Glass/`（上游基线 `aurora-silicon/Glass@a5461e1`）：`AppleDisplay`（`Glass#117`）、`AppleAgxWddm` 0.1.960.9（EL2 裸机 UAT TLBI HVC）、`AppleBcmWifi` 0.151.0.2、`AppleBcmBluetooth` 0.36.0.0、`AppleMcaAudio` 0.4.8.0、`AppleMesaBio` 0.2.0.5、`AppleSdHost` 0.53.0.0、`AppleAic` / `AicHal` T6000 PCIe MSI bank `[1581, 1613)`、`AppleTypeC` 0.4.0.6、`AppleUsb4` 1.1.4.4（在研）、`AppleDisplayExt` 0.1.30.0 / `AppleDisplayExtIdd` 0.1.25.0（在研）、`AppleAopAudio` 0.1.357.174 + `AppleAopMicApo.dll` / `mic-dsp-ctl.exe`、`AppleAopSensors` 1.0.357.232 + `aop-sensors-ctl.c`、`AppleCpuFreqPep` T6000 温度键、`AppleSmcBattery` 0.5.3.0、`AppleSmcGpio` 0.7.9.0、`AppleSmcSensors` 1.0.8.0、`AppleAne` 0.2.9.0（T6000 H13 直连 MMIO + TM/TQ 执行路径）、`AppleIsp` T6000 地基、Triton UMD 渲染修复、`AppleSpi3Diag` 单次中断 8 报告、`targets/j316s/`。
+- `Glass/`（上游基线 `aurora-silicon/Glass@a5461e1`）：`AppleDisplay`（`Glass#117`）、`AppleAgxWddm` 0.1.960.9（EL2 裸机 UAT TLBI HVC）、`AppleBcmWifi` 0.151.0.2、`AppleBcmBluetooth` 0.36.0.0、`AppleMcaAudio` 0.4.8.0、`AppleMesaBio` 0.2.0.5、`AppleSdHost` 0.53.0.0、`AppleAic` / `AicHal` T6000 PCIe MSI bank `[1581, 1613)`、`AppleTypeC` 0.4.0.6、`AppleUsb4` 1.1.4.4（在研）、`AppleDisplayExt` 0.1.30.0 / `AppleDisplayExtIdd` 0.1.25.0（在研）、`AppleAopAudio` 0.1.357.174 + `AppleAopMicApo.dll` / `mic-dsp-ctl.exe`、`AppleAopSensors` 1.0.357.232 + `aop-sensors-ctl.c`、`AppleCpuFreqPep` T6000 温度键、`AppleSmcBattery` 0.5.3.0、`AppleSmcGpio` 0.7.9.0、`AppleSmcSensors` 1.0.8.0、`AppleAne` 0.2.9.0（T6000 H13 直连 MMIO + TM/TQ 执行路径）、`AppleIsp` 0.3.19.0（T6000 ISP11 + IMX558 实测可用）、Triton UMD 渲染修复、`AppleSpi3Diag` 单次中断 8 报告、`targets/j316s/`。
 - `aura/`（上游基线 `aurora-silicon/aura@533c66e`）：`aura#965`/`#966`/`#777`、独立 `winmu` 全非 TZ RAM 读写映射、`AGBP`+`AGG1` GPU 移交、`BCM4387` PCIe port 0 + `NWH2` v2 DART、`GL9755` PCIe port 1 初始化（`dart-apcie1` SID 1 MSI doorbell 映射 `0xffffc000`）、`USB-DRD0`/`1`/`2` 映射、`dart-aop` 预处理、60 fps shadow tick、`HV_GPU_TLBI_CTL_MAGIC` EL2 裸机（`HCR_EL2.{VM,DC}=0`）外共享 GPU UAT TLBI HVC、T6000/J316s Touch ID SEP 移交与 `XARTWIN1` 原生写窗口（`WINDOWS_TOUCHID=1`）。
 - `mu/`（上游基线 `aurora-silicon/mu@9b0a3b7`）：`mu#52`/`#53`、`T600XFamilyPkg/AcpiTables/Cpus.asl` `_LPI` 空闲状态、`j316s-full-audio` 配置发布 `MCA0`（`NTAS0080`）、`XHC0`/`XHC1`、`AOPA`（`NTAS0081`）、门控 `MESA`（`NTAS00B0`，`NTASI_ENABLE_TOUCHID`），以及 `.github/workflows/build-mu-j316s.yml`。执行 **git submodule update --init --recursive** 拉取 `mu/` 下的微软 Mu 子模块。
 - [acpi/J316MCA.asl](acpi/J316MCA.asl)：`MCA0`（`NTAS0080`）独立 SSDT，与 `NtasiMediaJ316s.h` 的 9 个 MMIO 窗口对应。
@@ -52,13 +52,14 @@
 - 键盘背光与电池：`AppleKbdBacklight` 可点亮（`DefaultBrightness=160`，`IdleOffSeconds=0`）；`AppleSmcBattery` **0.5.3.0**（`oem69.inf`）接入可选 `BRSC` 键，`Win32_Battery` 实测上报 `99%`（与 `BRSC=99` 一致，`B0DC=8694 mAh`、`B0FC=8743 mAh`、`B0RM=8707 mAh`）。
 - Touch ID：`AppleMesaBio` **0.2.0.5**（`oem36.inf`）配合 `aura`（`WINDOWS_TOUCHID=1`）和 `mu`（`NTASI_ENABLE_TOUCHID=1`）。实测 Windows Hello 录入、首次秒解、连续 3 次错手指拒识（3 次共 `1.64 s`，间隔 `1.26 s`、`0.38 s`）后换正确手指立刻解锁（`+1.18 s`），以及冷重启持久化（`DiagKsStep=69`、`DiagEnrolledCount=1`、`DiagXartRefusals=0`），状态存于 `C:\Windows\ServiceState\AppleMesaBio\`；macOS 启动与 Touch ID 均保持正常。
 - 神经网络引擎（初始化 + TM/TQ 队列路径）：`AppleAne` **0.2.9.0**（`oem78.inf`，`ROOT\COMPUTEACCELERATOR\0000`，`DXCORE_NPU_COUNT=1`，`shared_mb=6453`）从 608 KiB Aura EL2 ADT 解析并直连 MMIO 拉起 T6000 H13 ANE：PMGR 电源域 `HwPmgrSys=HwPmgrCpu=HwPmgrSub=0x3ff`（`0x28e08c000` 实际 6 个子域，`+0x30` 在 T6000 未实现）、12 项静态 tunable、`VERS=0x000d504a`（`872522`），3 个 `dart,t6000` 按 42-bit `DartPaLimit` 做两级 SID 0 映射（`ver=[0x600,0x600,0x600]`、`err=[0x0,0x0,0x0]`），并接入 `IOCTL_ANE_LOAD_PROGRAM` / `IOCTL_ANE_EXECUTE` / `IOCTL_ANE_UNLOAD_PROGRAM` 的 `TM`/`TQ` 提交路径。实测 `ane-test.exe` 默认模式（`cold_boots=1->2`、`exit=0`）、`--h13-load-test`（`handle=1`、`nid=64`、`qid=4`、`load_us=1928`、`active=1->0`、`post_cycle cold_boots=3`、`dart_err=0x0`、`exit=0`）与 `--h13-exec-test`（`commit=0x00400000` 确认 NID `0x40` 已提交且 `dart_err=[0x0,0x0,0x0]`；全零合成 TD 在 `1015383 us` 后按 `fail_step=220` / `0xc00000b5` 超时，恢复后 `cold_boots=4`、`exit=0`）。
+- 摄像头（FaceTime HD 1080p）：`AppleIsp` **0.3.19.0**（`oem79.inf`，`ROOT\CAMERA\0000`，`ROOT\AURORA_ISP`）免重启、不改 Mu 拉起 T6000 ISP11（`ISP_VER=0xb3091`，`platform_id=3`）+ Sony IMX558（`0x0558`，6 个 preset，`24 MHz`）：两级 `dart,t6000`、24 字节 `filter-data-instance-0` T8020 DAPF（`DAPF0 c0=0x11`）、`pmgr_east`（`0x28e580000`，9 个子域）、`MBOX_IRQ_ENABLE`（`+0x04`）和 `scl1=false` CISP（`RenderedPoolType=0x1`，`meta_size=0x4640`）。实测 `isp-capture.exe` 达到 `phase=17 (first-frame-rendered)`、`fail=0x00000000`，首轮 30/30 帧非黑 `1280x720` NV12（`y_mean=43`、`y_min=6`、`y_max=254`，时间戳约 30 fps），二轮启停 5/5 帧（`ren=36`、`deliv=36`、`unmatch=0`、`subfail=0`、`cmdto=0`、`short=0`、`starved=0`）。画面方向和色度正常，无错位、撕裂或绿条（`calib=0`，未放可选的 `isp_1921_01XX.dat` 标定文件）。
 - 刘海安全区：[NotchGuard.cs](tools/NotchGuard.cs) 负责避让屏幕顶部刘海区域。
 
 ## 未实测与在研项
 
 - 外接 DisplayPort（`AppleDisplayExt` **0.1.30.0**、`AppleDisplayExtIdd` **0.1.25.0**、`AppleTypeC` **0.4.0.6**、`AppleDcp` 服务解析）：驱动状态 `OK`，外屏仅拉起背光，无画面输出。
 - USB4 / 雷电（`AppleUsb4` **1.1.4.4**）：在 `ROOT\SYSTEM\0003` 加载为 `OK`，尚未接实体 USB4/雷电设备测试。
-- 摄像头（`AppleIsp` J316s `platform_id=3`、`AppleAdtCore` 608 KiB ADT）与 [tools/j316s-installer/](tools/j316s-installer/)：目前仅通过宿主机单测，缺 ACPI 表且未在实机验证。
+- [tools/j316s-installer/](tools/j316s-installer/)：仅完成命令行原型与宿主机单测，尚未在实机验证。
 - ANE H13 真实模型推理（`AppleAne` **0.2.9.0**）：`LOAD_PROGRAM`、`EXECUTE`、`UNLOAD_PROGRAM` 及 `TM` 提交（`0x00400000`）已接通并用全零合成 TD 验证，仓库内暂无编译好的 H13 `.hwx` 模型样本验证完整推理输出。
 
 ## 编译开关、安全默认值与宿主机测试
@@ -118,7 +119,8 @@ cc -std=c11 -Wall -Wextra -Werror -IGlass/common/adt Glass/tests/AppleAdtCoreTes
 - `AppleAopSensors` 的 `Redbird` 环境光返回 `lux=0.00`、`cct=0.00 K`（`n=0`，`Diag[6]=0xC7`），原因是缺从 macOS `ioreg` 导出的每机独立 `aop-als-cal.bin`，自动亮度暂未接入。
 - AOP 已在运行时（`CPU_RUN=1`）热更新 `AppleAopAudio.sys` 会导致录音端点停留在 `State=4` 或 A2I mailbox FIFO 卡满（`0x00811901`），更换内核驱动需要冷重启生效（仅更新 `AppleAopMicApo.dll` 可用 `pnputil /add-driver` 加重启 `Audiosrv` 零重启生效）。
 - 左侧 Port 0/1 尚未实体插入 USB-C 3.x 超高速设备测速（目前仅验通 Port 1 的 USB-C 2.0 热插拔与 Port 2 的 `057e:2003` 扩展坞）。
-- 外接 DP 显示器目前仅拉起背光无画面；USB4、摄像头（`ISP`）、ANE H13 模型执行、`AVD`/`AVE` 与命令行安装器尚未完成实机验证。
+- `AppleIsp` 未加载可选的 `isp_1921_01XX.dat` 标定文件（`calib=0`），暗光下有细噪点和轻微高光溢出。
+- 外接 DP 显示器目前仅拉起背光无画面；USB4、ANE H13 模型执行、`AVD`/`AVE` 与命令行安装器尚未完成实机验证。
 - 所有自编译驱动需要 `bcdedit /set testsigning on` 与自签名 catalog，反作弊和部分 DRM 会拒绝测试签名。
 - `aura/` Stage 2 使用 `FILE_LIMIT=0x200000`，高于默认 `0x120000` 断言。
 

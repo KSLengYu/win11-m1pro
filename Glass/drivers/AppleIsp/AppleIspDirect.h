@@ -243,6 +243,7 @@ typedef struct _NTASI_ISP_DIRECT_BACKEND {
 } NTASI_ISP_DIRECT_BACKEND;
 
 /* Registered direct ISP hardware backends */
+extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6000;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6030;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142;

@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "../AppleIspCore.h"
+#include "AppleAdtCore.h"
 
 static int failures;
 
@@ -409,11 +410,197 @@ static void test_imx958_setfile_h17_fixup(void)
     check(ntasi_isp_setfile_fixup_h17(buf, off + 16u) == 0u);
 }
 
+static void adt_put32(uint8_t *buf, size_t *pos, uint32_t v)
+{
+    buf[(*pos)++] = (uint8_t)(v & 0xffu);
+    buf[(*pos)++] = (uint8_t)((v >> 8) & 0xffu);
+    buf[(*pos)++] = (uint8_t)((v >> 16) & 0xffu);
+    buf[(*pos)++] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void adt_put64(uint8_t *buf, size_t *pos, uint64_t v)
+{
+    adt_put32(buf, pos, (uint32_t)(v & 0xffffffffu));
+    adt_put32(buf, pos, (uint32_t)(v >> 32));
+}
+
+static void adt_put_prop(uint8_t *buf, size_t *pos, const char *name,
+                         const void *val, uint32_t len)
+{
+    uint32_t aligned = (len + 3u) & ~3u;
+    memset(buf + *pos, 0, 32u);
+    memcpy(buf + *pos, name, strlen(name));
+    *pos += 32u;
+    adt_put32(buf, pos, len);
+    if (len != 0u)
+        memcpy(buf + *pos, val, len);
+    if (aligned > len)
+        memset(buf + *pos + len, 0, aligned - len);
+    *pos += aligned;
+}
+
+static void test_t6000_isp_adt_and_dapf(void)
+{
+    static uint8_t adt[4096];
+    size_t pos = 0;
+    uint8_t ranges[24];
+    uint8_t segs[64];
+    uint8_t isp_reg[16];
+    uint8_t dart_reg[6u * 16u];
+    uint8_t inst[6u * 16u];
+    uint8_t dapf[2u * 24u];
+    uint32_t chip_id = 0x6000u;
+    uint32_t plat_id = 3u;
+    APPLE_ADT_INFO info;
+    APPLE_ADT_ISP_T6000_TOPOLOGY topo;
+    uint32_t i;
+
+    memset(adt, 0, sizeof(adt));
+    memset(ranges, 0, sizeof(ranges));
+    memset(segs, 0, sizeof(segs));
+    memset(isp_reg, 0, sizeof(isp_reg));
+    memset(dart_reg, 0, sizeof(dart_reg));
+    memset(inst, 0, sizeof(inst));
+    memset(dapf, 0, sizeof(dapf));
+
+    /* /arm-io/ranges: bus 0x80000000 -> parent 0x380000000, size 0x10000000 */
+    {
+        size_t rp = 0;
+        adt_put64(ranges, &rp, 0x80000000ULL);
+        adt_put64(ranges, &rp, 0x380000000ULL);
+        adt_put64(ranges, &rp, 0x10000000ULL);
+    }
+
+    /* /arm-io/isp segment-ranges (__TEXT + __DATA) */
+    {
+        size_t sp = 0;
+        adt_put64(segs, &sp, 0x1000040000ULL);
+        adt_put64(segs, &sp, 0x00000000ULL);
+        adt_put64(segs, &sp, 0x00000000ULL);
+        adt_put32(segs, &sp, 0x00600000u);
+        adt_put32(segs, &sp, 0x0u);
+        adt_put64(segs, &sp, 0x1000a00000ULL);
+        adt_put64(segs, &sp, 0x00600000ULL);
+        adt_put64(segs, &sp, 0x00000000ULL);
+        adt_put32(segs, &sp, 0x00400000u);
+        adt_put32(segs, &sp, 0x0u);
+    }
+
+    /* /arm-io/isp reg[0] = bus 0x84000000, size 0x2000000 */
+    {
+        size_t ip = 0;
+        adt_put64(isp_reg, &ip, 0x84000000ULL);
+        adt_put64(isp_reg, &ip, 0x02000000ULL);
+    }
+
+    /* /arm-io/dart-isp reg[0..5] and instance[] (3x TRAD, 2x dummy, 1x FPAD at index 5) */
+    for (i = 0; i < 6u; i++) {
+        size_t dp = (size_t)i * 16u;
+        uint64_t bus_addrs[6] = {
+            0x860e8000ULL, 0x860f4000ULL, 0x860fc000ULL,
+            0x860f0000ULL, 0x860f8000ULL, 0x860ec000ULL,
+        };
+        adt_put64(dart_reg, &dp, bus_addrs[i]);
+        adt_put64(dart_reg, &dp, 0x4000ULL);
+    }
+    memcpy(inst + 0u * 16u, "TRAD", 4u);
+    memcpy(inst + 1u * 16u, "TRAD", 4u);
+    memcpy(inst + 2u * 16u, "TRAD", 4u);
+    memcpy(inst + 3u * 16u, "UMMS", 4u);
+    memcpy(inst + 4u * 16u, "UMMS", 4u);
+    memcpy(inst + 5u * 16u, "FPAD", 4u);
+
+    /* Two 24-byte filter-data-instance-0 entries */
+    {
+        size_t fp = 0;
+        adt_put64(dapf, &fp, 0x1000040000ULL);
+        adt_put64(dapf, &fp, 0x100063fffcULL);
+        dapf[fp++] = 0u;
+        dapf[fp++] = 0x1u; /* r0_hi */
+        dapf[fp++] = 0x1u; /* r0_lo -> R0 = 0x11 */
+        dapf[fp++] = 0u;
+        adt_put32(dapf, &fp, 0x1u);
+
+        adt_put64(dapf, &fp, 0x200014000ULL);
+        adt_put64(dapf, &fp, 0x200014ffcULL);
+        dapf[fp++] = 0u;
+        dapf[fp++] = 0x3u; /* r0_hi */
+        dapf[fp++] = 0x1u; /* r0_lo -> R0 = 0x31 */
+        dapf[fp++] = 0u;
+        adt_put32(dapf, &fp, 0x7u);
+    }
+
+    /* Root: 1 prop (name), 2 children (chosen, arm-io) */
+    adt_put32(adt, &pos, 1u);
+    adt_put32(adt, &pos, 2u);
+    adt_put_prop(adt, &pos, "name", "device-tree", 12u);
+
+    /* /chosen: 2 props, 0 children */
+    adt_put32(adt, &pos, 2u);
+    adt_put32(adt, &pos, 0u);
+    adt_put_prop(adt, &pos, "name", "chosen", 7u);
+    adt_put_prop(adt, &pos, "chip-id", &chip_id, 4u);
+
+    /* /arm-io: 2 props, 2 children (isp, dart-isp) */
+    adt_put32(adt, &pos, 2u);
+    adt_put32(adt, &pos, 2u);
+    adt_put_prop(adt, &pos, "name", "arm-io", 7u);
+    adt_put_prop(adt, &pos, "ranges", ranges, (uint32_t)sizeof(ranges));
+
+    /* /arm-io/isp: 4 props, 0 children */
+    adt_put32(adt, &pos, 4u);
+    adt_put32(adt, &pos, 0u);
+    adt_put_prop(adt, &pos, "name", "isp", 4u);
+    adt_put_prop(adt, &pos, "reg", isp_reg, (uint32_t)sizeof(isp_reg));
+    adt_put_prop(adt, &pos, "segment-ranges", segs, (uint32_t)sizeof(segs));
+    adt_put_prop(adt, &pos, "platform-id", &plat_id, 4u);
+
+    /* /arm-io/dart-isp: 4 props, 0 children */
+    adt_put32(adt, &pos, 4u);
+    adt_put32(adt, &pos, 0u);
+    adt_put_prop(adt, &pos, "name", "dart-isp", 9u);
+    adt_put_prop(adt, &pos, "reg", dart_reg, (uint32_t)sizeof(dart_reg));
+    adt_put_prop(adt, &pos, "instance", inst, (uint32_t)sizeof(inst));
+    adt_put_prop(adt, &pos, "filter-data-instance-0", dapf, (uint32_t)sizeof(dapf));
+
+    check(AppleAdtParseBuffer(adt, (uint32_t)pos, 0x5300000000ULL, &info) == 1);
+    check(info.Valid == 1u);
+    check(info.IspFound == 1u);
+    check(info.IspText.Phys == 0x1000040000ULL);
+    check(info.IspText.Size == 0x00600000u);
+    check(info.IspData.Phys == 0x1000a00000ULL);
+    check(info.IspData.Size == 0x00400000u);
+    check(info.IspPlatformId == 3u);
+    check(info.IspDapfCount == 2u);
+    check(info.IspDapf[0].Start == 0x1000040000ULL);
+    check(info.IspDapf[0].End == 0x100063fffcULL);
+    check(info.IspDapf[0].R0 == 0x11u);
+    check(info.IspDapf[0].R4 == 0x1u);
+    check(info.IspDapf[1].Start == 0x200014000ULL);
+    check(info.IspDapf[1].End == 0x200014ffcULL);
+    check(info.IspDapf[1].R0 == 0x31u);
+    check(info.IspDapf[1].R4 == 0x7u);
+
+    check(AppleAdtQueryIspT6000(adt, (uint32_t)pos, &topo) == 1);
+    check(topo.ChipId == 0x6000u);
+    check(topo.CoprocValid == 1u);
+    check(topo.CoprocPa == 0x384000000ULL);
+    check(topo.CoprocSize == 0x02000000ULL);
+    check(topo.DartCount == 3u);
+    check(topo.DartPa[0] == 0x3860e8000ULL);
+    check(topo.DartPa[1] == 0x3860f4000ULL);
+    check(topo.DartPa[2] == 0x3860fc000ULL);
+    check(topo.DapfValid == 1u);
+    check(topo.DapfPa == 0x3860ec000ULL);
+    check(topo.DapfSize == 0x4000ULL);
+}
+
 int main(void)
 {
     test_firmware_carveout_geometry();
     test_carveout_overlap_gate();
     test_imx958_setfile_h17_fixup();
+    test_t6000_isp_adt_and_dapf();
     test_config_index_is_pinned_to_zero();
     test_mode_table_matches_the_dtsi();
     test_stride_alignment();

@@ -4426,6 +4426,19 @@ typedef struct _AGXW_ADAPTER {
      * page-table twins with NULL/unattributed OwnerProcess. When zero, per-
      * process ShadowUatLeafCount / NonPrimaryShadowUatLeafCount are exact. */
     ULONG UnattributedShadowUatLeaves;
+    /* 0.1.960.8: UAT TLBI latency probe & call telemetry (appended at tail;
+     * all earlier crash-forensics offsets frozen). */
+    volatile LONG TlbiProbeDone;
+    volatile LONG TlbiProbeAsideIsTicks;
+    volatile LONG TlbiProbeAsideOsTicks;
+    volatile LONG TlbiProbeVmalleOsTicks;
+    volatile LONG UatTlbiAsidCount;
+    volatile LONG UatTlbiVmalleCount;
+    volatile LONG LegacyTlbiCalls;
+    volatile LONG LegacyTlbiMatchedVms;
+    volatile LONG LegacyTlbiZeroMatchFallbacks;
+    volatile LONG FlushTlbTargetCalls;
+    volatile LONG FlushTlbAllCalls;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "../AppleAneH13Core.h"
+#include "../../../common/adt/AppleAdtCore.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,11 +116,122 @@ static void test_request_and_dart_validation(void)
           "set_nid preserves other bits");
 }
 
+static void adt_put_u32(uint8_t *buf, size_t *pos, uint32_t v)
+{
+    buf[*pos + 0u] = (uint8_t)v;
+    buf[*pos + 1u] = (uint8_t)(v >> 8);
+    buf[*pos + 2u] = (uint8_t)(v >> 16);
+    buf[*pos + 3u] = (uint8_t)(v >> 24);
+    *pos += 4u;
+}
+
+static void adt_put_prop(uint8_t *buf, size_t *pos, const char *name,
+                         const void *val, uint32_t len)
+{
+    uint32_t aligned = (len + 3u) & ~3u;
+    memset(buf + *pos, 0, 36u + aligned);
+    strncpy((char *)(buf + *pos), name, 32u);
+    *pos += 32u;
+    adt_put_u32(buf, pos, len);
+    if (len > 0u)
+        memcpy(buf + *pos, val, len);
+    *pos += aligned;
+}
+
+static void test_adt_query_ane_h13(void)
+{
+    uint8_t buf[2048];
+    size_t pos = 0u;
+    uint32_t chip = 0x6000u;
+    uint32_t ane_type = 0x110u;
+    uint32_t gates_ane[1] = { 10u };
+    uint32_t gates_dart[1] = { 11u };
+    uint64_t ranges[3] = { 0x6c000000ULL, 0x26c000000ULL, 0x24000000ULL };
+    uint64_t ane_reg[2] = { 0x6c000000ULL, 0x2000000ULL };
+    uint64_t dart_reg[6] = {
+        0x6e000000ULL, 0x4000ULL,
+        0x6e010000ULL, 0x4000ULL,
+        0x6e020000ULL, 0x4000ULL,
+    };
+    uint64_t pmgr_reg[2] = { 0x8e000000ULL, 0x100000ULL };
+    uint32_t ps_regs[3] = { 0u, 0x80000u, 0x1000u };
+    uint8_t devs[3u * APPLE_ADT_PMGR_DEVICE_SIZE];
+    APPLE_ADT_ANE_H13_TOPOLOGY topo;
+
+    memset(buf, 0, sizeof(buf));
+    memset(devs, 0, sizeof(devs));
+
+    /* Dev 0: id1=9 (parent), addr_offset=2 -> +0x10 */
+    devs[0u * 48u + 0x03u] = 9u;
+    devs[0u * 48u + 0x0au] = 2u;
+    /* Dev 1: id1=10 (ane0), parent=9, addr_offset=4 -> +0x20 */
+    devs[1u * 48u + 0x03u] = 10u;
+    devs[1u * 48u + 0x04u] = 9u;
+    devs[1u * 48u + 0x0au] = 4u;
+    /* Dev 2: id1=11 (dart-ane0), parent=9, addr_offset=6 -> +0x30 */
+    devs[2u * 48u + 0x03u] = 11u;
+    devs[2u * 48u + 0x04u] = 9u;
+    devs[2u * 48u + 0x0au] = 6u;
+
+    /* root: device-tree (1 prop, 2 children: chosen, arm-io) */
+    adt_put_u32(buf, &pos, 1u);
+    adt_put_u32(buf, &pos, 2u);
+    adt_put_prop(buf, &pos, "name", "device-tree", 12u);
+
+    /* /chosen */
+    adt_put_u32(buf, &pos, 2u);
+    adt_put_u32(buf, &pos, 0u);
+    adt_put_prop(buf, &pos, "name", "chosen", 7u);
+    adt_put_prop(buf, &pos, "chip-id", &chip, sizeof(chip));
+
+    /* /arm-io (3 children: pmgr, ane0, dart-ane0) */
+    adt_put_u32(buf, &pos, 2u);
+    adt_put_u32(buf, &pos, 3u);
+    adt_put_prop(buf, &pos, "name", "arm-io", 7u);
+    adt_put_prop(buf, &pos, "ranges", ranges, sizeof(ranges));
+
+    /* /arm-io/pmgr */
+    adt_put_u32(buf, &pos, 4u);
+    adt_put_u32(buf, &pos, 0u);
+    adt_put_prop(buf, &pos, "name", "pmgr", 5u);
+    adt_put_prop(buf, &pos, "reg", pmgr_reg, sizeof(pmgr_reg));
+    adt_put_prop(buf, &pos, "ps-regs", ps_regs, sizeof(ps_regs));
+    adt_put_prop(buf, &pos, "devices", devs, sizeof(devs));
+
+    /* /arm-io/ane0 */
+    adt_put_u32(buf, &pos, 4u);
+    adt_put_u32(buf, &pos, 0u);
+    adt_put_prop(buf, &pos, "name", "ane0", 5u);
+    adt_put_prop(buf, &pos, "reg", ane_reg, sizeof(ane_reg));
+    adt_put_prop(buf, &pos, "ane-type", &ane_type, sizeof(ane_type));
+    adt_put_prop(buf, &pos, "clock-gates", gates_ane, sizeof(gates_ane));
+
+    /* /arm-io/dart-ane0 */
+    adt_put_u32(buf, &pos, 4u);
+    adt_put_u32(buf, &pos, 0u);
+    adt_put_prop(buf, &pos, "name", "dart-ane0", 10u);
+    adt_put_prop(buf, &pos, "compatible", "dart,t6000", 11u);
+    adt_put_prop(buf, &pos, "reg", dart_reg, sizeof(dart_reg));
+    adt_put_prop(buf, &pos, "clock-gates", gates_dart, sizeof(gates_dart));
+
+    check(AppleAdtQueryAneH13(buf, (uint32_t)pos, &topo) == 1, "synthetic T6000 ADT parses");
+    check(topo.ChipId == 0x6000u, "ADT chip-id");
+    check(topo.AneType == 0x110u, "ADT ane-type");
+    check(topo.EnginePa == UINT64_C(0x26c000000), "translated ane0 PA");
+    check(topo.DartCount == 3u && topo.DartIsT6000 == 1u, "3x dart,t6000");
+    check(topo.DartPa[2] == UINT64_C(0x26e020000), "translated dart2 PA");
+    check(topo.PmgrPowerCount == 3u, "deduped parent+2 children");
+    check(topo.PmgrPowerAddrs[0] == UINT64_C(0x28e080010), "parent before child");
+    check(topo.PmgrPowerAddrs[1] == UINT64_C(0x28e080020), "ane0 gate second");
+    check(topo.PmgrPowerAddrs[2] == UINT64_C(0x28e080030), "dart-ane0 gate third");
+}
+
 int main(void)
 {
     test_constants_and_tables();
     test_alignment_and_iova();
     test_request_and_dart_validation();
+    test_adt_query_ane_h13();
     printf("AppleAneH13Core: T6000 H13 ANE contract passed\n");
     return 0;
 }

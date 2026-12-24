@@ -15,7 +15,7 @@ Signature   = "$WINDOWS NT$"
 Class       = ComputeAcceleratorA
 ClassGuid   = {a7c4e812-3ff6-48d2-9f97-c8a7004be10c}
 Provider    = %ProviderName%
-DriverVer   = 12/12/2026,0.2.7.0
+DriverVer   = 12/24/2026,0.2.8.3
 CatalogFile = AppleAne.cat
 PnpLockdown = 1
 
@@ -40,9 +40,11 @@ AppleAne.sys = 1,,
 
 [Models.NT$ARCH$.10.0...26100]
 %AppleAne.DeviceDesc%    = AppleAne_Device, ACPI\AURA8145
+%AppleAneH13.DeviceDesc% = AppleAneH13_Device, ACPI\AURA6005
+%AppleAneH13.DeviceDesc% = AppleAneH13_Device, ROOT\APPLEANEH13
 %AppleAneH15.DeviceDesc% = AppleAneH15_Device, ACPI\AURA6035
 %AppleAneH18.DeviceDesc% = AppleAneH18_Device, ACPI\AURA815A
-%AppleAne.DeviceDesc%    = AppleAne_Device, ROOT\APPLEANE
+%AppleAneRoot.DeviceDesc%= AppleAneRoot_Device, ROOT\APPLEANE
 
 [AppleAne_Device.NT]
 FeatureScore = F6
@@ -61,6 +63,38 @@ HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated"
 HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple H17 RTKit"
 
 [AppleAne_Device.NT.Services]
+AddService = AppleAne, 0x00000002, AppleAne_Service_Inst
+
+[AppleAneH13_Device.NT]
+FeatureScore = F6
+CopyFiles    = AppleAne_CopyFiles
+AddReg       = AppleAneH13_AddReg
+
+[AppleAneH13_AddReg]
+; DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU (mutually exclusive hardware type attribute)
+HKR,, DXCoreAttributes, %REG_MULTI_SZ%, "{D46140C4-ADD7-451B-9E56-06FE8C3B58ED}"
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple Neural Engine (H13)"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M1 Pro ANE (T6000 H13)"
+HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple H13 Direct MMIO"
+
+[AppleAneH13_Device.NT.Services]
+AddService = AppleAne, 0x00000002, AppleAne_Service_Inst
+
+[AppleAneRoot_Device.NT]
+FeatureScore = F6
+CopyFiles    = AppleAne_CopyFiles
+AddReg       = AppleAneRoot_AddReg
+
+[AppleAneRoot_AddReg]
+; DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU (mutually exclusive hardware type attribute)
+HKR,, DXCoreAttributes, %REG_MULTI_SZ%, "{D46140C4-ADD7-451B-9E56-06FE8C3B58ED}"
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple Neural Engine"
+HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple Silicon ANE"
+HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple ANE"
+
+[AppleAneRoot_Device.NT.Services]
 AddService = AppleAne, 0x00000002, AppleAne_Service_Inst
 
 [AppleAneH15_Device.NT]
@@ -108,8 +142,10 @@ ProviderName        = "Aurora Silicon"
 ManufacturerName    = "Aurora Silicon"
 DiskName            = "Aurora Silicon Apple Neural Engine Driver Disk"
 AppleAne.DeviceDesc    = "Apple Neural Engine (H17)"
+AppleAneH13.DeviceDesc = "Apple Neural Engine (H13)"
 AppleAneH15.DeviceDesc = "Apple Neural Engine (H15)"
 AppleAneH18.DeviceDesc = "Apple Neural Engine (H18)"
+AppleAneRoot.DeviceDesc= "Apple Neural Engine"
 AppleAne.ServiceDesc   = "Apple Neural Engine MCDM NPU Driver"
 REG_MULTI_SZ        = 0x00010000
 REG_SZ              = 0x00000000

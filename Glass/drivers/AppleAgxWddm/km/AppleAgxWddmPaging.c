@@ -1663,6 +1663,9 @@ static VOID AgxwLegacyTlbiProcessLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process)
 {
     uint64_t process_cookie = (uint64_t)(ULONG_PTR)Process;
+    BOOLEAN is_t6000;
+    ULONG matched = 0u;
+    ULONG first_vm_id = 0u;
     ULONG index;
 
     if (Adapter == NULL || AgxwUsesAgx3Backend(Adapter) ||
@@ -1671,6 +1674,8 @@ static VOID AgxwLegacyTlbiProcessLocked(
         Adapter->UserUat.live_count == 0u) {
         return;
     }
+    (VOID)InterlockedIncrement(&Adapter->LegacyTlbiCalls);
+    is_t6000 = (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13);
     for (index = 0u; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
         const struct agxw_vm_slot *slot = &Adapter->VmTable.slots[index];
 
@@ -1679,8 +1684,24 @@ static VOID AgxwLegacyTlbiProcessLocked(
         if (Process != NULL &&
             slot->description.process_cookie != process_cookie)
             continue;
-        Adapter->UserUat.ops.tlbi_asid(
-            Adapter->UserUat.ops.context, index + 1u);
+        if (matched == 0u)
+            first_vm_id = index + 1u;
+        matched++;
+        if (!is_t6000) {
+            Adapter->UserUat.ops.tlbi_asid(
+                Adapter->UserUat.ops.context, index + 1u);
+        }
+    }
+    if (matched != 0u) {
+        (VOID)InterlockedExchangeAdd(&Adapter->LegacyTlbiMatchedVms,
+                                     (LONG)matched);
+        if (is_t6000) {
+            Adapter->UserUat.ops.tlbi_asid(
+                Adapter->UserUat.ops.context, first_vm_id);
+        }
+    } else if (is_t6000) {
+        (VOID)InterlockedIncrement(&Adapter->LegacyTlbiZeroMatchFallbacks);
+        Adapter->UserUat.ops.tlbi_asid(Adapter->UserUat.ops.context, 0u);
     }
 }
 
@@ -4400,15 +4421,23 @@ static NTSTATUS AgxwFlushTlb(
     }
 
     if (conservative_all) {
+        (VOID)InterlockedIncrement(&Adapter->FlushTlbAllCalls);
         /* A stale table identity or half-transitioned VM makes filtering less
          * trustworthy, not the invalidation itself.  Invalidating all 63 user
          * ASIDs is bounded, allocation-free, and cannot expose memory. */
-        for (index = 0; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
-            Adapter->UserUat.ops.tlbi_asid(
-                Adapter->UserUat.ops.context, index + 1u);
-            invalidated++;
+        if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13) {
+            /* AgxwUatTlbiAsid issues VMALLE1OS on T6000; one call covers all ASIDs. */
+            Adapter->UserUat.ops.tlbi_asid(Adapter->UserUat.ops.context, 0u);
+            invalidated = AGXW_VM_MAX_USER_CONTEXTS;
+        } else {
+            for (index = 0; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
+                Adapter->UserUat.ops.tlbi_asid(
+                    Adapter->UserUat.ops.context, index + 1u);
+                invalidated++;
+            }
         }
     } else {
+        (VOID)InterlockedIncrement(&Adapter->FlushTlbTargetCalls);
         for (index = 0; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
             if ((targets & (UINT64_C(1) << index)) == 0u)
                 continue;

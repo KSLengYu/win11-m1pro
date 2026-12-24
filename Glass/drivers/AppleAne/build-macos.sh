@@ -64,6 +64,7 @@ flags=(
 
 sources=(
     "$driver/../AppleDart/AppleDartCore.c"
+    "$driver/AppleAneH13Core.c"
     "$driver/AppleAne.c"
     "$driver/AppleAneMcdm.c"
 )

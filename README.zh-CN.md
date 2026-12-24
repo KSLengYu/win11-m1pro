@@ -18,7 +18,7 @@
 
 ## 目录说明
 
-- `Glass/`（上游基线 `aurora-silicon/Glass@a5461e1`）：`AppleDisplay`（`Glass#117`）、`AppleAgxWddm` 0.1.960.7（UAT 缓存清理与 TLBI，未修完）、`AppleBcmWifi` 0.151.0.2、`AppleBcmBluetooth` 0.36.0.0、`AppleMcaAudio` 0.4.8.0、`AppleMesaBio` 0.2.0.5、`AppleSdHost` 0.53.0.0、`AppleAic` / `AicHal` T6000 PCIe MSI bank `[1581, 1613)`、`AppleTypeC` 0.4.0.6、`AppleUsb4` 1.1.4.4（在研）、`AppleDisplayExt` 0.1.30.0 / `AppleDisplayExtIdd` 0.1.25.0（在研）、`AppleAopAudio` 0.1.357.174 + `AppleAopMicApo.dll` / `mic-dsp-ctl.exe`、`AppleAopSensors` 1.0.357.232 + `aop-sensors-ctl.c`、`AppleCpuFreqPep` T6000 温度键、`AppleSmcBattery` 0.5.3.0、`AppleSmcGpio` 0.7.9.0、`AppleSmcSensors` 1.0.8.0、`AppleIsp` / `AppleAne` T6000 地基、Triton UMD 渲染修复、`AppleSpi3Diag` 单次中断 8 报告、`targets/j316s/`。
+- `Glass/`（上游基线 `aurora-silicon/Glass@a5461e1`）：`AppleDisplay`（`Glass#117`）、`AppleAgxWddm` 0.1.960.8（UAT 缓存清理与 TLBI 遥测，未修完）、`AppleBcmWifi` 0.151.0.2、`AppleBcmBluetooth` 0.36.0.0、`AppleMcaAudio` 0.4.8.0、`AppleMesaBio` 0.2.0.5、`AppleSdHost` 0.53.0.0、`AppleAic` / `AicHal` T6000 PCIe MSI bank `[1581, 1613)`、`AppleTypeC` 0.4.0.6、`AppleUsb4` 1.1.4.4（在研）、`AppleDisplayExt` 0.1.30.0 / `AppleDisplayExtIdd` 0.1.25.0（在研）、`AppleAopAudio` 0.1.357.174 + `AppleAopMicApo.dll` / `mic-dsp-ctl.exe`、`AppleAopSensors` 1.0.357.232 + `aop-sensors-ctl.c`、`AppleCpuFreqPep` T6000 温度键、`AppleSmcBattery` 0.5.3.0、`AppleSmcGpio` 0.7.9.0、`AppleSmcSensors` 1.0.8.0、`AppleAne` 0.2.8.3（T6000 H13 直连 MMIO 初始化）、`AppleIsp` T6000 地基、Triton UMD 渲染修复、`AppleSpi3Diag` 单次中断 8 报告、`targets/j316s/`。
 - `aura/`（上游基线 `aurora-silicon/aura@533c66e`）：`aura#965`/`#966`/`#777`、独立 `winmu` 全非 TZ RAM 读写映射、`AGBP`+`AGG1` GPU 移交、`BCM4387` PCIe port 0 + `NWH2` v2 DART、`GL9755` PCIe port 1 初始化（`dart-apcie1` SID 1 MSI doorbell 映射 `0xffffc000`）、`USB-DRD0`/`1`/`2` 映射、`dart-aop` 预处理、60 fps shadow tick、T6000/J316s Touch ID SEP 移交与 `XARTWIN1` 原生写窗口（`WINDOWS_TOUCHID=1`）。
 - `mu/`（上游基线 `aurora-silicon/mu@9b0a3b7`）：`mu#52`/`#53`、`T600XFamilyPkg/AcpiTables/Cpus.asl` `_LPI` 空闲状态、`j316s-full-audio` 配置发布 `MCA0`（`NTAS0080`）、`XHC0`/`XHC1`、`AOPA`（`NTAS0081`）、门控 `MESA`（`NTAS00B0`，`NTASI_ENABLE_TOUCHID`），以及 `.github/workflows/build-mu-j316s.yml`。执行 **git submodule update --init --recursive** 拉取 `mu/` 下的微软 Mu 子模块。
 - [acpi/J316MCA.asl](acpi/J316MCA.asl)：`MCA0`（`NTAS0080`）独立 SSDT，与 `NtasiMediaJ316s.h` 的 9 个 MMIO 窗口对应。
@@ -39,7 +39,7 @@
 ## 实测状态
 
 - 启动：通过 `aura` Stage 2 + `mu`（`j316s-full-audio`）独立冷启进入桌面，部署完成后不再需要连接第二台 Mac。
-- 显示与 GPU：`AppleAgxWddm` **0.1.960.7**（`oem67.inf`，保留 `oem20.inf` `0.1.960.6` 回滚）+ `AppleDisplay` 跑在 `3456x2234 @ 120 Hz`，`AgxwFirstDrawAll=0`；手动亮度调节（`EnableBrightnessV1=1`、`WmiMonitorBrightness`、[tools/j316s-brightness-ctl.ps1](tools/j316s-brightness-ctl.ps1)）经宿主机摄像头实测：`5%` 时 `CENTER_LUMA=116.48`，`10%` 时 `124.23`，`85%` 时 `151.88`。冷启动 `aurora-offscreen-test.exe` v4 的 NT 共享句柄（`misc=0x802`）全部 `3686400/3686400 [PASS]`；Triton UMD 补了局部 `DiscardView1`、多表面 `Present1` 索引选择、本地分配重封装，并关闭 `OutputMergerLogicOp`、限制 FL `11_0`，修好了浅色模式下快捷面板与微软登录界面 Direct2D 1/16 透明白图标和小黑块问题。
+- 显示与 GPU：`AppleAgxWddm` **0.1.960.8**（`oem76.inf`，保留 `oem20.inf` `0.1.960.6` 回滚）+ `AppleDisplay` 跑在 `3456x2234 @ 120 Hz`，`AgxwFirstDrawAll=0`；手动亮度调节（`EnableBrightnessV1=1`、`WmiMonitorBrightness`、[tools/j316s-brightness-ctl.ps1](tools/j316s-brightness-ctl.ps1)）经宿主机摄像头实测：`5%` 时 `CENTER_LUMA=116.48`，`10%` 时 `124.23`，`85%` 时 `151.88`。冷启动 `aurora-offscreen-test.exe` v4 的 NT 共享句柄（`misc=0x802`）全部 `3686400/3686400 [PASS]`；Triton UMD 补了局部 `DiscardView1`、多表面 `Present1` 索引选择、本地分配重封装，并关闭 `OutputMergerLogicOp`、限制 FL `11_0`，修好了浅色模式下快捷面板与微软登录界面 Direct2D 1/16 透明白图标和小黑块问题。
 - 存储、SD 卡、USB、键鼠：NVMe、3 个 USB-C 口由 `AppleTypeC` **0.4.0.4**（`oem59.inf`，`ROOT\SYSTEM\0001`，`T6000PortEnableMask=0x7`）接管并经冷启实测（Port 0 `SNK/UFP` `OFF`，Port 1 `SRC/DFP` `USB3` 实体 USB-C 2.0 热插拔 `VID_346D&PID_5678`，Port 2 `SRC/DFP` `USB3` 扩展坞 `057e:2003`，`last_err=0x0`）、SPI3 键盘触控板（`APPLE_SPI_MAX_REPORTS_PER_INTERRUPT=8`），以及 `GL9755` SDXC 读卡器（`AppleSdHost` **0.53.0.0**，`oem45.inf`，`NtasiSdHostDartMode=2` 50 MHz High Speed PIO，配合 T6000 AIC2 PCIe MSI bank `[1581, 1613)` 与 `dart-apcie1` SID 1 MSI doorbell 映射 `0xffffc000`）；64 GB `exFAT` 卡实测热插拔重挂载 `D:`（`PRESENT_NON_OK=0`、`CARD_ISR=2`、`PWR_CYCLES=6`、`LAST_PWR=0xBF`、`REQ=857/COMP=857`）。
 - Wi-Fi：`AppleBcmWifi` **0.151.0.2** 正常联网。修复了 D0Exit 放弃 IOCTL 时漏放 `IoctlMutex` 导致的 `BugCheck 0x00000001 APC_INDEX_MISMATCH`（`Wdf01000.sys+0x1b3c0`），并在息屏时保持轮询定时器存活，避免 `BCM4387` 出现 `0xC0000001` / Event ID 5002 断连循环。
 - 蓝牙：`BCM4387` 驱动 **0.36.0.0** 已接入 DART 客户端支持。
@@ -51,13 +51,15 @@
 - CPU 调频、传感器、风扇、电源与睡眠：`AppleCpuFreqPep` 读取 T6000 die 与 4 颗 skin SMC 温度键（`die=59.7C skin=31.0C`，`2064/3228/3228 MHz`，`throttles=0`，`fail=0`）；`AppleSmcSensors` **1.0.8.0**（`oem70.inf`）解析 8 字节 `ioft`、J316s GPU 温度与 `IOCTL_APPLE_SMC_SENSORS_GET_FANS`（`0x81556004`）风扇转速；`AppleSmcGpio` **0.7.9.0**（`oem71.inf`）在 `mode==3` 且无 `Ftst` 时直写 `F<n>Md=1`，配合 [tools/smc-fan-ctl.c](tools/smc-fan-ctl.c) 实测双风扇手动控速（`set 0/1 2500` 后 `Fan 0 2530 RPM`、`Fan 1 875 RPM`，`GET_FANS` 读数一致，`auto 0/1` 后回 `0 RPM Mode=0`）；`AppleAopSensors` **1.0.357.232**（`oem50.inf`，`ROOT\SYSTEM\0002`）读出铰链 `94.00°`、加速度计、陀螺仪、四元数与环境光温度 `24.00 C`；`AppleSepAttest` 1.0.0.0 与 `ApplePmp` 1.0.9.0 正常加载（`ALL_NON_OK_PRESENT=NONE`）。`_LPI` 深度空闲（`T600XFamilyPkg/AcpiTables/Cpus.asl`，FFixedHW PSCI 1.1 `WFI` + `CorePowerDown`）已生效：10 核均上报 `IdleStateCount=2`、`IdleImplementation=3`，2 秒采样 `_Total C1 d=4199`、`C2 d=10192`，约 98% 空闲时间在 `C2`。Stage 2 开启 `winsleep=1` 后 `ACPI\PNP0D80\1` 正常、`powercfg /a` 显示待机（S0 低电量待机）网络已连接，实测睡眠唤醒可用。
 - 键盘背光与电池：`AppleKbdBacklight` 可点亮（`DefaultBrightness=160`，`IdleOffSeconds=0`）；`AppleSmcBattery` **0.5.3.0**（`oem69.inf`）接入可选 `BRSC` 键，`Win32_Battery` 实测上报 `99%`（与 `BRSC=99` 一致，`B0DC=8694 mAh`、`B0FC=8743 mAh`、`B0RM=8707 mAh`）。
 - Touch ID：`AppleMesaBio` **0.2.0.5**（`oem36.inf`）配合 `aura`（`WINDOWS_TOUCHID=1`）和 `mu`（`NTASI_ENABLE_TOUCHID=1`）。实测 Windows Hello 录入、首次秒解、连续 3 次错手指拒识（3 次共 `1.64 s`，间隔 `1.26 s`、`0.38 s`）后换正确手指立刻解锁（`+1.18 s`），以及冷重启持久化（`DiagKsStep=69`、`DiagEnrolledCount=1`、`DiagXartRefusals=0`），状态存于 `C:\Windows\ServiceState\AppleMesaBio\`；macOS 启动与 Touch ID 均保持正常。
+- 神经网络引擎（初始化）：`AppleAne` **0.2.8.3**（`oem75.inf`，`ROOT\COMPUTEACCELERATOR\0000`，`DXCORE_NPU_COUNT=1`，`shared_mb=6445`）从 608 KiB Aura EL2 ADT 解析并直连 MMIO 拉起 T6000 H13 ANE：PMGR 电源域 `HwPmgrSys=HwPmgrCpu=HwPmgrSub=0x3ff`（`0x28e08c000` 实际 6 个子域，`+0x30` 在 T6000 未实现）、12 项静态 tunable、`VERS=0x000d504a`（`872522`），3 个 `dart,t6000` 按 42-bit `DartPaLimit` 挂载 SID 0（`ver=[0x600,0x600,0x600]`、`err=[0x0,0x0,0x0]`）。`ane-test.exe` 退出码 `0`（`stage=5`、`last_err=0x0`、`fail_step=0`、`cold_boots=1->2`），冷重启后保持 `Status=OK`。
 - 刘海安全区：[NotchGuard.cs](tools/NotchGuard.cs) 负责避让屏幕顶部刘海区域。
 
 ## 未实测与在研项
 
 - 外接 DisplayPort（`AppleDisplayExt` **0.1.30.0**、`AppleDisplayExtIdd` **0.1.25.0**、`AppleTypeC` **0.4.0.6**、`AppleDcp` 服务解析）：驱动状态 `OK`，外屏仅拉起背光，无画面输出。
 - USB4 / 雷电（`AppleUsb4` **1.1.4.4**）：在 `ROOT\SYSTEM\0003` 加载为 `OK`，尚未接实体 USB4/雷电设备测试。
-- 摄像头（`AppleIsp` J316s `platform_id=3`、`AppleAdtCore` 608 KiB ADT）、ANE（`AppleAneH13Core`）与 [tools/j316s-installer/](tools/j316s-installer/)：目前仅通过宿主机单测，缺 ACPI 表且未在实机验证。
+- 摄像头（`AppleIsp` J316s `platform_id=3`、`AppleAdtCore` 608 KiB ADT）与 [tools/j316s-installer/](tools/j316s-installer/)：目前仅通过宿主机单测，缺 ACPI 表且未在实机验证。
+- ANE H13 推理（`AppleAne` **0.2.8.3**）：`LOAD_PROGRAM`、`EXECUTE`、`UNLOAD_PROGRAM` 返回 `STATUS_NOT_SUPPORTED`，尚未支持模型推理。
 
 ## 编译开关、安全默认值与宿主机测试
 
@@ -111,12 +113,12 @@ cc -std=c11 -Wall -Wextra -Werror -IGlass/common/adt Glass/tests/AppleAdtCoreTes
 - Modern Standby（`winsleep=1`）可正常唤醒；唤醒时硬件光标会略早于 DWM 画面出现，偶发闪一下窗口。
 - 长按电源键 10 秒强制断电后，偶发 Touch ID 传感器 SPI 初始化失败（`DiagSensorRc=-8`），正常重启一次即可恢复，已录入指纹不受影响。
 - `AppleAgxWddm` **0.1.960.6** 早期出现过一次 `BugCheck 0x00000119`（`VIDEO_SCHEDULER_INTERNAL_ERROR`，`0x2`，`0xC000000D`），原因未定位。
-- `AppleAgxWddm` **0.1.960.7** 上 `aurora-offscreen-test.exe` v4 的 NT 共享句柄（`misc=0x802`）全过，传统 `misc=0x2` 仍出现 `PARTIAL`、`STALE_ALIAS`（`nBB=3031040` / `3080192`）与 `ALL_ZERO`；4x16 MB 缓存驱逐后 `THRASH_B_AFTER_CACHE_EVICT` 通过，指向数据页缓存一致性未修完。
+- `AppleAgxWddm` **0.1.960.8**（补 `UatTtbat` `dc cvac`、`TLBI VMALLE1OS` 与 T6000 单次 `LegacyTlbi`/`FlushTlb`）在 `AgxwDiagnosticsLevel=2` 下测得 16 次 `CNTVCT_EL0` 耗时：`ASIDE1IS=147`、`ASIDE1OS=143`、`VMALLE1OS=175` ticks，说明 T6000 未在 EL2 拦截 `*OS` TLBI。跑完 v4 前后：`AgxwVaFlushTlb` `220->919`、`AgxwUatTlbiAsidCount` `739->1808`、`AgxwUatTlbiVmalleCount` `777->2041`、`AgxwLegacyTlbiCalls` `273->943`（`MatchedVms` `530->1153`、`ZeroFallbacks` `122->306`）、`AgxwFlushTlbTargetCalls` `220->919`（`AllCalls=0`）。NT 句柄（`misc=0x802`）全过 `3686400/3686400`；传统 `misc=0x2` 仍出现 64x32 tile 对齐的 `PARTIAL`/`STALE_ALIAS`（`SEQ_A_T0` `163840/3686400` -> `T50` 通过、`SEQ_B_T0` `nAA=2801664` -> `T50` 通过、`SEQ_C_T0` `nBB=3112960`、`THRASH_B` `nAA=2768896`、`THRASH_C` 通过、`C4_CLR_FLUSH`/`EVENT` `ALL_ZERO`、`C4_CLR_SYNCED` 通过；前一轮启动中 `PRE_D1_CLR_SYNCED` 也出现 `3571712/3686400`）。
 - 亮度异步 `A408` 提交后，`ADRT` v5 遥测会停在 `pending=1` 且 `apply_count` 不变，直到下次 Present 才刷新。
 - `AppleAopSensors` 的 `Redbird` 环境光返回 `lux=0.00`、`cct=0.00 K`（`n=0`，`Diag[6]=0xC7`），原因是缺从 macOS `ioreg` 导出的每机独立 `aop-als-cal.bin`，自动亮度暂未接入。
 - AOP 已在运行时（`CPU_RUN=1`）热更新 `AppleAopAudio.sys` 会导致录音端点停留在 `State=4` 或 A2I mailbox FIFO 卡满（`0x00811901`），更换内核驱动需要冷重启生效（仅更新 `AppleAopMicApo.dll` 可用 `pnputil /add-driver` 加重启 `Audiosrv` 零重启生效）。
 - 左侧 Port 0/1 尚未实体插入 USB-C 3.x 超高速设备测速（目前仅验通 Port 1 的 USB-C 2.0 热插拔与 Port 2 的 `057e:2003` 扩展坞）。
-- 外接 DP 显示器目前仅拉起背光无画面；USB4、摄像头（`ISP`）、`ANE`、`AVD`/`AVE` 与命令行安装器尚未完成实机验证。
+- 外接 DP 显示器目前仅拉起背光无画面；USB4、摄像头（`ISP`）、ANE H13 模型执行、`AVD`/`AVE` 与命令行安装器尚未完成实机验证。
 - 所有自编译驱动需要 `bcdedit /set testsigning on` 与自签名 catalog，反作弊和部分 DRM 会拒绝测试签名。
 - `aura/` Stage 2 使用 `FILE_LIMIT=0x200000`，高于默认 `0x120000` 断言。
 

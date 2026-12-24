@@ -88,6 +88,12 @@ typedef struct _APPLE_ADT_INFO {
     char TargetType[16];
 } APPLE_ADT_INFO;
 
+static __inline uint16_t
+AppleAdtRd16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
 static __inline uint32_t
 AppleAdtRd32(const uint8_t *p)
 {
@@ -1106,6 +1112,319 @@ AppleAdtQueryUsbTopology(const uint8_t *buf, uint32_t size, APPLE_ADT_USB_TOPOLO
             out->Ranges, out->RangeCount, out->AopGpioBus, out->AopGpioSize);
     }
     return out->ChipId != 0u;
+}
+
+/* -------------------------------------------------------------------------
+ * T6000 (M1 Pro) H13 direct-MMIO ANE (/arm-io/ane0 + /arm-io/dart-ane0 +
+ * /arm-io/pmgr clock-gates closure) discovery from live ADT.
+ * ------------------------------------------------------------------------- */
+
+#define APPLE_ADT_ANE_H13_MAX_DARTS       3u
+#define APPLE_ADT_ANE_H13_MAX_PMGR_REGS   16u
+#define APPLE_ADT_ANE_H13_MAX_PMGR_POWER  16u
+#define APPLE_ADT_ANE_H13_MAX_CLOCK_GATES 16u
+#define APPLE_ADT_PMGR_DEVICE_SIZE        48u
+#define APPLE_ADT_PMGR_FLAG_VIRTUAL       0x10u
+#define APPLE_ADT_PMGR_DIE_OFFSET         0x2000000000ULL
+
+typedef struct _APPLE_ADT_ANE_H13_TOPOLOGY {
+    uint32_t ChipId;
+    uint32_t CompatChipId;
+    uint32_t AneType;
+    uint32_t AneRegValid;
+    uint32_t DartCount;
+    uint32_t DartIsT6000;
+    uint32_t PmgrRegCount;
+    uint32_t PmgrPsRegCount;
+    uint32_t PmgrPowerCount;
+    uint64_t EnginePa;
+    uint64_t EngineSize;
+    uint64_t DartPa[APPLE_ADT_ANE_H13_MAX_DARTS];
+    uint64_t DartSize[APPLE_ADT_ANE_H13_MAX_DARTS];
+    uint64_t PmgrPowerAddrs[APPLE_ADT_ANE_H13_MAX_PMGR_POWER];
+} APPLE_ADT_ANE_H13_TOPOLOGY;
+
+typedef struct _APPLE_ADT_ANE_H13_SCAN {
+    APPLE_ADT_ANE_H13_TOPOLOGY *Out;
+    uint32_t RangeCount;
+    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+
+    uint64_t EngineBus;
+    uint64_t DartBus[APPLE_ADT_ANE_H13_MAX_DARTS];
+    uint64_t PmgrRegBus[APPLE_ADT_ANE_H13_MAX_PMGR_REGS];
+    uint64_t PmgrRegSize[APPLE_ADT_ANE_H13_MAX_PMGR_REGS];
+    uint32_t DieCount;
+    uint64_t DieStride;
+
+    const uint8_t *PmgrPsRegs;
+    uint32_t PmgrPsRegsLen;
+    uint32_t PmgrUseGroupAndOffset;
+    const uint8_t *PmgrDevices;
+    uint32_t PmgrDevicesLen;
+
+    uint32_t GateCount;
+    uint32_t Gates[APPLE_ADT_ANE_H13_MAX_CLOCK_GATES];
+} APPLE_ADT_ANE_H13_SCAN;
+
+static __inline int
+AppleAdtAneH13ScanCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_ANE_H13_SCAN *s = (APPLE_ADT_ANE_H13_SCAN *)userCtx;
+    APPLE_ADT_ANE_H13_TOPOLOGY *o = s->Out;
+    (void)propRawSize;
+
+    if (depth == 1u) {
+        if (AppleAdtStrEq(path[1], pathLen[1], "chosen")) {
+            if (AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
+                uint32_t c = AppleAdtRd32(propVal);
+                if (c >= 0x6000u && c <= 0xFFFFu)
+                    o->ChipId = c;
+            }
+        } else if (AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
+            if (AppleAdtStrEq(propName, 32u, "compatible")) {
+                o->CompatChipId = AppleAdtChipIdFromCompatible(propVal, propSize);
+            } else if (AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
+                s->RangeCount = AppleAdtParseArmIoRanges(
+                    propVal, propSize, s->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
+            } else if (AppleAdtStrEq(propName, 32u, "die-count") && propSize >= 4u) {
+                uint32_t dc = AppleAdtRd32(propVal);
+                if (dc >= 1u && dc <= 16u)
+                    s->DieCount = dc;
+            }
+        }
+        return 1;
+    }
+
+    if (depth != 2u || !AppleAdtStrEq(path[1], pathLen[1], "arm-io"))
+        return 1;
+
+    if (AppleAdtStrEq(path[2], pathLen[2], "ane0")) {
+        if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u && !o->AneRegValid) {
+            s->EngineBus = AppleAdtRd64(propVal + 0u);
+            o->EngineSize = AppleAdtRd64(propVal + 8u);
+            o->AneRegValid = (o->EngineSize != 0ULL) ? 1u : 0u;
+        } else if (AppleAdtStrEq(propName, 32u, "ane-type") && propSize >= 4u) {
+            o->AneType = AppleAdtRd32(propVal);
+        } else if (AppleAdtStrEq(propName, 32u, "clock-gates") && (propSize & 3u) == 0u) {
+            uint32_t n = propSize / 4u;
+            for (uint32_t i = 0u; i < n && s->GateCount < APPLE_ADT_ANE_H13_MAX_CLOCK_GATES; ++i)
+                s->Gates[s->GateCount++] = AppleAdtRd32(propVal + (size_t)i * 4u);
+        }
+    } else if (AppleAdtStrEq(path[2], pathLen[2], "dart-ane0")) {
+        if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u && o->DartCount == 0u) {
+            uint32_t n = propSize / 16u;
+            if (n > APPLE_ADT_ANE_H13_MAX_DARTS)
+                n = APPLE_ADT_ANE_H13_MAX_DARTS;
+            for (uint32_t i = 0u; i < n; ++i) {
+                s->DartBus[i] = AppleAdtRd64(propVal + (size_t)i * 16u);
+                o->DartSize[i] = AppleAdtRd64(propVal + (size_t)i * 16u + 8u);
+            }
+            o->DartCount = n;
+        } else if (AppleAdtStrEq(propName, 32u, "compatible")) {
+            if (AppleAdtCompatListContains(propVal, propSize, "dart,t6000"))
+                o->DartIsT6000 = 1u;
+        } else if (AppleAdtStrEq(propName, 32u, "clock-gates") && (propSize & 3u) == 0u) {
+            uint32_t n = propSize / 4u;
+            for (uint32_t i = 0u; i < n && s->GateCount < APPLE_ADT_ANE_H13_MAX_CLOCK_GATES; ++i)
+                s->Gates[s->GateCount++] = AppleAdtRd32(propVal + (size_t)i * 4u);
+        }
+    } else if (AppleAdtStrEq(path[2], pathLen[2], "pmgr")) {
+        if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u && o->PmgrRegCount == 0u) {
+            uint32_t n = propSize / 16u;
+            if (n > APPLE_ADT_ANE_H13_MAX_PMGR_REGS)
+                n = APPLE_ADT_ANE_H13_MAX_PMGR_REGS;
+            for (uint32_t i = 0u; i < n; ++i) {
+                s->PmgrRegBus[i] = AppleAdtRd64(propVal + (size_t)i * 16u);
+                s->PmgrRegSize[i] = AppleAdtRd64(propVal + (size_t)i * 16u + 8u);
+            }
+            o->PmgrRegCount = n;
+        } else if (AppleAdtStrEq(propName, 32u, "ps-regs") && propSize >= 12u) {
+            s->PmgrPsRegs = propVal;
+            s->PmgrPsRegsLen = propSize;
+            s->PmgrUseGroupAndOffset = 0u;
+            o->PmgrPsRegCount = propSize / 12u;
+        } else if (AppleAdtStrEq(propName, 32u, "ps-groups") && propSize >= 12u &&
+                   s->PmgrPsRegs == NULL) {
+            s->PmgrPsRegs = propVal;
+            s->PmgrPsRegsLen = propSize;
+            s->PmgrUseGroupAndOffset = 1u;
+            o->PmgrPsRegCount = propSize / 12u;
+        } else if (AppleAdtStrEq(propName, 32u, "devices") &&
+                   propSize >= APPLE_ADT_PMGR_DEVICE_SIZE &&
+                   (propSize % APPLE_ADT_PMGR_DEVICE_SIZE) == 0u) {
+            s->PmgrDevices = propVal;
+            s->PmgrDevicesLen = propSize / APPLE_ADT_PMGR_DEVICE_SIZE;
+        } else if (AppleAdtStrEq(propName, 32u, "die-stride") && propSize >= 8u) {
+            uint64_t ds = AppleAdtRd64(propVal);
+            if (ds != 0ULL)
+                s->DieStride = ds;
+        }
+    }
+    return 1;
+}
+
+static __inline uint16_t
+AppleAdtPmgrDevId(const uint8_t *dev, uint32_t u8id)
+{
+    return u8id ? (uint16_t)dev[3u] : AppleAdtRd16(dev + 0x1au);
+}
+
+static __inline const uint8_t *
+AppleAdtPmgrFindDev(const APPLE_ADT_ANE_H13_SCAN *s, uint32_t u8id, uint16_t id)
+{
+    for (uint32_t i = 0u; i < s->PmgrDevicesLen; ++i) {
+        const uint8_t *dev = s->PmgrDevices + (size_t)i * APPLE_ADT_PMGR_DEVICE_SIZE;
+        if (AppleAdtPmgrDevId(dev, u8id) == id)
+            return dev;
+    }
+    return NULL;
+}
+
+static __inline uint64_t
+AppleAdtPmgrDevAddr(const APPLE_ADT_ANE_H13_SCAN *s, uint8_t die, const uint8_t *dev)
+{
+    uint32_t psIdx;
+    uint32_t regOff;
+    uint32_t regIdx;
+    uint32_t entryOff;
+    uint64_t base;
+
+    if (die >= s->DieCount || s->PmgrPsRegs == NULL)
+        return 0ULL;
+    if (s->PmgrUseGroupAndOffset) {
+        uint32_t go = AppleAdtRd32(dev + 0x10u);
+        psIdx = go >> 24;
+        entryOff = go & 0x00ffffffu;
+    } else {
+        psIdx = (uint32_t)dev[0x0bu];
+        entryOff = ((uint32_t)dev[0x0au]) << 3;
+    }
+    if ((psIdx + 1u) * 12u > s->PmgrPsRegsLen)
+        return 0ULL;
+    regIdx = AppleAdtRd32(s->PmgrPsRegs + (size_t)psIdx * 12u);
+    regOff = AppleAdtRd32(s->PmgrPsRegs + (size_t)psIdx * 12u + 4u);
+    if (regIdx >= s->Out->PmgrRegCount)
+        return 0ULL;
+    base = AppleAdtTranslateArmIoAddr(
+        s->Ranges, s->RangeCount, s->PmgrRegBus[regIdx], s->PmgrRegSize[regIdx]);
+    if (base == 0ULL)
+        return 0ULL;
+    return base + (uint64_t)regOff + s->DieStride * (uint64_t)die + (uint64_t)entryOff;
+}
+
+static __inline int
+AppleAdtQueryAneH13(const uint8_t *buf, uint32_t size, APPLE_ADT_ANE_H13_TOPOLOGY *out)
+{
+    APPLE_ADT_ANE_H13_SCAN scan;
+    uint8_t *p;
+    uint32_t u8id = 0u;
+
+    if (!buf || size < 64u || !out)
+        return 0;
+
+    p = (uint8_t *)out;
+    for (size_t i = 0; i < sizeof(*out); ++i)
+        p[i] = 0;
+    p = (uint8_t *)&scan;
+    for (size_t i = 0; i < sizeof(scan); ++i)
+        p[i] = 0;
+
+    scan.Out = out;
+    scan.DieCount = 1u;
+    scan.DieStride = APPLE_ADT_PMGR_DIE_OFFSET;
+
+    if (!AppleAdtWalkProps(buf, size, AppleAdtAneH13ScanCallback, &scan))
+        return 0;
+
+    if (out->ChipId == 0u)
+        out->ChipId = out->CompatChipId;
+
+    if (out->AneRegValid) {
+        out->EnginePa = AppleAdtTranslateArmIoAddr(
+            scan.Ranges, scan.RangeCount, scan.EngineBus, out->EngineSize);
+    }
+    for (uint32_t d = 0u; d < out->DartCount; ++d) {
+        out->DartPa[d] = AppleAdtTranslateArmIoAddr(
+            scan.Ranges, scan.RangeCount, scan.DartBus[d], out->DartSize[d]);
+    }
+
+    if (scan.PmgrDevices != NULL && scan.PmgrDevicesLen >= 2u &&
+        scan.PmgrPsRegs != NULL && (scan.PmgrPsRegsLen % 12u) == 0u) {
+        const uint8_t *d0 = scan.PmgrDevices;
+        const uint8_t *d1 = scan.PmgrDevices + APPLE_ADT_PMGR_DEVICE_SIZE;
+        u8id = (d0[3u] != d1[3u]) ? 1u : 0u;
+
+        /* Iterative post-order DFS over clock-gates + parents (max depth 16). */
+        for (uint32_t g = 0u; g < scan.GateCount; ++g) {
+            uint16_t stackId[APPLE_ADT_MAX_DEPTH];
+            uint8_t stackState[APPLE_ADT_MAX_DEPTH];
+            uint8_t die = (uint8_t)((scan.Gates[g] >> 28) & 0xfu);
+            uint16_t rootId = (uint16_t)(scan.Gates[g] & 0xffffu);
+            int sp = 0;
+
+            if (rootId == 0u || die >= scan.DieCount)
+                continue;
+            stackId[sp] = rootId;
+            stackState[sp] = 0u;
+            sp++;
+
+            while (sp > 0) {
+                uint16_t curId = stackId[sp - 1];
+                uint8_t st = stackState[sp - 1];
+                const uint8_t *dev = AppleAdtPmgrFindDev(&scan, u8id, curId);
+
+                if (dev == NULL) {
+                    sp--;
+                    continue;
+                }
+                if (st == 0u) {
+                    uint16_t p0 = u8id ? (uint16_t)dev[4u] : AppleAdtRd16(dev + 4u);
+                    uint16_t p1 = u8id ? (uint16_t)dev[5u] : AppleAdtRd16(dev + 6u);
+                    stackState[sp - 1] = 1u;
+                    if (p1 != 0u && sp < (int)APPLE_ADT_MAX_DEPTH) {
+                        stackId[sp] = p1;
+                        stackState[sp] = 0u;
+                        sp++;
+                    }
+                    if (p0 != 0u && sp < (int)APPLE_ADT_MAX_DEPTH) {
+                        stackId[sp] = p0;
+                        stackState[sp] = 0u;
+                        sp++;
+                    }
+                    continue;
+                }
+                sp--;
+                if ((dev[0u] & APPLE_ADT_PMGR_FLAG_VIRTUAL) != 0u)
+                    continue;
+                uint64_t addr = AppleAdtPmgrDevAddr(&scan, die, dev);
+                if (addr == 0ULL)
+                    continue;
+                int dup = 0;
+                for (uint32_t k = 0u; k < out->PmgrPowerCount; ++k) {
+                    if (out->PmgrPowerAddrs[k] == addr) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (!dup && out->PmgrPowerCount < APPLE_ADT_ANE_H13_MAX_PMGR_POWER)
+                    out->PmgrPowerAddrs[out->PmgrPowerCount++] = addr;
+            }
+        }
+    }
+
+    return (out->ChipId == 0x6000u &&
+            out->AneRegValid != 0u &&
+            out->DartCount == APPLE_ADT_ANE_H13_MAX_DARTS &&
+            out->EnginePa != 0ULL &&
+            out->EngineSize >= 0x1c28000ULL) ? 1 : 0;
 }
 
 #endif /* APPLE_ADT_CORE_H_ */

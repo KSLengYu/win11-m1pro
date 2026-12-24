@@ -1163,6 +1163,16 @@ VOID AgxwWriteVaInterlockDiagnostics(
     AGXW_VA_DIAG_DWORD(L"AgxwVaUptZeroPage", VaDiagUptZeroPageCount);
     AGXW_VA_DIAG_DWORD(L"AgxwVaUptZeroPageLevel", VaDiagUptZeroPageLevel);
     AGXW_VA_DIAG_DWORD(L"AgxwVaFlushTlb", VaDiagFlushTlbCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwTlbiAsideIsTicks", TlbiProbeAsideIsTicks);
+    AGXW_VA_DIAG_DWORD(L"AgxwTlbiAsideOsTicks", TlbiProbeAsideOsTicks);
+    AGXW_VA_DIAG_DWORD(L"AgxwTlbiVmalleOsTicks", TlbiProbeVmalleOsTicks);
+    AGXW_VA_DIAG_DWORD(L"AgxwUatTlbiAsidCount", UatTlbiAsidCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwUatTlbiVmalleCount", UatTlbiVmalleCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwLegacyTlbiCalls", LegacyTlbiCalls);
+    AGXW_VA_DIAG_DWORD(L"AgxwLegacyTlbiMatchedVms", LegacyTlbiMatchedVms);
+    AGXW_VA_DIAG_DWORD(L"AgxwLegacyTlbiZeroFallbacks", LegacyTlbiZeroMatchFallbacks);
+    AGXW_VA_DIAG_DWORD(L"AgxwFlushTlbTargetCalls", FlushTlbTargetCalls);
+    AGXW_VA_DIAG_DWORD(L"AgxwFlushTlbAllCalls", FlushTlbAllCalls);
     AGXW_VA_DIAG_DWORD(L"AgxwVaTokens", VaDiagTokenCount);
     AGXW_VA_DIAG_DWORD(L"AgxwVaByteFree", VaDiagByteFreeCount);
     AGXW_VA_DIAG_DWORD(L"AgxwVaLastDmaSize", VaDiagLastDmaSize);

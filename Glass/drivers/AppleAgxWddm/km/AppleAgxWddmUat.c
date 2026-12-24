@@ -10,7 +10,10 @@
 
 #include "AppleAgxWddm.h"
 
-#define AGXW_ARM64_TLBI_ASIDE1OS ARM64_SYSINSTR(1, 0, 8, 1, 2)
+#define AGXW_ARM64_TLBI_VMALLE1OS ARM64_SYSINSTR(1, 0, 8, 1, 0)
+#define AGXW_ARM64_TLBI_ASIDE1OS  ARM64_SYSINSTR(1, 0, 8, 1, 2)
+#define AGXW_ARM64_TLBI_ASIDE1IS  ARM64_SYSINSTR(1, 0, 8, 3, 2)
+#define AGXW_UAT_CNTVCT_EL0       ARM64_SYSREG(3, 3, 14, 0, 2)
 #define AGXW_KERNEL_UAT_JOURNAL_TAG 'JKWA'
 #define AGXW_USER_UAT_STATE_TAG 'SUWA'
 #define AGXW_USER_UAT_JOURNAL_TAG 'JUWA'
@@ -343,6 +346,12 @@ NTSTATUS AgxwReplayRetainedUatEpochLocked(PAGXW_ADAPTER Adapter)
             (volatile LONG64 *)&Adapter->UatTtbat[vm_id].ttb1,
             (LONG64)ttbr1);
     }
+    if (AgxwNeedsUatTableClean(Adapter)) {
+        AgxwCleanDcachePoc(
+            (const VOID *)Adapter->UatTtbat,
+            (SIZE_T)NTASI_AGX_UAT_NUM_CONTEXTS *
+                sizeof(Adapter->UatTtbat[0]));
+    }
     handoff->magic_fw = 0u;
     handoff->lock_ap = 0u;
     handoff->lock_fw = 0u;
@@ -419,6 +428,8 @@ static int32_t AgxwUatPublish(void *Context, uint32_t VmId,
                                 (LONG64)Ttbr0);
     (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb1,
                                 (LONG64)Ttbr1);
+    if (AgxwNeedsUatTableClean(adapter))
+        AgxwCleanDcachePoc((const VOID *)slot, sizeof(*slot));
     AgxwUatHandoffUnlock(adapter);
     return 0;
 }
@@ -458,6 +469,8 @@ static int32_t AgxwUatUnpublish(void *Context, uint32_t VmId)
         slot = &adapter->UatTtbat[VmId];
         (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb0, 0);
         (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb1, 0);
+        if (AgxwNeedsUatTableClean(adapter))
+            AgxwCleanDcachePoc((const VOID *)slot, sizeof(*slot));
         return 0;
     }
     status = AgxwUatHandoffLock(adapter);
@@ -471,6 +484,8 @@ static int32_t AgxwUatUnpublish(void *Context, uint32_t VmId)
     slot = &adapter->UatTtbat[VmId];
     (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb0, 0);
     (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb1, 0);
+    if (AgxwNeedsUatTableClean(adapter))
+        AgxwCleanDcachePoc((const VOID *)slot, sizeof(*slot));
     AgxwUatHandoffUnlock(adapter);
     return 0;
 }
@@ -481,14 +496,80 @@ static VOID AgxwUatTlbiAsidInstruction(uint32_t VmId)
                 ((uint64_t)(VmId & 0xffu)) << 48);
 }
 
+static LONG AgxwClampTicksToLong(uint64_t Delta)
+{
+    return Delta > (uint64_t)MAXLONG ? MAXLONG : (LONG)Delta;
+}
+
+static VOID AgxwProbeTlbiLatencyOnce(PAGXW_ADAPTER Adapter)
+{
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    uint64_t t0, t1;
+    ULONG i;
+
+    if (Adapter == NULL ||
+        InterlockedCompareExchange(&Adapter->TlbiProbeDone, 1, 0) != 0) {
+        return;
+    }
+    __isb(_ARM64_BARRIER_SY);
+    t0 = (uint64_t)_ReadStatusReg(AGXW_UAT_CNTVCT_EL0);
+    for (i = 0u; i < 16u; i++) {
+        __dsb(_ARM64_BARRIER_SY);
+        (VOID)__sys(AGXW_ARM64_TLBI_ASIDE1IS, 0);
+        __dsb(_ARM64_BARRIER_SY);
+        __isb(_ARM64_BARRIER_SY);
+    }
+    t1 = (uint64_t)_ReadStatusReg(AGXW_UAT_CNTVCT_EL0);
+    (VOID)InterlockedExchange(&Adapter->TlbiProbeAsideIsTicks,
+                              AgxwClampTicksToLong(t1 - t0));
+
+    __isb(_ARM64_BARRIER_SY);
+    t0 = (uint64_t)_ReadStatusReg(AGXW_UAT_CNTVCT_EL0);
+    for (i = 0u; i < 16u; i++) {
+        __dsb(_ARM64_BARRIER_SY);
+        (VOID)__sys(AGXW_ARM64_TLBI_ASIDE1OS, 0);
+        __dsb(_ARM64_BARRIER_SY);
+        __isb(_ARM64_BARRIER_SY);
+    }
+    t1 = (uint64_t)_ReadStatusReg(AGXW_UAT_CNTVCT_EL0);
+    (VOID)InterlockedExchange(&Adapter->TlbiProbeAsideOsTicks,
+                              AgxwClampTicksToLong(t1 - t0));
+
+    __isb(_ARM64_BARRIER_SY);
+    t0 = (uint64_t)_ReadStatusReg(AGXW_UAT_CNTVCT_EL0);
+    for (i = 0u; i < 16u; i++) {
+        __dsb(_ARM64_BARRIER_SY);
+        (VOID)__sys(AGXW_ARM64_TLBI_VMALLE1OS, 0);
+        __dsb(_ARM64_BARRIER_SY);
+        __isb(_ARM64_BARRIER_SY);
+    }
+    t1 = (uint64_t)_ReadStatusReg(AGXW_UAT_CNTVCT_EL0);
+    (VOID)InterlockedExchange(&Adapter->TlbiProbeVmalleOsTicks,
+                              AgxwClampTicksToLong(t1 - t0));
+    (VOID)InterlockedExchange(&Adapter->VaDiagDirty, 1);
+#else
+    AGXW_UNUSED(Adapter);
+#endif
+}
+
 static VOID AgxwUatTlbiAsid(void *Context, uint32_t VmId)
 {
-    AGXW_UNUSED(Context);
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    if (adapter != NULL) {
+        AgxwProbeTlbiLatencyOnce(adapter);
+        (VOID)InterlockedIncrement(&adapter->UatTlbiAsidCount);
+    }
     /* Complete cached PTE stores before invalidation, then complete the TLBI
      * before any later translation-dependent work. The old post-only DSB
      * allowed the invalidation to overtake the descriptor write. */
     __dsb(_ARM64_BARRIER_SY);
     AgxwUatTlbiAsidInstruction(VmId);
+    if (adapter != NULL &&
+        AgxwHardwareProfile(adapter)->id == AGXW_PROFILE_T6000_G13) {
+        (VOID)__sys(AGXW_ARM64_TLBI_VMALLE1OS, 0);
+        (VOID)InterlockedIncrement(&adapter->UatTlbiVmalleCount);
+    }
     __dsb(_ARM64_BARRIER_SY);
     __isb(_ARM64_BARRIER_SY);
 }
@@ -719,6 +800,8 @@ static int32_t AgxwContext0Publish(
                                 (LONG64)Ttbr0);
     (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb1,
                                 (LONG64)Ttbr1);
+    if (AgxwNeedsUatTableClean(adapter))
+        AgxwCleanDcachePoc((const VOID *)slot, sizeof(*slot));
     AgxwUatHandoffUnlock(adapter);
     return 0;
 }
@@ -745,6 +828,8 @@ static int32_t AgxwContext0Unpublish(void *Context)
     slot = &adapter->UatTtbat[0];
     (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb0, 0);
     (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb1, 0);
+    if (AgxwNeedsUatTableClean(adapter))
+        AgxwCleanDcachePoc((const VOID *)slot, sizeof(*slot));
     AgxwUatHandoffUnlock(adapter);
     return 0;
 }
@@ -1016,6 +1101,10 @@ static VOID AgxwUserUatSync(void *Context)
     for (vm_id = 1u; vm_id < AGXW_VM_CONTEXT_COUNT; vm_id++) {
         if ((asid_mask & (UINT64_C(1) << vm_id)) != 0u)
             AgxwUatTlbiAsidInstruction(vm_id);
+    }
+    if (AgxwHardwareProfile(state->Adapter)->id == AGXW_PROFILE_T6000_G13) {
+        (VOID)__sys(AGXW_ARM64_TLBI_VMALLE1OS, 0);
+        (VOID)InterlockedIncrement(&state->Adapter->UatTlbiVmalleCount);
     }
     __dsb(_ARM64_BARRIER_SY);
     __isb(_ARM64_BARRIER_SY);

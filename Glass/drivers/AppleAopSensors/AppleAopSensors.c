@@ -256,6 +256,7 @@ typedef struct _AOP_DEVICE_CONTEXT {
 
     /* Live telemetry + HID feature/input state (protected by StateLock) */
     APPLE_AOP_SENSORS_STATE Live;
+    uint32_t        Diag[16];
     AOP_HID_FEATURE_U16 FeatHinge;
     AOP_HID_FEATURE_32  FeatAccel;
     AOP_HID_FEATURE_32  FeatGyro;
@@ -732,7 +733,8 @@ static void AopLoadAdtCalibration(PAOP_DEVICE_CONTEXT Dev)
     uint32_t chipId = 0u;
     SIZE_T mapBytes;
 
-    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
+    pa.QuadPart = (LONGLONG)AppleAdtAuraEl2PaFromMmfr0(
+        (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0)));
     /* Aura EL2 maps ADT_EL2_42_BIT as Normal WB in Stage-2 (hv_map_hw);
      * MmCached is required so unaligned ADT string/calibration copies never
      * trigger ARM64 Device-memory alignment faults (0x80000002). */
@@ -1015,6 +1017,7 @@ static void AopHandleSensorReport(
             }
         }
     } else if (AopAsciiEq(Sname, "accel")) {
+        Dev->Diag[9] = (Len & 0xFFFFu) | (((Dev->Diag[9] >> 16) + 1u) << 16);
         if (Len == 22u) {
             int64_t rx = (int32_t)Le32(Data + 6u);
             int64_t ry = (int32_t)Le32(Data + 10u);
@@ -1037,6 +1040,7 @@ static void AopHandleSensorReport(
             WdfSpinLockRelease(Dev->StateLock);
         }
     } else if (AopAsciiEq(Sname, "gyro")) {
+        Dev->Diag[10] = (Len & 0xFFFFu) | (((Dev->Diag[10] >> 16) + 1u) << 16);
         if (Len == 22u) {
             int64_t rx = (int32_t)Le32(Data + 6u);
             int64_t ry = (int32_t)Le32(Data + 10u);
@@ -1059,6 +1063,7 @@ static void AopHandleSensorReport(
             WdfSpinLockRelease(Dev->StateLock);
         }
     } else if (AopAsciiEq(Sname, "devmotion6")) {
+        Dev->Diag[14] = (Len & 0xFFFFu) | (((Dev->Diag[14] >> 16) + 1u) << 16);
         AopUpdateQuaternion(Dev, Data, Len);
     } else if (AopAsciiEq(Sname, "als-temp")) {
         if (Len >= 6u) {
@@ -1077,6 +1082,11 @@ static void AopHandleSensorReport(
     } else if (AopAsciiEq(Sname, "als")) {
         uint32_t luxOff = (Dev->Live.AlsModelId == 2u) ? 0x1Cu :
                           ((Dev->Live.AlsModelId == 3u) ? 0x1Du : 0x28u);
+        Dev->Diag[11] = (Len & 0xFFFFu) | (((Dev->Diag[11] >> 16) + 1u) << 16);
+        if (Len >= 44u)
+            Dev->Diag[12] = Le32(Data + 0x28u);
+        if (Len >= 4u)
+            Dev->Diag[13] = Le32(Data + 0u);
         if (Len >= luxOff + 4u) {
             int64_t luxCenti = 0, cctCenti = 0;
             if (AopDecodeFloatScaled(Le32(Data + luxOff), 100, &luxCenti)) {
@@ -1555,6 +1565,7 @@ static BOOLEAN AopPollBroker(PAOP_DEVICE_CONTEXT Dev)
         Dev->BrokerPollOut.DmTimestamp != Dev->DmLastTs &&
         Dev->BrokerPollOut.DmLen >= 28u &&
         Dev->BrokerPollOut.DmLen <= NTASI_AOP_BROKER_DM_MAX_BYTES) {
+        Dev->Diag[15]++;
         Dev->DmLastTs = Dev->BrokerPollOut.DmTimestamp;
         AopUpdateQuaternion(Dev, Dev->BrokerPollOut.DmData, Dev->BrokerPollOut.DmLen);
     }
@@ -1693,27 +1704,40 @@ static BOOLEAN AopAllSetupSvcReady(PAOP_DEVICE_CONTEXT Dev)
 static void AopConfigureAllSensors(PAOP_DEVICE_CONTEXT Dev)
 {
     const AOP_SERVICE_ENTRY *se;
+    BOOLEAN ok;
 
-    /* Configure Accelerometer (ADT props 75/76/77 + optional cal_state 61=2 + 20 Hz) */
+    RtlZeroMemory(Dev->Diag, sizeof(Dev->Diag));
+    Dev->Diag[8] = (Dev->AccelCal[0].Len & 0xFFu) |
+                   ((Dev->GyroCal[0].Len & 0xFFu) << 8) |
+                   ((Dev->AlsCalLen & 0xFFu) << 16) |
+                   ((Dev->EpicV4 ? 1u : 0u) << 24);
+
+    /* Configure Accelerometer (ADT props 75/76/77 + cal_state 61=2/1 + 20 Hz) */
     se = AopFindServiceByName(Dev, "accel");
     if (se && Dev->AccelCal[0].Valid && Dev->AccelCal[1].Valid && Dev->AccelCal[2].Valid) {
         (void)AopSetPropBlob(Dev, se, 75u, Dev->AccelCal[0].Data, Dev->AccelCal[0].Len);
         (void)AopSetPropBlob(Dev, se, 76u, Dev->AccelCal[1].Data, Dev->AccelCal[1].Len);
         (void)AopSetPropBlob(Dev, se, 77u, Dev->AccelCal[2].Data, Dev->AccelCal[2].Len);
-        if (Dev->EpicV4)
-            (void)AopSetPropU32(Dev, se, 61u, 2u);
-        (void)AopSetPropU32(Dev, se, 0u, 50000u);
+        ok = AopSetPropU32(Dev, se, 61u, 2u);
+        if (!ok || Dev->ReplyRc != 0u)
+            ok = AopSetPropU32(Dev, se, 61u, 1u);
+        Dev->Diag[0] = (ok ? 0u : 0x100u) | (Dev->ReplyRc & 0xFFu);
+        ok = AopSetPropU32(Dev, se, 0u, 50000u);
+        Dev->Diag[1] = (ok ? 0u : 0x100u) | (Dev->ReplyRc & 0xFFu);
     }
 
-    /* Configure Gyrometer (ADT props 75/76/77 + optional cal_state 61=2 + 20 Hz) */
+    /* Configure Gyrometer (ADT props 75/76/77 + cal_state 61=2/1 + 20 Hz) */
     se = AopFindServiceByName(Dev, "gyro");
     if (se && Dev->GyroCal[0].Valid && Dev->GyroCal[1].Valid && Dev->GyroCal[2].Valid) {
         (void)AopSetPropBlob(Dev, se, 75u, Dev->GyroCal[0].Data, Dev->GyroCal[0].Len);
         (void)AopSetPropBlob(Dev, se, 76u, Dev->GyroCal[1].Data, Dev->GyroCal[1].Len);
         (void)AopSetPropBlob(Dev, se, 77u, Dev->GyroCal[2].Data, Dev->GyroCal[2].Len);
-        if (Dev->EpicV4)
-            (void)AopSetPropU32(Dev, se, 61u, 2u);
-        (void)AopSetPropU32(Dev, se, 0u, 50000u);
+        ok = AopSetPropU32(Dev, se, 61u, 2u);
+        if (!ok || Dev->ReplyRc != 0u)
+            ok = AopSetPropU32(Dev, se, 61u, 1u);
+        Dev->Diag[2] = (ok ? 0u : 0x100u) | (Dev->ReplyRc & 0xFFu);
+        ok = AopSetPropU32(Dev, se, 0u, 50000u);
+        Dev->Diag[3] = (ok ? 0u : 0x100u) | (Dev->ReplyRc & 0xFFu);
     }
 
     /* Configure AOP Board Temperature (als-temp: cal_state 61=1 + 1 Hz) */
@@ -1726,8 +1750,11 @@ static void AopConfigureAllSensors(PAOP_DEVICE_CONTEXT Dev)
     /* Configure Device Orientation Fusion (devmotion6 fastpath ring + 20 Hz) */
     se = AopFindServiceByName(Dev, "devmotion6");
     if (se && Dev->DmRing.Iova != 0ULL && Dev->DmRing.Size >= AOP_PAGE_SIZE) {
-        if (AopGetProp(Dev, se, 81u, 8u) && Dev->ReplyRc == 0u && Dev->ReplyExtraLen >= 4u) {
+        ok = AopGetProp(Dev, se, 81u, 8u);
+        Dev->Diag[4] = (ok ? 0u : 0x100u) | (Dev->ReplyRc & 0xFFu);
+        if (ok && Dev->ReplyRc == 0u && Dev->ReplyExtraLen >= 4u) {
             uint32_t plen = Le32(Dev->ReplyExtra);
+            Dev->Diag[4] |= (plen << 16);
             if (plen >= 5u && plen <= 108u) {
                 uint8_t openBody[4 + 84];
                 Dev->DmPayloadLen = plen;
@@ -1738,11 +1765,14 @@ static void AopConfigureAllSensors(PAOP_DEVICE_CONTEXT Dev)
                 PutLe64(openBody + 16u, Dev->DmRing.Iova);
                 PutLe32(openBody + 24u, (uint32_t)Dev->DmRing.Size);
                 PutLe32(openBody + 28u, plen);
-                if (AopSendEpicV4Sync(Dev, se->Ep, se->Chan, AOP_EPIC_SUB_CLIENT_OPEN,
-                                      openBody, sizeof(openBody), 0u, 250u) && Dev->ReplyRc == 0u) {
+                ok = AopSendEpicV4Sync(Dev, se->Ep, se->Chan, AOP_EPIC_SUB_CLIENT_OPEN,
+                                       openBody, sizeof(openBody), 0u, 250u);
+                if (ok && Dev->ReplyRc == 0u) {
                     Dev->DmOpened = TRUE;
                     Dev->DmClientId++;
                 }
+                Dev->Diag[5] = (ok ? 0u : 0x100u) | (Dev->ReplyRc & 0xFFu) |
+                               ((Dev->DmOpened ? 1u : 0u) << 16);
                 /* Refused with the last client still open: that one goes on. */
                 if (Dev->DmOpened)
                     (void)AopSetPropU32(Dev, se, 0u, 50000u);
@@ -1750,7 +1780,7 @@ static void AopConfigureAllSensors(PAOP_DEVICE_CONTEXT Dev)
         }
     }
 
-    /* Configure Ambient Light Sensor (als: identify model + optional calibration + 5 Hz) */
+    /* Configure Ambient Light Sensor (als: identify model + optional cal + 61=1 + 5 Hz) */
     se = AopFindServiceByName(Dev, "als");
     if (se) {
         if (AopGetProp(Dev, se, 0xFu, 16u) && Dev->ReplyRc == 0u && Dev->ReplyExtraLen > 0u) {
@@ -1768,7 +1798,10 @@ static void AopConfigureAllSensors(PAOP_DEVICE_CONTEXT Dev)
         } else if (Dev->AlsCalValid) {
             (void)AopSetPropBlob(Dev, se, 0x0Bu, Dev->AlsCalData, Dev->AlsCalLen);
         }
-        (void)AopSetPropU32(Dev, se, 0u, 200000u);
+        ok = AopSetPropU32(Dev, se, 61u, 1u);
+        Dev->Diag[6] = (ok ? 0u : 0x100u) | (Dev->ReplyRc & 0xFFu);
+        ok = AopSetPropU32(Dev, se, 0u, 200000u);
+        Dev->Diag[7] = (ok ? 0u : 0x100u) | (Dev->ReplyRc & 0xFFu);
     }
 }
 
@@ -1852,7 +1885,7 @@ static void AopBootAndConfigureSensorsBroker(PAOP_DEVICE_CONTEXT Dev, uint32_t T
             ExFreePoolWithTag(info, AOP_POOL_TAG);
             return;
         }
-        if (info->ServiceCount == lastCount && info->ServiceCount >= 4u) {
+        if (info->ServiceCount == lastCount && info->ServiceCount >= 1u) {
             stableTicks++;
             if (stableTicks >= 3u)
                 break;
@@ -1905,6 +1938,8 @@ static void AopBootAndConfigureSensorsBroker(PAOP_DEVICE_CONTEXT Dev, uint32_t T
         Dev->Live.AdtCalLoaded |= 1u;
     if (Dev->GyroCal[0].Valid && Dev->GyroCal[1].Valid && Dev->GyroCal[2].Valid)
         Dev->Live.AdtCalLoaded |= 2u;
+    if ((Dev->Live.AdtCalLoaded & 3u) != 3u)
+        AopLoadAdtCalibration(Dev);
 
     if (!Dev->Resumed)
         AopLoadAlsCalFile(Dev);
@@ -1918,7 +1953,9 @@ static void AopBootAndConfigureSensorsBroker(PAOP_DEVICE_CONTEXT Dev, uint32_t T
 static void AopPublishStateRegistry(PAOP_DEVICE_CONTEXT Dev)
 {
     DECLARE_CONST_UNICODE_STRING(valueName, L"AppleAopSensorsState");
+    DECLARE_CONST_UNICODE_STRING(diagName, L"AppleAopSensorsDiag");
     APPLE_AOP_SENSORS_STATE snap;
+    uint32_t diagSnap[16];
     WDFKEY key = NULL;
     NTSTATUS st;
 
@@ -1927,6 +1964,7 @@ static void AopPublishStateRegistry(PAOP_DEVICE_CONTEXT Dev)
 
     WdfSpinLockAcquire(Dev->StateLock);
     snap = Dev->Live;
+    RtlCopyMemory(diagSnap, Dev->Diag, sizeof(diagSnap));
     WdfSpinLockRelease(Dev->StateLock);
 
     st = WdfDeviceOpenRegistryKey(Dev->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
@@ -1934,6 +1972,7 @@ static void AopPublishStateRegistry(PAOP_DEVICE_CONTEXT Dev)
     if (!NT_SUCCESS(st))
         return;
     (void)WdfRegistryAssignValue(key, &valueName, REG_BINARY, (ULONG)sizeof(snap), &snap);
+    (void)WdfRegistryAssignValue(key, &diagName, REG_BINARY, (ULONG)sizeof(diagSnap), diagSnap);
     /* After a resume nothing on the poll thread may wait for the disk: the next
      * D0 exit waits for the thread. */
     if (!Dev->Resumed && WdfRegistryWdmGetHandle(key) != NULL)

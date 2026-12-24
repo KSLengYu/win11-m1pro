@@ -23,6 +23,7 @@ AppleAopSensors.sys = 1,,
 
 [Models.NT$ARCH$.10.0...26100]
 %AppleAopSensors.DeviceDesc% = AppleAopSensors_Install, ACPI\AURA8156
+%AppleAopSensors.DeviceDesc% = AppleAopSensors_Install, ROOT\AURA8156
 
 [AppleAopSensors_Install.NT]
 CopyFiles = DriverCopyFiles

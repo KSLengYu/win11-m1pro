@@ -116,6 +116,13 @@ static void test_decoder_accepts_nothing_outside_the_catalogue(void)
             ntasi_smc_battery_sample_init(&sample);
             if (!ntasi_smc_battery_ingest(&sample, key, raw, widths[w]))
                 continue;
+            /* BRSC is probed optionally outside the fixed-width catalogue
+             * (like BCF0) because firmware exposes it as 1B ui8 or 2B ui16. */
+            if (key == (((uint32_t)'B' << 24) | ((uint32_t)'R' << 16) |
+                        ((uint32_t)'S' << 8) | (uint32_t)'C')) {
+                CHECK(widths[w] == 1u || widths[w] == 2u);
+                continue;
+            }
             accepted++;
             entry = ntasi_smc_battery_plan_find(key);
             CHECK(entry != NULL);

@@ -113,6 +113,10 @@ typedef struct _SMCS_CONTEXT {
     /* Live sensor snapshot (guarded by StateLock, or atomic read for OpRegion) */
     APPLE_SMC_SENSORS_SNAPSHOT Snap;
 
+    /* Live fan telemetry snapshot (guarded by StateLock; ABI-separate from Snap) */
+    APPLE_SMC_FANS_SNAPSHOT FanSnap;
+    BOOLEAN      FanProbed;
+
     /* Resolved per-board SMC keys (defaulting to primary key until probed) */
     char         TempKeys[APPLE_SMC_TEMP_SENSOR_COUNT][4];
     BOOLEAN      TempKeyResolved[APPLE_SMC_TEMP_SENSOR_COUNT];
@@ -1109,6 +1113,91 @@ SmcsPollOnce(PSMCS_CONTEXT Ctx)
         }
     }
 
+    /* Probe and poll SMC fan telemetry (pure integer IEEE-754 decoding) */
+    {
+        uint32_t fanCount = 0u;
+        uint32_t ftstPresent = 0u;
+        BOOLEAN doPollFans = FALSE;
+
+        if (!Ctx->FanProbed) {
+            static const char kFnum[4] = { 'F','N','u','m' };
+            static const char kFtst[4] = { 'F','t','s','t' };
+            UCHAR keySize = 0;
+            char typeCode[4];
+
+            st = SmcsReadKey(Ctx, kFnum, raw, 1, &len, &sessionUp);
+            if (NT_SUCCESS(st) && len == 1) {
+                fanCount = (uint32_t)raw[0];
+                if (fanCount > APPLE_SMC_MAX_FANS)
+                    fanCount = APPLE_SMC_MAX_FANS;
+                if (NT_SUCCESS(SmcsGetKeyInfo(Ctx, kFtst, &keySize, typeCode, &sessionUp)) &&
+                    keySize == 1u) {
+                    ftstPresent = 1u;
+                }
+                Ctx->FanProbed = TRUE;
+                WdfSpinLockAcquire(Ctx->StateLock);
+                Ctx->FanSnap.FanCount = fanCount;
+                Ctx->FanSnap.FtstPresent = ftstPresent;
+                Ctx->FanSnap.SmcSessionUp = sessionUp;
+                WdfSpinLockRelease(Ctx->StateLock);
+            }
+        }
+        WdfSpinLockAcquire(Ctx->StateLock);
+        fanCount = Ctx->FanSnap.FanCount;
+        doPollFans = (Ctx->FanProbed && fanCount > 0u);
+        WdfSpinLockRelease(Ctx->StateLock);
+
+        if (doPollFans) {
+            APPLE_SMC_FAN_READING readings[APPLE_SMC_MAX_FANS];
+            static const char *const kSuffixes[4] = { "Ac", "Mn", "Mx", "Tg" };
+
+            RtlZeroMemory(readings, sizeof(readings));
+            for (i = 0; i < fanCount; i++) {
+                char key[4];
+                uint32_t vals[4] = { 0u, 0u, 0u, 0u };
+                uint32_t field;
+                uint32_t gotMask = 0u;
+
+                key[0] = 'F';
+                key[1] = (char)('0' + i);
+                for (field = 0; field < 4u; field++) {
+                    key[2] = kSuffixes[field][0];
+                    key[3] = kSuffixes[field][1];
+                    st = SmcsReadKey(Ctx, key, raw, 4, &len, &sessionUp);
+                    if (NT_SUCCESS(st) && len == 4) {
+                        uint32_t bits = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) |
+                                        ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+                        int32_t milliRpm = 0;
+                        if (SmcsFloatBitsToMilli(bits, &milliRpm) && milliRpm >= 0) {
+                            vals[field] = (uint32_t)((milliRpm + 500) / 1000);
+                            gotMask |= (1u << field);
+                        }
+                    }
+                }
+                readings[i].ActualRpm = vals[0];
+                readings[i].MinRpm = vals[1];
+                readings[i].MaxRpm = vals[2];
+                readings[i].TargetRpm = vals[3];
+
+                key[2] = 'M';
+                key[3] = 'd';
+                st = SmcsReadKey(Ctx, key, raw, 1, &len, &sessionUp);
+                if (NT_SUCCESS(st) && len == 1) {
+                    readings[i].Mode = (uint32_t)raw[0];
+                    gotMask |= (1u << 4);
+                }
+                readings[i].Valid = ((gotMask & 0x01u) != 0u) ? 1u : 0u;
+            }
+
+            WdfSpinLockAcquire(Ctx->StateLock);
+            Ctx->FanSnap.SmcSessionUp = sessionUp;
+            Ctx->FanSnap.PollCount++;
+            for (i = 0; i < fanCount; i++)
+                Ctx->FanSnap.Fans[i] = readings[i];
+            WdfSpinLockRelease(Ctx->StateLock);
+        }
+    }
+
     WdfSpinLockAcquire(Ctx->StateLock);
     Ctx->Snap.PollCount++;
     {
@@ -1313,6 +1402,21 @@ SmcsEvtIoDeviceControl(
                 info = sizeof(APPLE_SMC_SENSORS_SNAPSHOT);
             }
         }
+    } else if (IoControlCode == IOCTL_APPLE_SMC_SENSORS_GET_FANS) {
+        PVOID outBuf = NULL;
+        size_t outLen = 0;
+
+        if (OutputBufferLength < sizeof(APPLE_SMC_FANS_SNAPSHOT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(APPLE_SMC_FANS_SNAPSHOT), &outBuf, &outLen);
+            if (NT_SUCCESS(status)) {
+                WdfSpinLockAcquire(ctx->StateLock);
+                RtlCopyMemory(outBuf, &ctx->FanSnap, sizeof(APPLE_SMC_FANS_SNAPSHOT));
+                WdfSpinLockRelease(ctx->StateLock);
+                info = sizeof(APPLE_SMC_FANS_SNAPSHOT);
+            }
+        }
     }
 
     WdfRequestCompleteWithInformation(Request, status, info);
@@ -1428,6 +1532,9 @@ SmcsEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ctx->Snap.ElecCount = APPLE_SMC_ELEC_SENSOR_COUNT;
     ctx->Snap.LidOpen   = 1u;
     ctx->AcpiLidOpen    = 1;
+
+    ctx->FanSnap.Version = APPLE_SMC_FANS_SNAPSHOT_VERSION;
+    ctx->FanSnap.Size    = sizeof(APPLE_SMC_FANS_SNAPSHOT);
 
     for (i = 0; i < APPLE_SMC_TEMP_SENSOR_COUNT; i++) {
         RtlCopyMemory(ctx->Snap.Temps[i].Key, g_TempSpecs[i].Key, 4);

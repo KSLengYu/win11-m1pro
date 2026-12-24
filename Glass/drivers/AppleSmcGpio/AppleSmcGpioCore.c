@@ -248,6 +248,16 @@ bool ntasi_smc_fan_target_bits_valid(uint32_t bits)
     return true;
 }
 
+enum ntasi_smc_fan_manual_strategy
+ntasi_smc_fan_manual_strategy(uint8_t current_mode, bool ftst_supported)
+{
+    if (current_mode == 1u)
+        return NTASI_SMC_FAN_MANUAL_ALREADY;
+    if (current_mode == 3u && ftst_supported)
+        return NTASI_SMC_FAN_MANUAL_USE_FTST;
+    return NTASI_SMC_FAN_MANUAL_DIRECT_WRITE;
+}
+
 void ntasi_smc_fan_curve_init(struct ntasi_smc_fan_curve_state *state)
 {
     if (state == NULL)

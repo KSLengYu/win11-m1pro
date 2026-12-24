@@ -301,6 +301,154 @@ static VOID AppleAopSetStage(PNTASI_AOP_ADAPTER Adapter, ULONG Stage)
     AppleAopPublishTelemetry(Adapter, TRUE);
 }
 
+/* --------------------------------------------- generic broker cdev ------ */
+
+typedef struct _NTASI_AOP_GEN_BROKER_CTX {
+    EX_RUNDOWN_REF     Rundown;
+    PNTASI_AOP_ADAPTER Adapter;
+} NTASI_AOP_GEN_BROKER_CTX, *PNTASI_AOP_GEN_BROKER_CTX;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NTASI_AOP_GEN_BROKER_CTX, AppleAopGenBrokerGetContext)
+
+static VOID AppleAopGenBrokerEvtIoDeviceControl(WDFQUEUE Queue,
+                                               WDFREQUEST Request,
+                                               size_t OutputLength,
+                                               size_t InputLength,
+                                               ULONG IoControlCode)
+{
+    WDFDEVICE ctlDev = WdfIoQueueGetDevice(Queue);
+    PNTASI_AOP_GEN_BROKER_CTX ctx = AppleAopGenBrokerGetContext(ctlDev);
+    PNTASI_AOP_ADAPTER adapter;
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    size_t written = 0;
+
+    if (!ExAcquireRundownProtection(&ctx->Rundown)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
+        return;
+    }
+    adapter = ctx->Adapter;
+
+    switch (IoControlCode) {
+    case IOCTL_NTASI_AOP_SENSOR_GET_INFO: {
+        PNTASI_AOP_SENSOR_BROKER_INFO info = NULL;
+        if (OutputLength < sizeof(*info)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*info), (PVOID *)&info, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        status = AppleAopSensorGetInfo(adapter, info);
+        if (NT_SUCCESS(status))
+            written = sizeof(*info);
+        break;
+    }
+    case IOCTL_NTASI_AOP_SENSOR_EPIC_CALL: {
+        PNTASI_AOP_SENSOR_EPIC_REQ req = NULL;
+        PNTASI_AOP_SENSOR_EPIC_RESP resp = NULL;
+        NTASI_AOP_SENSOR_EPIC_REQ reqCopy;
+        NTASI_AOP_SENSOR_EPIC_RESP respCopy;
+        if (InputLength < sizeof(*req) || OutputLength < sizeof(*resp)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), (PVOID *)&req, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*resp), (PVOID *)&resp, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        reqCopy = *req;
+        RtlZeroMemory(&respCopy, sizeof(respCopy));
+        status = AppleAopSensorEpicCall(adapter, &reqCopy, &respCopy);
+        if (NT_SUCCESS(status)) {
+            *resp = respCopy;
+            written = sizeof(*resp);
+        }
+        break;
+    }
+    case IOCTL_NTASI_AOP_SENSOR_POLL_REPORTS: {
+        PNTASI_AOP_SENSOR_POLL_OUT out = NULL;
+        if (OutputLength < sizeof(*out)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+        status = AppleAopSensorPollReports(adapter, out);
+        if (NT_SUCCESS(status))
+            written = sizeof(*out);
+        break;
+    }
+    default:
+        break;
+    }
+
+    ExReleaseRundownProtection(&ctx->Rundown);
+    WdfRequestCompleteWithInformation(Request, status, written);
+}
+
+static VOID AppleAopCreateBrokerControlDevice(PNTASI_AOP_ADAPTER Adapter)
+{
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    DECLARE_CONST_UNICODE_STRING(devName, NTASI_AOP_BROKER_DEVICE_NAME);
+    PWDFDEVICE_INIT ctlInit;
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_IO_QUEUE_CONFIG qCfg;
+    WDFDEVICE ctlDev = NULL;
+    NTSTATUS st;
+
+    if (Adapter == NULL || Adapter->BrokerDevice != NULL)
+        return;
+
+    ctlInit = WdfControlDeviceInitAllocate(WdfGetDriver(), &sddl);
+    if (ctlInit == NULL)
+        return;
+
+    WdfDeviceInitSetDeviceType(ctlInit, NTASI_AOP_DEVICE_TYPE);
+    WdfDeviceInitSetIoType(ctlInit, WdfDeviceIoBuffered);
+    st = WdfDeviceInitAssignName(ctlInit, &devName);
+    if (!NT_SUCCESS(st)) {
+        WdfDeviceInitFree(ctlInit);
+        return;
+    }
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, NTASI_AOP_GEN_BROKER_CTX);
+    st = WdfDeviceCreate(&ctlInit, &attrs, &ctlDev);
+    if (!NT_SUCCESS(st)) {
+        if (ctlInit != NULL)
+            WdfDeviceInitFree(ctlInit);
+        return;
+    }
+
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
+    qCfg.EvtIoDeviceControl = AppleAopGenBrokerEvtIoDeviceControl;
+    st = WdfIoQueueCreate(ctlDev, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
+    if (!NT_SUCCESS(st)) {
+        WdfObjectDelete(ctlDev);
+        return;
+    }
+
+    ExInitializeRundownProtection(&AppleAopGenBrokerGetContext(ctlDev)->Rundown);
+    AppleAopGenBrokerGetContext(ctlDev)->Adapter = Adapter;
+    WdfControlFinishInitializing(ctlDev);
+    Adapter->BrokerDevice = ctlDev;
+}
+
+static VOID AppleAopDestroyBrokerControlDevice(PNTASI_AOP_ADAPTER Adapter)
+{
+    WDFDEVICE ctlDev;
+
+    if (Adapter == NULL || Adapter->BrokerDevice == NULL)
+        return;
+
+    ctlDev = Adapter->BrokerDevice;
+    Adapter->BrokerDevice = NULL;
+    ExWaitForRundownProtectionRelease(&AppleAopGenBrokerGetContext(ctlDev)->Rundown);
+    WdfObjectDelete(ctlDev);
+}
+
 /* ------------------------------------------------------------- PnP path -- */
 
 NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
@@ -387,6 +535,8 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
     }
 
     adapter->HardwareReady = TRUE;
+    adapter->BrokerSuspended = FALSE;
+    AppleAopCreateBrokerControlDevice(adapter);
     AppleAopSetStage(adapter, NTASI_AOP_STAGE_REFRESH_VOLATILE);
     AppleAopRefreshVolatile(adapter);
 
@@ -427,6 +577,9 @@ NTSTATUS AppleAopEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTran
         return STATUS_SUCCESS;
     }
 
+    adapter->BrokerSuspended = TRUE;
+    AppleAopDestroyBrokerControlDevice(adapter);
+
     if (adapter->AscReady) {
         AppleAopTearDown(adapter);
         adapter->HardwareReady = FALSE;
@@ -457,6 +610,7 @@ NTSTATUS AppleAopEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
                adapter->BootPolicy != NTASI_AOP_BOOT_POLICY_PROBE_ONLY) {
         WdfWaitLockAcquire(adapter->TransportLock, NULL);
         AppleAopResume(adapter, adapter->HibernateExit);
+        adapter->BrokerSuspended = FALSE;
         WdfWaitLockRelease(adapter->TransportLock);
     }
     return STATUS_SUCCESS;
@@ -475,6 +629,7 @@ NTSTATUS AppleAopEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     }
 
     WdfWaitLockAcquire(adapter->TransportLock, NULL);
+    adapter->BrokerSuspended = TRUE;
     AppleAopCaptureStop(adapter);
     adapter->HibernateExit = hibernating;
     WdfWaitLockRelease(adapter->TransportLock);
@@ -601,10 +756,6 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
     case IOCTL_NTASI_AOP_SENSOR_GET_INFO: {
         PNTASI_AOP_SENSOR_BROKER_INFO info = NULL;
 
-        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
-            status = STATUS_NOT_SUPPORTED;
-            break;
-        }
         if (OutputLength < sizeof(*info)) {
             status = STATUS_BUFFER_TOO_SMALL;
             break;
@@ -614,7 +765,9 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         if (!NT_SUCCESS(status))
             break;
 
-        status = AppleAopT8152SensorGetInfo(adapter->T8152, info);
+        status = (adapter->IsT8152 && adapter->T8152 != NULL)
+                     ? AppleAopT8152SensorGetInfo(adapter->T8152, info)
+                     : AppleAopSensorGetInfo(adapter, info);
         if (NT_SUCCESS(status))
             written = sizeof(*info);
         break;
@@ -626,10 +779,6 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         NTASI_AOP_SENSOR_EPIC_REQ reqCopy;
         NTASI_AOP_SENSOR_EPIC_RESP respCopy;
 
-        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
-            status = STATUS_NOT_SUPPORTED;
-            break;
-        }
         if (InputLength < sizeof(*req) || OutputLength < sizeof(*resp)) {
             status = STATUS_BUFFER_TOO_SMALL;
             break;
@@ -645,7 +794,9 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
 
         reqCopy = *req;
         RtlZeroMemory(&respCopy, sizeof(respCopy));
-        status = AppleAopT8152SensorEpicCall(adapter->T8152, &reqCopy, &respCopy);
+        status = (adapter->IsT8152 && adapter->T8152 != NULL)
+                     ? AppleAopT8152SensorEpicCall(adapter->T8152, &reqCopy, &respCopy)
+                     : AppleAopSensorEpicCall(adapter, &reqCopy, &respCopy);
         if (NT_SUCCESS(status)) {
             *resp = respCopy;
             written = sizeof(*resp);
@@ -656,10 +807,6 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
     case IOCTL_NTASI_AOP_SENSOR_POLL_REPORTS: {
         PNTASI_AOP_SENSOR_POLL_OUT out = NULL;
 
-        if (!adapter->IsT8152 || adapter->T8152 == NULL) {
-            status = STATUS_NOT_SUPPORTED;
-            break;
-        }
         if (OutputLength < sizeof(*out)) {
             status = STATUS_BUFFER_TOO_SMALL;
             break;
@@ -669,7 +816,9 @@ VOID AppleAopEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
         if (!NT_SUCCESS(status))
             break;
 
-        status = AppleAopT8152SensorPollReports(adapter->T8152, out);
+        status = (adapter->IsT8152 && adapter->T8152 != NULL)
+                     ? AppleAopT8152SensorPollReports(adapter->T8152, out)
+                     : AppleAopSensorPollReports(adapter, out);
         if (NT_SUCCESS(status))
             written = sizeof(*out);
         break;

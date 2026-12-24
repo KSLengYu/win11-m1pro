@@ -934,6 +934,134 @@ static VOID AppleAopRecordAfkFailure(PNTASI_AOP_ADAPTER Adapter, ULONG Slot,
     }
 }
 
+static VOID AppleAopRecordBrokerService(PNTASI_AOP_ADAPTER Adapter,
+                                        UCHAR Ep,
+                                        ULONG Chan,
+                                        const char *Name)
+{
+    ULONG k;
+    PNTASI_AOP_SENSOR_SVC_ENTRY dst;
+
+    if (Adapter == NULL || Name == NULL || Name[0] == '\0')
+        return;
+
+    for (k = 0u; k < Adapter->BrokerServiceCount; k++) {
+        if (Adapter->BrokerServices[k].Ep == Ep &&
+            Adapter->BrokerServices[k].Chan == Chan) {
+            return;
+        }
+    }
+    if (Adapter->BrokerServiceCount >= NTASI_AOP_BROKER_MAX_SERVICES)
+        return;
+
+    dst = &Adapter->BrokerServices[Adapter->BrokerServiceCount++];
+    dst->Ep = Ep;
+    dst->Reserved[0] = 0u;
+    dst->Reserved[1] = 0u;
+    dst->Reserved[2] = 0u;
+    dst->Chan = Chan;
+    for (k = 0u; k < sizeof(dst->Name) - 1u && Name[k] != '\0'; k++)
+        dst->Name[k] = Name[k];
+    dst->Name[k] = '\0';
+}
+
+static VOID AppleAopEnqueueSensorReport(PNTASI_AOP_ADAPTER Adapter,
+                                        UCHAR Ep,
+                                        USHORT Subtype,
+                                        ULONG Chan,
+                                        const UCHAR *Data,
+                                        ULONG Len)
+{
+    ULONG slotIdx;
+    ULONG copyLen;
+
+    if (Adapter == NULL)
+        return;
+    copyLen = (Len <= NTASI_AOP_BROKER_REPORT_MAX_BYTES)
+                  ? Len
+                  : NTASI_AOP_BROKER_REPORT_MAX_BYTES;
+    if (Adapter->SensorReportCount >= NTASI_AOP_BROKER_MAX_REPORTS) {
+        slotIdx = Adapter->SensorReportHead;
+        Adapter->SensorReportHead =
+            (Adapter->SensorReportHead + 1u) % NTASI_AOP_BROKER_MAX_REPORTS;
+    } else {
+        slotIdx = (Adapter->SensorReportHead + Adapter->SensorReportCount) %
+                  NTASI_AOP_BROKER_MAX_REPORTS;
+        Adapter->SensorReportCount++;
+    }
+    Adapter->SensorReports[slotIdx].Ep = Ep;
+    Adapter->SensorReports[slotIdx].Reserved0 = 0u;
+    Adapter->SensorReports[slotIdx].Subtype = Subtype;
+    Adapter->SensorReports[slotIdx].Chan = Chan;
+    Adapter->SensorReports[slotIdx].Len = copyLen;
+    if (copyLen > 0u && Data != NULL)
+        RtlCopyMemory(Adapter->SensorReports[slotIdx].Data, Data, copyLen);
+}
+
+static VOID AppleAopHandleBrokerEpicMessage(PNTASI_AOP_ADAPTER Adapter,
+                                            UCHAR Ep,
+                                            ULONG Channel,
+                                            const UCHAR *Raw,
+                                            ULONG Length)
+{
+    struct ntasi_aop_epic_header header;
+    struct ntasi_aop_service_announce announce;
+    const UCHAR *body;
+    ULONG bodyLen;
+
+    if (Adapter == NULL || Raw == NULL || Length < NTASI_AOP_EPIC_HEADER_SIZE)
+        return;
+    if (ntasi_aop_epic_header_decode(Raw, Length, &header) != NTASI_AOP_OK)
+        return;
+    if (header.sub_version >= 4u && Length >= 0x22u) {
+        header.tag = (uint16_t)Raw[0x20u] |
+                     ((uint16_t)Raw[0x21u] << 8);
+    }
+
+    body = Raw + NTASI_AOP_EPIC_HEADER_SIZE;
+    bodyLen = Length - NTASI_AOP_EPIC_HEADER_SIZE;
+
+    if (header.category == NTASI_AOP_EPIC_CATEGORY_REPORT) {
+        if (header.subtype == NTASI_AOP_EPIC_SUBTYPE_STD_SERVICE) {
+            if (ntasi_aop_service_announce_parse(body, bodyLen, &announce) != NTASI_AOP_OK)
+                return;
+            Adapter->AfkDebug[8]++;
+            AppleAopRecordBrokerService(Adapter, Ep, announce.channel, announce.name);
+            if (ntasi_aop_service_is_audio(&announce)) {
+                Adapter->AudioEndpoint = Ep;
+                Adapter->AudioChannel = announce.channel;
+                Adapter->AudioEpicSubVersion = (header.sub_version >= 4u) ? 4u : 2u;
+                Adapter->AudioServiceFound = TRUE;
+                Adapter->Telemetry.AudioEndpoint = Ep;
+                Adapter->Telemetry.AudioChannel = announce.channel;
+                Adapter->Telemetry.AudioServiceFound = 1;
+                Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_AUDIO_SERVICE;
+                Adapter->AfkDebug[7] = Adapter->AudioEpicSubVersion;
+                Adapter->AfkDebug[9] = Adapter->AudioEndpoint;
+                Adapter->AfkDebug[10] = Adapter->AudioChannel;
+            }
+        } else if (header.subtype == 0x00C4u || header.subtype == 0x00C2u ||
+                   header.subtype == 0x00C1u) {
+            AppleAopEnqueueSensorReport(Adapter, Ep, header.subtype, Channel, body, bodyLen);
+        }
+    } else if (header.category == NTASI_AOP_EPIC_CATEGORY_REPLY) {
+        ULONG extraLen = (bodyLen > 4u) ? (bodyLen - 4u) : 0u;
+
+        if (extraLen > NTASI_AOP_BROKER_EPIC_EXTRA_MAX)
+            extraLen = NTASI_AOP_BROKER_EPIC_EXTRA_MAX;
+        Adapter->BrokerReplyReceived = TRUE;
+        Adapter->BrokerReplyEp = Ep;
+        Adapter->BrokerReplyChan = Channel;
+        Adapter->BrokerReplyRc = (bodyLen >= 4u)
+            ? ((ULONG)body[0] | ((ULONG)body[1] << 8) |
+               ((ULONG)body[2] << 16) | ((ULONG)body[3] << 24))
+            : 0xFFFFFFFFu;
+        Adapter->BrokerReplyExtraLen = extraLen;
+        if (extraLen > 0u)
+            RtlCopyMemory(Adapter->BrokerReplyExtra, body + 4u, extraLen);
+    }
+}
+
 static VOID AppleAopDrainAfkRx(PNTASI_AOP_ADAPTER Adapter, ULONG Slot,
                                PUCHAR Scratch, ULONG ScratchLen)
 {
@@ -947,8 +1075,6 @@ static VOID AppleAopDrainAfkRx(PNTASI_AOP_ADAPTER Adapter, ULONG Slot,
         return;
 
     for (guard = 0; guard < 64u; guard++) {
-        struct ntasi_aop_epic_header header;
-        struct ntasi_aop_service_announce announce;
         ULONG length = 0;
         ULONG channel = 0;
         ULONG type = 0;
@@ -957,34 +1083,7 @@ static VOID AppleAopDrainAfkRx(PNTASI_AOP_ADAPTER Adapter, ULONG Slot,
 
         if (read == STATUS_NO_MORE_ENTRIES || !NT_SUCCESS(read))
             break;
-        if (ntasi_aop_epic_header_decode(Scratch, length, &header) != NTASI_AOP_OK)
-            continue;
-        if (header.sub_version >= 4u && length >= 0x22u) {
-            header.tag = (uint16_t)Scratch[0x20u] |
-                         ((uint16_t)Scratch[0x21u] << 8);
-        }
-        if (header.category != NTASI_AOP_EPIC_CATEGORY_REPORT ||
-            header.subtype != NTASI_AOP_EPIC_SUBTYPE_STD_SERVICE)
-            continue;
-        if (ntasi_aop_service_announce_parse(Scratch + NTASI_AOP_EPIC_HEADER_SIZE,
-                                             length - NTASI_AOP_EPIC_HEADER_SIZE,
-                                             &announce) != NTASI_AOP_OK)
-            continue;
-
-        Adapter->AfkDebug[8]++;
-        if (ntasi_aop_service_is_audio(&announce)) {
-            Adapter->AudioEndpoint = state->Core.index;
-            Adapter->AudioChannel = announce.channel;
-            Adapter->AudioEpicSubVersion = (header.sub_version >= 4u) ? 4u : 2u;
-            Adapter->AudioServiceFound = TRUE;
-            Adapter->Telemetry.AudioEndpoint = state->Core.index;
-            Adapter->Telemetry.AudioChannel = announce.channel;
-            Adapter->Telemetry.AudioServiceFound = 1;
-            Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_AUDIO_SERVICE;
-            Adapter->AfkDebug[7] = Adapter->AudioEpicSubVersion;
-            Adapter->AfkDebug[9] = Adapter->AudioEndpoint;
-            Adapter->AfkDebug[10] = Adapter->AudioChannel;
-        }
+        AppleAopHandleBrokerEpicMessage(Adapter, state->Core.index, channel, Scratch, length);
     }
 }
 
@@ -1629,8 +1728,6 @@ static NTSTATUS AppleAopFindAudioService(PNTASI_AOP_ADAPTER Adapter)
 
         for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
             PNTASI_AOP_AFK_ENDPOINT_STATE state = &Adapter->Endpoints[slot];
-            struct ntasi_aop_epic_header header;
-            struct ntasi_aop_service_announce announce;
             ULONG length = 0;
             ULONG channel = 0;
             ULONG type = 0;
@@ -1646,32 +1743,11 @@ static NTSTATUS AppleAopFindAudioService(PNTASI_AOP_ADAPTER Adapter)
                 continue;
             sawAnything = TRUE;
 
-            if (ntasi_aop_epic_header_decode(buffer, length, &header) != NTASI_AOP_OK)
-                continue;
-            if (header.category != NTASI_AOP_EPIC_CATEGORY_REPORT ||
-                header.subtype != NTASI_AOP_EPIC_SUBTYPE_STD_SERVICE)
-                continue;
-            if (ntasi_aop_service_announce_parse(buffer + NTASI_AOP_EPIC_HEADER_SIZE,
-                                                 length - NTASI_AOP_EPIC_HEADER_SIZE,
-                                                 &announce) != NTASI_AOP_OK)
-                continue;
-            Adapter->AfkDebug[8]++;
-            if (!ntasi_aop_service_is_audio(&announce))
-                continue;
-
-            Adapter->AudioEndpoint = state->Core.index;
-            Adapter->AudioChannel = announce.channel;
-            Adapter->AudioEpicSubVersion = (header.sub_version >= 4u) ? 4u : 2u;
-            Adapter->AudioServiceFound = TRUE;
-            Adapter->Telemetry.AudioEndpoint = state->Core.index;
-            Adapter->Telemetry.AudioChannel = announce.channel;
-            Adapter->Telemetry.AudioServiceFound = 1;
-            Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_AUDIO_SERVICE;
-            Adapter->AfkDebug[7] = Adapter->AudioEpicSubVersion;
-            Adapter->AfkDebug[9] = Adapter->AudioEndpoint;
-            Adapter->AfkDebug[10] = Adapter->AudioChannel;
-            status = STATUS_SUCCESS;
-            break;
+            AppleAopHandleBrokerEpicMessage(Adapter, state->Core.index, channel, buffer, length);
+            if (Adapter->AudioServiceFound) {
+                status = STATUS_SUCCESS;
+                break;
+            }
         }
         if (!sawAnything) {
             BOOLEAN pumpSawAny = FALSE;
@@ -2566,6 +2642,11 @@ NTSTATUS AppleAopBringUp(PNTASI_AOP_ADAPTER Adapter)
     if (!NT_SUCCESS(status))
         return status;
 
+    if (Adapter->DmRing.Virtual == NULL) {
+        if (NT_SUCCESS(AppleAopAllocateShared(0x4000u, &Adapter->DmRing)))
+            RtlZeroMemory(Adapter->DmRing.Virtual, Adapter->DmRing.Length);
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -2578,6 +2659,8 @@ VOID AppleAopTearDown(PNTASI_AOP_ADAPTER Adapter)
 
     for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++)
         AppleAopAfkStopEndpoint(Adapter, &Adapter->Endpoints[slot]);
+
+    AppleAopFreeShared(&Adapter->DmRing);
 
     /*
      * The coprocessor is deliberately NOT stopped.  On an ATTACH boot it was
@@ -3153,4 +3236,251 @@ VOID AppleAopRefreshVolatile(PNTASI_AOP_ADAPTER Adapter)
     if (Adapter->Mapped[NTASI_AOP_RES_ASC] != NULL)
         Adapter->Telemetry.CpuControl =
             AppleAopRead32(Adapter->Mapped[NTASI_AOP_RES_ASC], NTASI_AOP_CPU_CONTROL);
+}
+
+/* ------------------------------------------- Generic/T6000 Sensor Broker - */
+
+static VOID AppleAopBrokerPumpAllLocked(PNTASI_AOP_ADAPTER Adapter,
+                                        PUCHAR Scratch,
+                                        ULONG ScratchLen)
+{
+    BOOLEAN sawAny = FALSE;
+    ULONG slot;
+
+    (VOID)AppleAopPumpMailboxOnce(Adapter, Scratch, ScratchLen, &sawAny);
+    for (slot = 0u; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
+        if (Adapter->Endpoints[slot].Running)
+            AppleAopDrainAfkRx(Adapter, slot, Scratch, ScratchLen);
+    }
+}
+
+NTSTATUS AppleAopSensorGetInfo(PNTASI_AOP_ADAPTER Adapter,
+                               PNTASI_AOP_SENSOR_BROKER_INFO OutInfo)
+{
+    UCHAR *scratch = NULL;
+    ULONG i;
+
+    if (Adapter == NULL || OutInfo == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    RtlZeroMemory(OutInfo, sizeof(*OutInfo));
+    OutInfo->Version = NTASI_AOP_SENSOR_BROKER_VERSION;
+    OutInfo->Size = sizeof(*OutInfo);
+
+    scratch = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                       NTASI_AOP_EPIC_MSG_MAX,
+                                       NTASI_AOP_POOL_TAG);
+    if (scratch == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    WdfWaitLockAcquire(Adapter->TransportLock, NULL);
+    if (Adapter->BrokerSuspended || !Adapter->HardwareReady || !Adapter->AscReady) {
+        WdfWaitLockRelease(Adapter->TransportLock);
+        ExFreePoolWithTag(scratch, NTASI_AOP_POOL_TAG);
+        return STATUS_SUCCESS;
+    }
+
+    AppleAopBrokerPumpAllLocked(Adapter, scratch, NTASI_AOP_EPIC_MSG_MAX);
+
+    OutInfo->Ready = (Adapter->AudioServiceFound && Adapter->BrokerServiceCount > 0u) ? 1u : 0u;
+    OutInfo->EpicSubVersion = (Adapter->AudioEpicSubVersion >= 4u) ? 4u : 2u;
+    OutInfo->ServiceCount = Adapter->BrokerServiceCount;
+    if (OutInfo->ServiceCount > NTASI_AOP_BROKER_MAX_SERVICES)
+        OutInfo->ServiceCount = NTASI_AOP_BROKER_MAX_SERVICES;
+    for (i = 0u; i < OutInfo->ServiceCount; i++)
+        OutInfo->Services[i] = Adapter->BrokerServices[i];
+
+    if (Adapter->DmRing.Virtual != NULL && Adapter->DmRing.Length >= 0x4000u) {
+        OutInfo->DmRingDva = Adapter->DmRing.DeviceAddress;
+        OutInfo->DmRingSize = Adapter->DmRing.Length;
+    }
+
+    WdfWaitLockRelease(Adapter->TransportLock);
+    ExFreePoolWithTag(scratch, NTASI_AOP_POOL_TAG);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleAopSensorEpicCall(PNTASI_AOP_ADAPTER Adapter,
+                                const NTASI_AOP_SENSOR_EPIC_REQ *Req,
+                                PNTASI_AOP_SENSOR_EPIC_RESP Resp)
+{
+    PNTASI_AOP_AFK_ENDPOINT_STATE state;
+    UCHAR *scratch = NULL;
+    UCHAR *msg = NULL;
+    ULONG slot;
+    ULONG msgLen;
+    ULONGLONG deadline;
+    ULONG polls = 0u;
+    NTSTATUS status;
+
+    if (Adapter == NULL || Req == NULL || Resp == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (Req->Ep < NTASI_AOP_AFK_EP_FIRST ||
+        (ULONG)(Req->Ep - NTASI_AOP_AFK_EP_FIRST) >= NTASI_AOP_AFK_EP_COUNT ||
+        Req->BodyLen > NTASI_AOP_BROKER_EPIC_BODY_MAX) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    RtlZeroMemory(Resp, sizeof(*Resp));
+    Resp->Retcode = 0xFFFFFFFFu;
+
+    msgLen = NTASI_AOP_EPIC_HEADER_SIZE + Req->BodyLen;
+    scratch = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                       NTASI_AOP_EPIC_MSG_MAX,
+                                       NTASI_AOP_POOL_TAG);
+    msg = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                   msgLen,
+                                   NTASI_AOP_POOL_TAG);
+    if (scratch == NULL || msg == NULL) {
+        if (scratch != NULL) ExFreePoolWithTag(scratch, NTASI_AOP_POOL_TAG);
+        if (msg != NULL) ExFreePoolWithTag(msg, NTASI_AOP_POOL_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    WdfWaitLockAcquire(Adapter->TransportLock, NULL);
+    if (Adapter->BrokerSuspended || !Adapter->HardwareReady || !Adapter->AscReady) {
+        status = STATUS_DEVICE_NOT_READY;
+        goto done;
+    }
+
+    AppleAopBrokerPumpAllLocked(Adapter, scratch, NTASI_AOP_EPIC_MSG_MAX);
+
+    slot = (ULONG)(Req->Ep - NTASI_AOP_AFK_EP_FIRST);
+    state = &Adapter->Endpoints[slot];
+    if (!state->Running || state->Shared.Virtual == NULL || !state->Core.have_tx) {
+        status = STATUS_DEVICE_NOT_READY;
+        goto done;
+    }
+
+    if (ntasi_aop_epic_build_notify(state->Core.seq++, Req->Subtype, 1u,
+                                    Req->BodyLen, msg,
+                                    NTASI_AOP_EPIC_HEADER_SIZE) != NTASI_AOP_OK) {
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+    if (Adapter->AudioEpicSubVersion >= 4u) {
+        msg[NTASI_AOP_EPIC_OFF_SUB_VERSION] = 4u;
+        msg[0x18u] = 0u;
+        msg[0x19u] = 0u;
+        msg[0x20u] = 1u;
+        msg[0x21u] = 0u;
+        msg[0x24u] = (UCHAR)(Req->RetLen & 0xFFu);
+        msg[0x25u] = (UCHAR)((Req->RetLen >> 8) & 0xFFu);
+        msg[0x26u] = (UCHAR)((Req->RetLen >> 16) & 0xFFu);
+        msg[0x27u] = (UCHAR)((Req->RetLen >> 24) & 0xFFu);
+    } else {
+        /* EPIC v2 (T6000 / J316s): tag=1 at 0x18..0x19, inline_len=0 at 0x24..0x27. */
+        msg[NTASI_AOP_EPIC_OFF_SUB_VERSION] = 2u;
+        msg[0x18u] = 1u;
+        msg[0x19u] = 0u;
+        msg[0x24u] = 0u;
+        msg[0x25u] = 0u;
+        msg[0x26u] = 0u;
+        msg[0x27u] = 0u;
+    }
+    if (Req->BodyLen > 0u)
+        RtlCopyMemory(msg + NTASI_AOP_EPIC_HEADER_SIZE, Req->Body, Req->BodyLen);
+
+    Adapter->BrokerReplyReceived = FALSE;
+    status = AppleAopEpicWriteEntry(Adapter, state, Req->Chan,
+                                    NTASI_AOP_EPIC_TYPE_NOTIFY, msg, msgLen);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    deadline = KeQueryInterruptTime() + 3500000ull; /* 350 ms */
+    while (KeQueryInterruptTime() < deadline) {
+        AppleAopBrokerPumpAllLocked(Adapter, scratch, NTASI_AOP_EPIC_MSG_MAX);
+        if (Adapter->BrokerReplyReceived &&
+            Adapter->BrokerReplyEp == Req->Ep &&
+            Adapter->BrokerReplyChan == Req->Chan) {
+            Resp->Retcode = Adapter->BrokerReplyRc;
+            Resp->ExtraLen = Adapter->BrokerReplyExtraLen;
+            if (Resp->ExtraLen > sizeof(Resp->Extra))
+                Resp->ExtraLen = (ULONG)sizeof(Resp->Extra);
+            if (Resp->ExtraLen > 0u)
+                RtlCopyMemory(Resp->Extra, Adapter->BrokerReplyExtra, Resp->ExtraLen);
+            status = STATUS_SUCCESS;
+            goto done;
+        }
+        AppleAopPollYield(&polls, 200u);
+    }
+    status = STATUS_IO_TIMEOUT;
+
+done:
+    WdfWaitLockRelease(Adapter->TransportLock);
+    ExFreePoolWithTag(msg, NTASI_AOP_POOL_TAG);
+    ExFreePoolWithTag(scratch, NTASI_AOP_POOL_TAG);
+    return status;
+}
+
+NTSTATUS AppleAopSensorPollReports(PNTASI_AOP_ADAPTER Adapter,
+                                   PNTASI_AOP_SENSOR_POLL_OUT Out)
+{
+    UCHAR *scratch = NULL;
+    ULONG i;
+
+    if (Adapter == NULL || Out == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+
+    scratch = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                       NTASI_AOP_EPIC_MSG_MAX,
+                                       NTASI_AOP_POOL_TAG);
+    if (scratch == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    WdfWaitLockAcquire(Adapter->TransportLock, NULL);
+    if (Adapter->BrokerSuspended || !Adapter->HardwareReady || !Adapter->AscReady) {
+        WdfWaitLockRelease(Adapter->TransportLock);
+        ExFreePoolWithTag(scratch, NTASI_AOP_POOL_TAG);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    AppleAopBrokerPumpAllLocked(Adapter, scratch, NTASI_AOP_EPIC_MSG_MAX);
+
+    for (i = 0u; i < NTASI_AOP_BROKER_MAX_REPORTS && Adapter->SensorReportCount > 0u; i++) {
+        Out->Reports[i] = Adapter->SensorReports[Adapter->SensorReportHead];
+        Adapter->SensorReportHead =
+            (Adapter->SensorReportHead + 1u) % NTASI_AOP_BROKER_MAX_REPORTS;
+        Adapter->SensorReportCount--;
+    }
+    Out->ReportCount = i;
+
+    if (Adapter->DmRing.Virtual != NULL && Adapter->DmRing.Length >= 0x4000u) {
+        PUCHAR dmBase = (PUCHAR)Adapter->DmRing.Virtual;
+        ULONG slot = *(volatile ULONG *)dmBase;
+
+        if (slot >= 64u && slot <= 512u && (slot & 63u) == 0u) {
+            ULONGLONG ts;
+            ULONG len;
+
+            KeMemoryBarrier();
+            ts = *(volatile ULONGLONG *)(dmBase + slot);
+            len = *(volatile ULONG *)(dmBase + slot + 8u);
+            if (ts != 0ULL && len >= 28u && len <= NTASI_AOP_BROKER_DM_MAX_BYTES &&
+                slot + 12u + len <= Adapter->DmRing.Length) {
+                UCHAR tmp[NTASI_AOP_BROKER_DM_MAX_BYTES];
+
+                RtlCopyMemory(tmp, dmBase + slot + 12u, len);
+                KeMemoryBarrier();
+                if (*(volatile ULONG *)dmBase == slot) {
+                    Out->DmValid = 1u;
+                    Out->DmTimestamp = ts;
+                    Out->DmLen = len;
+                    RtlCopyMemory(Out->DmData, tmp, len);
+                }
+            }
+        }
+    }
+
+    WdfWaitLockRelease(Adapter->TransportLock);
+    ExFreePoolWithTag(scratch, NTASI_AOP_POOL_TAG);
+    return STATUS_SUCCESS;
 }

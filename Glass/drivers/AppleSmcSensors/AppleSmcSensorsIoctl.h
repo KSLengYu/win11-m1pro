@@ -65,4 +65,29 @@ typedef struct _APPLE_SMC_SENSORS_SNAPSHOT {
 
 #define APPLE_SMC_SENSORS_SNAPSHOT_VERSION 1u
 
+#define IOCTL_APPLE_SMC_SENSORS_GET_FANS \
+    CTL_CODE(FILE_DEVICE_APPLE_SMC_SENSORS, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define APPLE_SMC_MAX_FANS 4u
+#define APPLE_SMC_FANS_SNAPSHOT_VERSION 1u
+
+typedef struct _APPLE_SMC_FAN_READING {
+    uint32_t ActualRpm;
+    uint32_t MinRpm;
+    uint32_t MaxRpm;
+    uint32_t TargetRpm;
+    uint32_t Mode;
+    uint32_t Valid;
+} APPLE_SMC_FAN_READING;
+
+typedef struct _APPLE_SMC_FANS_SNAPSHOT {
+    uint32_t Version;
+    uint32_t Size;
+    uint32_t SmcSessionUp;
+    uint32_t FanCount;
+    uint32_t FtstPresent;
+    uint32_t PollCount;
+    APPLE_SMC_FAN_READING Fans[APPLE_SMC_MAX_FANS];
+} APPLE_SMC_FANS_SNAPSHOT;
+
 #endif /* APPLE_SMC_SENSORS_IOCTL_H */

@@ -1383,15 +1383,17 @@ AppleSmcGpioFanEnterManualLocked(
     NTSTATUS status;
 
     status = AppleSmcHwRead(&Context->Hw, MdKey, 1u, &mode);
-    if (NT_SUCCESS(status) && mode == APPLE_SMC_FAN_MODE_MANUAL)
+    if (!NT_SUCCESS(status))
+        return status;
+
+    switch (ntasi_smc_fan_manual_strategy(mode, AppleSmcGpioProbeFtstLocked(Context))) {
+    case NTASI_SMC_FAN_MANUAL_ALREADY:
         return STATUS_SUCCESS;
 
-    if (NT_SUCCESS(status) && mode == APPLE_SMC_FAN_MODE_SYSTEM) {
+    case NTASI_SMC_FAN_MANUAL_USE_FTST: {
         ULONG attempt;
         LARGE_INTEGER delay;
 
-        if (!AppleSmcGpioProbeFtstLocked(Context))
-            return STATUS_NOT_SUPPORTED;
         if (!Context->FtstUnlocked) {
             status = AppleSmcHwWriteSmall(&Context->Hw, ntasi_smc_key_encode("Ftst"), &one, 1u);
             if (!NT_SUCCESS(status)) {
@@ -1431,12 +1433,16 @@ AppleSmcGpioFanEnterManualLocked(
         return NT_SUCCESS(status) ? STATUS_IO_TIMEOUT : status;
     }
 
-    mode = APPLE_SMC_FAN_MODE_MANUAL;
-    status = AppleSmcHwWriteSmall(&Context->Hw, MdKey, &mode, 1u);
-    if (!NT_SUCCESS(status))
-        AppleSmcGpioMaybeRelockFtstLocked(Context);
-    UNREFERENCED_PARAMETER(FanIndex);
-    return status;
+    case NTASI_SMC_FAN_MANUAL_DIRECT_WRITE:
+    default:
+        /* Covers AUTO (0) and SYSTEM (3) on firmware without Ftst (e.g. T6000/J316s). */
+        mode = APPLE_SMC_FAN_MODE_MANUAL;
+        status = AppleSmcHwWriteSmall(&Context->Hw, MdKey, &mode, 1u);
+        if (!NT_SUCCESS(status))
+            AppleSmcGpioMaybeRelockFtstLocked(Context);
+        UNREFERENCED_PARAMETER(FanIndex);
+        return status;
+    }
 }
 
 static NTSTATUS

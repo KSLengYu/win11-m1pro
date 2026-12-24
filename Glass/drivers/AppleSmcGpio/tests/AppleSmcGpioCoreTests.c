@@ -389,6 +389,28 @@ static void test_charge_limit_mapping(void)
           "CHLS 100 -> no limit");
 }
 
+static void test_fan_manual_strategy(void)
+{
+    check(ntasi_smc_fan_manual_strategy(1u, false) ==
+              NTASI_SMC_FAN_MANUAL_ALREADY,
+          "mode 1 without Ftst is already manual");
+    check(ntasi_smc_fan_manual_strategy(1u, true) ==
+              NTASI_SMC_FAN_MANUAL_ALREADY,
+          "mode 1 with Ftst is already manual");
+    check(ntasi_smc_fan_manual_strategy(3u, true) ==
+              NTASI_SMC_FAN_MANUAL_USE_FTST,
+          "mode 3 with Ftst uses Ftst unlock");
+    check(ntasi_smc_fan_manual_strategy(3u, false) ==
+              NTASI_SMC_FAN_MANUAL_DIRECT_WRITE,
+          "mode 3 without Ftst (T6000/J316s) writes F<n>Md=1 directly");
+    check(ntasi_smc_fan_manual_strategy(0u, true) ==
+              NTASI_SMC_FAN_MANUAL_DIRECT_WRITE,
+          "mode 0 with Ftst writes F<n>Md=1 directly");
+    check(ntasi_smc_fan_manual_strategy(0u, false) ==
+              NTASI_SMC_FAN_MANUAL_DIRECT_WRITE,
+          "mode 0 without Ftst writes F<n>Md=1 directly");
+}
+
 int main(void)
 {
     test_key_map();
@@ -400,6 +422,7 @@ int main(void)
     test_mask_planning();
     test_diag_preprocess_ownership();
     test_charge_limit_mapping();
+    test_fan_manual_strategy();
     printf("AppleSmcGpioCore: pin/key policy contract passed\n");
     return 0;
 }

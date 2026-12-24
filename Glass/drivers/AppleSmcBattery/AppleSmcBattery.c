@@ -1003,6 +1003,36 @@ AppleSmcBatteryPollOnce(
         sample.b0rm_native.value = Context->B0rmNative != FALSE;
     }
 
+    /*
+     * Optional BRSC (macOS scaled UI percentage, 1B ui8 or 2B ui16).  Save and
+     * restore link diagnostic state so Macs without BRSC are completely
+     * unaffected and never accumulate spurious failure counts.
+     */
+    if (stats.decoded > 0) {
+        NTSTATUS savedKeyInfoStatus = Context->Link.LastKeyInfoStatus;
+        NTSTATUS savedReadKeyStatus = Context->Link.LastReadKeyStatus;
+        ULONG savedConsecutiveFailures = Context->Link.ConsecutiveFailures;
+        UCHAR brscSize = 0;
+        UCHAR brscRaw[2] = { 0, 0 };
+
+        status = AppleSmcBatteryLinkGetKeyInfo(
+            &Context->Link, (const UCHAR *)"BRSC", &brscSize);
+        if (NT_SUCCESS(status) && (brscSize == 1 || brscSize == 2)) {
+            status = AppleSmcBatteryLinkReadKey(
+                &Context->Link, (const UCHAR *)"BRSC", brscSize, brscRaw);
+            if (NT_SUCCESS(status)) {
+                (void)ntasi_smc_battery_ingest(
+                    &sample,
+                    ((uint32_t)'B' << 24) | ((uint32_t)'R' << 16) |
+                        ((uint32_t)'S' << 8) | (uint32_t)'C',
+                    brscRaw, brscSize);
+            }
+        }
+        Context->Link.LastKeyInfoStatus = savedKeyInfoStatus;
+        Context->Link.LastReadKeyStatus = savedReadKeyStatus;
+        Context->Link.ConsecutiveFailures = savedConsecutiveFailures;
+    }
+
     ntasi_smc_battery_derive(&sample, &report);
     AppleSmcBatteryCommit(Context, &report, &stats, TRUE, failedRequired,
                           failedRequiredFirmwareSize);

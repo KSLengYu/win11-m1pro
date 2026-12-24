@@ -184,6 +184,16 @@ struct ntasi_smc_battery_sample {
      */
     struct ntasi_smc_flag b0rm_native;
 
+    /*
+     * BRSC (macOS scaled UI percentage, ui8 0..100 or ui16 0..100 / 0..10000
+     * centi-percent).  Stored in centi-percent (0..10000) so Windows battery
+     * percentage matches macOS instead of drifting down by 1% from floor().
+     */
+    struct {
+        bool present;
+        uint16_t centi_percent;
+    } scaled_charge;
+
     /* instantaneous */
     struct ntasi_smc_u16 voltage_mv;     /* B0AV, :503; smc.md:75 */
     struct ntasi_smc_s16 current_ma;     /* B0AC, :507 */
@@ -306,6 +316,14 @@ ntasi_smc_battery_charge_state(const struct ntasi_smc_battery_sample *sample);
  * 0xFFFFFFFF as "unknown", so the saturation ceiling stops one short of it.
  */
 uint32_t ntasi_smc_battery_mah_to_mwh(uint32_t mah, uint32_t nominal_mv);
+
+/*
+ * Convert BRSC centi-percent (0..10000) against FullChargedCapacity (mWh)
+ * using ceiling division so Windows's integer floor(cap * 100 / full) matches
+ * the SMC's calibrated UI percentage.
+ */
+uint32_t ntasi_smc_battery_scale_capacity_mwh(uint32_t full_charged_mwh,
+                                              uint16_t scaled_centi_percent);
 
 /*
  * Produce the Windows-facing report.  Never fails: unavailable values are

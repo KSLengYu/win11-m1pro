@@ -496,6 +496,63 @@ static void test_ac_presence_fallback(void)
           "the fallback is recorded rather than silent");
 }
 
+static void test_brsc_scaled_percentage(void)
+{
+    struct ntasi_smc_battery_sample s;
+    struct ntasi_smc_battery_report r;
+    uint8_t bad[4] = { 0 };
+
+    /* Live J316s fixture captured 2026-12-24: B0DC=8694, B0FC=8749, B0RM=8661 BE,
+     * BRSC=99 (1B ui8). Without BRSC, 8661*11400/1000=98735 -> floor(98735*100/99738)=98%.
+     * With BRSC=99, ceiling scale produces 98741 -> floor(98741*100/99738)=99%. */
+    build_baseline(&s);
+    check(put16le(&s, "B0DC", 8694), "J316s B0DC");
+    check(put16le(&s, "B0FC", 8749), "J316s B0FC");
+    check(put16_swapped(&s, "B0RM", 8661), "J316s B0RM BE");
+    check(put8(&s, "BRSC", 99), "J316s BRSC=99 accepted");
+    ntasi_smc_battery_derive(&s, &r);
+    check(r.full_charged_capacity_mwh == 99738u, "J316s full mWh");
+    check(r.capacity_mwh == 98741u, "BRSC=99 scales to 98741 mWh");
+    check(((uint64_t)r.capacity_mwh * 100u) / r.full_charged_capacity_mwh == 99u,
+          "Windows integer percentage matches BRSC=99");
+    check(r.remaining_mah == 8661u, "raw B0RM retained in remaining_mah");
+
+    /* 0% and 100% bounds */
+    check(put8(&s, "BRSC", 0), "BRSC=0 accepted");
+    ntasi_smc_battery_derive(&s, &r);
+    check(r.capacity_mwh == 0u, "BRSC=0 yields 0 mWh");
+    check(put8(&s, "BRSC", 100), "BRSC=100 accepted");
+    ntasi_smc_battery_derive(&s, &r);
+    check(r.capacity_mwh == r.full_charged_capacity_mwh,
+          "BRSC=100 yields FullChargedCapacity");
+
+    /* 2-byte ui16 form: <=100 treated as whole percent, <=10000 as centi-percent */
+    check(put16le(&s, "BRSC", 85), "BRSC 2B 85 accepted");
+    ntasi_smc_battery_derive(&s, &r);
+    check(((uint64_t)r.capacity_mwh * 100u) / r.full_charged_capacity_mwh == 85u,
+          "BRSC 2B whole percent");
+    check(put16le(&s, "BRSC", 8540), "BRSC 2B 8540 accepted");
+    ntasi_smc_battery_derive(&s, &r);
+    check(r.capacity_mwh == ntasi_smc_battery_scale_capacity_mwh(99738u, 8540u),
+          "BRSC 2B centi-percent");
+
+    /* Invalid values and wrong widths rejected; baseline B0RM fallback preserved */
+    build_baseline(&s);
+    check(!put8(&s, "BRSC", 101), "BRSC 1B >100 rejected");
+    check(!put16le(&s, "BRSC", 10001), "BRSC 2B >10000 rejected");
+    check(!ntasi_smc_battery_ingest(&s, KEY4('B', 'R', 'S', 'C'), bad, 4),
+          "BRSC 4B rejected");
+    ntasi_smc_battery_derive(&s, &r);
+    check(r.capacity_mwh == 34200u, "rejected BRSC leaves B0RM capacity intact");
+    check(ntasi_smc_battery_scale_capacity_mwh(0u, 5000u) ==
+              NTASI_BATTERY_UNKNOWN_CAPACITY,
+          "zero full capacity returns UNKNOWN");
+    check(ntasi_smc_battery_scale_capacity_mwh(
+              NTASI_BATTERY_UNKNOWN_CAPACITY, 5000u) ==
+              NTASI_BATTERY_UNKNOWN_CAPACITY,
+          "UNKNOWN full capacity returns UNKNOWN");
+}
+
 int main(void)
 {
     test_ingest_rejects_wrong_widths();
@@ -512,6 +569,7 @@ int main(void)
     test_rate_conflicts_fail_closed();
     test_capacity_is_clamped_to_full();
     test_ac_presence_fallback();
+    test_brsc_scaled_percentage();
     printf("AppleSmcBatteryCore: SMC -> Windows battery mapping passed\n");
     return 0;
 }

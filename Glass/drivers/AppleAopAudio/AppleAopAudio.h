@@ -240,6 +240,22 @@ typedef struct _NTASI_AOP_ADAPTER {
     BOOLEAN HardwareReady;
     BOOLEAN HibernateExit; /* the last D0 exit went into hibernation */
     NTASI_AOP_TELEMETRY_REPORT Telemetry;
+
+    /* Generic / T6000 AOP Sensor Broker (\Device\AppleAopBroker) */
+    WDFDEVICE                     BrokerDevice;
+    BOOLEAN                       BrokerSuspended;
+    ULONG                         BrokerServiceCount;
+    NTASI_AOP_SENSOR_SVC_ENTRY    BrokerServices[NTASI_AOP_BROKER_MAX_SERVICES];
+    ULONG                         SensorReportHead;
+    ULONG                         SensorReportCount;
+    NTASI_AOP_SENSOR_REPORT_ENTRY SensorReports[NTASI_AOP_BROKER_MAX_REPORTS];
+    NTASI_AOP_SHARED_BUFFER       DmRing;
+    BOOLEAN                       BrokerReplyReceived;
+    UCHAR                         BrokerReplyEp;
+    ULONG                         BrokerReplyChan;
+    ULONG                         BrokerReplyRc;
+    ULONG                         BrokerReplyExtraLen;
+    UCHAR                         BrokerReplyExtra[NTASI_AOP_BROKER_EPIC_EXTRA_MAX];
 } NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NTASI_AOP_ADAPTER, AppleAopGetContext)
@@ -267,6 +283,14 @@ VOID     AppleAopCapturePoll(PNTASI_AOP_ADAPTER Adapter);
 NTSTATUS AppleAopCapturePosition(PNTASI_AOP_ADAPTER Adapter, PULONG Position);
 
 VOID     AppleAopRefreshVolatile(PNTASI_AOP_ADAPTER Adapter);
+
+NTSTATUS AppleAopSensorGetInfo(PNTASI_AOP_ADAPTER Adapter,
+                               PNTASI_AOP_SENSOR_BROKER_INFO OutInfo);
+NTSTATUS AppleAopSensorEpicCall(PNTASI_AOP_ADAPTER Adapter,
+                                const NTASI_AOP_SENSOR_EPIC_REQ *Req,
+                                PNTASI_AOP_SENSOR_EPIC_RESP Resp);
+NTSTATUS AppleAopSensorPollReports(PNTASI_AOP_ADAPTER Adapter,
+                                   PNTASI_AOP_SENSOR_POLL_OUT Out);
 
 EVT_WDF_TIMER AppleAopEvtCaptureTimer;
 

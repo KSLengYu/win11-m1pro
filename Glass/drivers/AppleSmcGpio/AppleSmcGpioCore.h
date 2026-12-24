@@ -316,6 +316,21 @@ struct ntasi_smc_fan_curve_output {
 /* Reject negative, +Inf, and NaN IEEE-754 binary32 bit patterns. */
 bool ntasi_smc_fan_target_bits_valid(uint32_t bits);
 
+/*
+ * Strategy for entering manual fan mode (F<n>Md = 1).
+ * M3 Max (J516c) boots in SYSTEM mode (3) with an Ftst unlock key; M1 Pro
+ * (J316s / T6000) boots in SYSTEM mode (3) with no Ftst key and allows direct
+ * F<n>Md = 1 writes (verified live: F0Md/F1Md flags=0xD0, Ftst absent).
+ */
+enum ntasi_smc_fan_manual_strategy {
+    NTASI_SMC_FAN_MANUAL_ALREADY = 0,
+    NTASI_SMC_FAN_MANUAL_USE_FTST = 1,
+    NTASI_SMC_FAN_MANUAL_DIRECT_WRITE = 2,
+};
+
+enum ntasi_smc_fan_manual_strategy
+ntasi_smc_fan_manual_strategy(uint8_t current_mode, bool ftst_supported);
+
 /* Reset the fan curve filter and hysteresis state. */
 void ntasi_smc_fan_curve_init(struct ntasi_smc_fan_curve_state *state);
 

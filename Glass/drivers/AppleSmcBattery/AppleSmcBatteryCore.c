@@ -20,6 +20,7 @@
 #define KEY_B0DC SMC_KEY4('B', '0', 'D', 'C')
 #define KEY_B0FC SMC_KEY4('B', '0', 'F', 'C')
 #define KEY_B0RM SMC_KEY4('B', '0', 'R', 'M')
+#define KEY_BRSC SMC_KEY4('B', 'R', 'S', 'C')
 #define KEY_B0AV SMC_KEY4('B', '0', 'A', 'V')
 #define KEY_B0AC SMC_KEY4('B', '0', 'A', 'C')
 #define KEY_B0AP SMC_KEY4('B', '0', 'A', 'P')
@@ -143,6 +144,30 @@ bool ntasi_smc_battery_ingest(struct ntasi_smc_battery_sample *sample,
         sample->remaining_mah.little_endian = load_le16(raw);
         sample->remaining_mah.big_endian = load_be16(raw);
         return true;
+    case KEY_BRSC:
+        if (size == 1) {
+            if (raw[0] > 100u)
+                return false;
+            sample->scaled_charge.present = true;
+            sample->scaled_charge.centi_percent = (uint16_t)raw[0] * 100u;
+            return true;
+        }
+        if (size == 2) {
+            uint16_t le = load_le16(raw);
+
+            if (le <= 100u) {
+                sample->scaled_charge.present = true;
+                sample->scaled_charge.centi_percent = (uint16_t)(le * 100u);
+                return true;
+            }
+            if (le <= 10000u) {
+                sample->scaled_charge.present = true;
+                sample->scaled_charge.centi_percent = le;
+                return true;
+            }
+            return false;
+        }
+        return false;
     case KEY_B0AV:
         if (size != 2)
             return false;
@@ -298,6 +323,28 @@ uint32_t ntasi_smc_battery_mah_to_mwh(uint32_t mah, uint32_t nominal_mv)
     if (mwh >= NTASI_BATTERY_UNKNOWN_CAPACITY)
         return NTASI_BATTERY_UNKNOWN_CAPACITY - 1u;
     return (uint32_t)mwh;
+}
+
+uint32_t ntasi_smc_battery_scale_capacity_mwh(uint32_t full_charged_mwh,
+                                              uint16_t scaled_centi_percent)
+{
+    uint64_t scaled;
+
+    if (full_charged_mwh == 0u ||
+        full_charged_mwh == NTASI_BATTERY_UNKNOWN_CAPACITY) {
+        return NTASI_BATTERY_UNKNOWN_CAPACITY;
+    }
+    if (scaled_centi_percent == 0u)
+        return 0u;
+    if (scaled_centi_percent >= 10000u)
+        return full_charged_mwh;
+
+    /* Ceiling division ensures floor(cap * 100 / full) == centi_pct / 100. */
+    scaled = ((uint64_t)full_charged_mwh * (uint64_t)scaled_centi_percent +
+              9999u) / 10000u;
+    if (scaled > (uint64_t)full_charged_mwh)
+        return full_charged_mwh;
+    return (uint32_t)scaled;
 }
 
 /*
@@ -518,6 +565,15 @@ void ntasi_smc_battery_derive(const struct ntasi_smc_battery_sample *sample,
         report->full_charged_capacity_mwh != NTASI_BATTERY_UNKNOWN_CAPACITY &&
         report->capacity_mwh > report->full_charged_capacity_mwh) {
         report->capacity_mwh = report->full_charged_capacity_mwh;
+    }
+
+    if (sample->scaled_charge.present &&
+        report->full_charged_capacity_mwh != NTASI_BATTERY_UNKNOWN_CAPACITY &&
+        report->full_charged_capacity_mwh > 0u &&
+        (report->warnings & NTASI_SMC_BATTERY_WARN_NO_REMAINING) == 0u) {
+        report->capacity_mwh = ntasi_smc_battery_scale_capacity_mwh(
+            report->full_charged_capacity_mwh,
+            sample->scaled_charge.centi_percent);
     }
 
     if (report->full_charged_capacity_mwh != NTASI_BATTERY_UNKNOWN_CAPACITY) {

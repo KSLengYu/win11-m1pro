@@ -64,7 +64,10 @@ Provider = %ProviderName%
 ; 0.5.2.0: battery IOCTLs reach battc as raw IRPs (WDM preprocess), never as
 ;          WDFREQUESTs battc completes behind KMDF: query-remove (driver
 ;          update) hung forever on J815 and held the PnP engine.
-DriverVer = 12/07/2026,0.5.2.0
+; 0.5.3.0: read optional BRSC scaled UI percentage (1B ui8 / 2B ui16) so
+;          reported Windows battery percent matches macOS instead of flooring
+;          raw B0RM/B0FC (J316s: 98735/99738 mWh showed 98% while BRSC=99).
+DriverVer = 12/24/2026,0.5.3.0
 CatalogFile = AppleSmcBattery.cat
 PnpLockdown = 1
 

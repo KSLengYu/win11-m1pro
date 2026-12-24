@@ -59,9 +59,11 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertIn("AppleDisplayExt", tiers["peripherals"])
         self.assertIn("AppleAne", tiers["peripherals"])
         self.assertIn("AppleIsp", tiers["peripherals"])
+        self.assertIn("AppleNvram", tiers["peripherals"])
         self.assertEqual(self.manifest["stage2_flags"], ["--touchid", "--winsleep"])
         self.assertEqual(self.manifest["expected_versions"]["AppleIsp"], "0.3.20.0")
         self.assertEqual(self.manifest["expected_versions"]["AppleAne"], "0.2.10.0")
+        self.assertEqual(self.manifest["expected_versions"]["AppleNvram"], "0.2.0.0")
 
     def test_partition_plan_valid(self):
         plan, errs = MOD.compute_partition_plan(_mock_disk(200, 80, 100), self.manifest, "MacBookPro18,1")
@@ -129,6 +131,7 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertIn("AppleSmcBattery", ps1)
         self.assertIn("InstallRootPdos", ps1)
         self.assertIn("isp_1921_01XX.dat", ps1)
+        self.assertIn("aurora-bless.exe", ps1)
 
     def _passing_snapshot(self):
         return {

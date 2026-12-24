@@ -55,7 +55,8 @@
         "AppleDisplayExt",
         "AppleDisplayExtIdd",
         "AppleAne",
-        "AppleIsp"
+        "AppleIsp",
+        "AppleNvram"
       ]
     },
     {
@@ -128,6 +129,7 @@
     "AppleSmcGpio": "0.7.9.0",
     "AppleSmcSensors": "1.0.8.0",
     "AppleMesaBio": "0.2.0.5",
+    "AppleNvram": "0.2.0.0",
     "AppleTypeC": "0.4.0.6"
   },
   "optional_calibration_files": [
@@ -142,6 +144,7 @@
     "mic-dsp-ctl.exe",
     "j316s-brightness-ctl.ps1",
     "isp-capture.exe",
-    "ane-test.exe"
+    "ane-test.exe",
+    "aurora-bless.exe"
   ]
 }

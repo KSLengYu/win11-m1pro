@@ -1,0 +1,63 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 12/24/2026,0.2.0.0
+CatalogFile = AppleNvram.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleNvram.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleNvram.DeviceDesc% = AppleNvram_Install, ROOT\AURORA_NVRAM
+
+[AppleNvram_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleNvram.sys
+
+[AppleNvram_Install.NT.HW]
+AddReg = AppleNvram_Security_AddReg
+
+[AppleNvram_Security_AddReg]
+; SYSTEM and Built-in Administrators only
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[AppleNvram_Install.NT.Services]
+AddService = AppleNvram, %SPSVCINST_ASSOCSERVICE%, AppleNvram_Service
+
+[AppleNvram_Service]
+DisplayName = %AppleNvram.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+LoadOrderGroup = Extended Base
+ServiceBinary = %13%\AppleNvram.sys
+
+[AppleNvram_Install.NT.Wdf]
+KmdfService = AppleNvram, AppleNvram_Wdf
+
+[AppleNvram_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple SPI NOR NVRAM driver"
+AppleNvram.DeviceDesc = "Aurora Apple SPI NOR NVRAM Controller"
+AppleNvram.ServiceDesc = "Aurora Apple SPI NOR NVRAM driver"

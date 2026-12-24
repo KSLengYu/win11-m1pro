@@ -198,6 +198,28 @@ int ntasi_aop_capture_position(const struct ntasi_aop_capture_plan *plan,
 
 /* -- sample conversion (integer only) ------------------------------------ */
 
+uint32_t ntasi_aop_f32_bits_scale_pow2(uint32_t bits, uint32_t shift)
+{
+    uint32_t sign = bits & 0x80000000u;
+    uint32_t exponent = (bits >> 23) & 0xffu;
+    uint32_t mantissa = bits & 0x7fffffu;
+
+    if (exponent == 0u)
+        return 0u;
+    if (exponent == 0xffu) {
+        if (mantissa != 0u)
+            return 0u;
+        return sign | 0x3f800000u;
+    }
+    if (shift == 0u)
+        return bits;
+    if (shift > NTASI_AOP_MIC_GAIN_SHIFT_MAX)
+        shift = NTASI_AOP_MIC_GAIN_SHIFT_MAX;
+    if (exponent + shift >= 127u)
+        return sign | 0x3f800000u;
+    return sign | ((exponent + shift) << 23) | mantissa;
+}
+
 int64_t ntasi_aop_f32_bits_to_scaled(uint32_t bits, unsigned int frac_bits)
 {
     uint32_t exponent = (bits >> 23) & 0xffu;

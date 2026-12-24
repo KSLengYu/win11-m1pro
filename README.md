@@ -11,14 +11,14 @@ Source, scripts, and docs only. No prebuilt `.sys`, `.exe`, `.fd`, `.wim`, signi
 - Machine: `MacBookPro18,1`, board `J316s`, SoC `T6000` (10-core, `G13S`), 16 GiB RAM
 - Panel: `3456x2234 @ 120 Hz`
 - Wireless: `BCM4387` Wi-Fi (`14e4:4433`) and Bluetooth (`14e4:5f71`)
-- Audio: `MCA0` (`ACPI\NTAS0080`), 6x `TAS2764` (`SN012776`) speakers, `CS42L84` 3.5 mm jack codec
+- Audio: `MCA0` (`ACPI\NTAS0080`), 6x `TAS2764` (`SN012776`) speakers, `CS42L84` 3.5 mm jack codec, `AOPA` (`ACPI\NTAS0081`) 3-mic PDM array
 - Card reader: Genesys Logic `GL9755` SDXC (`17a0:9755`) on `apcie` port 1
 - Touch ID: `ACPI\NTAS00B0`, T6000 cold SEP / Sepos13 / Mesa R3 (`0x3352`)
 - Tested OS: Windows 11 Pro ARM64 (`26300.9457`, zh-CN), `testsigning = Yes`
 
 ## Repository layout
 
-- `Glass/` (base `aurora-silicon/Glass@a5461e1`): `AppleDisplay` (`Glass#117`), `AppleBcmWifi` 0.151.0.2, `AppleBcmBluetooth` 0.36.0.0, `AppleMcaAudio` 0.4.8.0, `AppleMesaBio` 0.2.0.5, `AppleSdHost` 0.53.0.0, `AppleAic` / `AicHal` T6000 PCIe MSI bank `[1581, 1613)`, `AppleAopAudio` (T6000 WIP, unverified), `AppleCpuFreqPep` T6000 thermal keys, `AppleSmcSensors` 1.0.7.1, Triton UMD fixes, `AppleSpi3Diag` 8-report drain, `targets/j316s/`.
+- `Glass/` (base `aurora-silicon/Glass@a5461e1`): `AppleDisplay` (`Glass#117`), `AppleBcmWifi` 0.151.0.2, `AppleBcmBluetooth` 0.36.0.0, `AppleMcaAudio` 0.4.8.0, `AppleMesaBio` 0.2.0.5, `AppleSdHost` 0.53.0.0, `AppleAic` / `AicHal` T6000 PCIe MSI bank `[1581, 1613)`, `AppleAopAudio` 0.1.357.43, `AppleCpuFreqPep` T6000 thermal keys, `AppleSmcSensors` 1.0.7.1, Triton UMD fixes, `AppleSpi3Diag` 8-report drain, `targets/j316s/`.
 - `aura/` (base `aurora-silicon/aura@533c66e`): `aura#965`/`#966`/`#777`, standalone `winmu` full non-TZ RAM RW map, `AGBP`+`AGG1` GPU handoff, `BCM4387` PCIe port 0 + `NWH2` v2 DART, `GL9755` PCIe port 1 prep (`dart-apcie1` SID 1 MSI doorbell map `0xffffc000`), `USB-DRD0`/`1`/`2` aliases, `dart-aop` prep, 60 fps shadow tick, T6000/J316s Touch ID SEP handoff and `XARTWIN1` native write window (`WINDOWS_TOUCHID=1`).
 - `mu/` (base `aurora-silicon/mu@9b0a3b7`): `mu#52`/`#53`, `T600XFamilyPkg/AcpiTables/Cpus.asl` `_LPI` states, `j316s-full-audio` profile publishing `MCA0` (`NTAS0080`), `XHC0`/`XHC1`, `AOPA` (`NTAS0081`), gated `MESA` (`NTAS00B0`, `NTASI_ENABLE_TOUCHID`), and `.github/workflows/build-mu-j316s.yml`. Run **git submodule update --init --recursive** to fetch the Microsoft Mu submodules under `mu/`.
 - [acpi/J316MCA.asl](acpi/J316MCA.asl): standalone `MCA0` (`NTAS0080`) SSDT source matching the 9 MMIO windows in `NtasiMediaJ316s.h`.
@@ -42,6 +42,7 @@ Source, scripts, and docs only. No prebuilt `.sys`, `.exe`, `.fd`, `.wim`, signi
 - Audio: `AppleMcaAudio` **0.4.8.0** (`oem42.inf`), supporting both the 6-speaker array and the 3.5 mm headphone jack (`CS42L84` on `i2c2 @ 0x4B`, Cluster 2 `TXA` / ADMAC ch 8, `ACXJACK` auto-detection `JackPlugStatus=0x0F`, `JackHeadsetType=1`, hardware volume/mute).
   - Speakers run an in-kernel 48 kHz fixed-point 2-way crossover (45 Hz BW4 subsonic HPF + 1 kHz LR4 split), up-to-63-tap Q1.31 FIR, peak/excursion limiters, and `TAS2764` `TDM_CFG4=0x12` (`SenseUseRxb=0`, `SeenLiveMask=0x3F`).
   - With `SpeakerGuardJ316s` (`speakerguardd-j316s.exe`, default `-6.0 dB`, `DvcFloorRaw=12`, 250 ms lease renewed every 100 ms): at 150 Hz woofers measured `1288..1303 mV / 567..583 mW` vs tweeters `7..8 mV / 1 mW`; at 3 kHz woofers measured `14..15 mV / 0 mW` vs tweeters `1253..1254 mV / 526..534 mW`; `Fault=0x00`, `Tripped=0`, `Underruns=0`. Stopping the service snaps the floor back to `-20.0 dB` (`DvcFloorRaw=40`) within 500 ms.
+- Built-in microphone: `AppleAopAudio` **0.1.357.43** (`oem55.inf`, `ACPI\NTAS0081\0`) captures the 3-channel 48 kHz float32 PDM array. Reads J316s PDM/decimator parameters and ADMAC SID 7 from the Aura EL2 ADT (`0x5300000000`), sets `dart-aop` SID 7 `TCR=0x1080` (`TRANSLATE_ENABLE | BYPASS_DAPF`) to bypass the uninitialized DAPF at `0x29380C000`, and applies pure-integer `+30.1 dB` makeup gain (`MicGainShift=5`, `clip=0`). Live capture on desktop verified audible (`SHARED_METER_PK=-32.4 dBFS`, ambient `-46.6..-46.3 dBFS`, `OVR=0`, `ALL_NON_OK_PRESENT=NONE`).
 - CPU frequency, sensors, power, and sleep: `AppleCpuFreqPep` reads T6000 die and 4 skin SMC keys (`die=59.7C skin=31.0C`, `2064/3228/3228 MHz`, `throttles=0`, `fail=0`); `AppleSmcSensors` 1.0.7.1 decodes 8-byte `ioft` keys and J316s GPU temps; `AppleSepAttest` 1.0.0.0 and `ApplePmp` 1.0.9.0 load cleanly (`NON_OK_DEVICES_COUNT=0`). `_LPI` deep idle (`T600XFamilyPkg/AcpiTables/Cpus.asl` FFixedHW PSCI 1.1 `WFI` + `CorePowerDown`) is active: all 10 cores report `IdleStateCount=2`, `IdleImplementation=3`, 2 s sample `_Total C1 d=4199`, `C2 d=10192`, ~98% idle time in `C2`. With `winsleep=1` in Stage 2, `ACPI\PNP0D80\1` loads, `powercfg /a` reports Standby (S0 Low Power Idle) Network Connected, and sleep/wake resumes.
 - Keyboard backlight and battery: `AppleKbdBacklight` (`DefaultBrightness=160`, `IdleOffSeconds=0`); `AppleSmcBattery` **0.5.2.0** reports battery/charging state in the tray.
 - Touch ID: `AppleMesaBio` **0.2.0.5** (`oem36.inf`) paired with `aura` (`WINDOWS_TOUCHID=1`) and `mu` (`NTASI_ENABLE_TOUCHID=1`). Verified Windows Hello enrollment, first-try unlock, 3 consecutive wrong-finger rejections (`1.64 s` across 3 taps; intervals `1.26 s`, `0.38 s`) followed by enrolled-finger unlock (`+1.18 s`), and cold-reboot persistence (`DiagKsStep=69`, `DiagEnrolledCount=1`, `DiagXartRefusals=0`); state lives under `C:\Windows\ServiceState\AppleMesaBio\`. macOS boot and Touch ID remained intact afterward.
@@ -63,6 +64,8 @@ The tested **0.4.8.0** protected-SGV2 binary uses `-DNTASI_SPKSAFE_OUTPUT_AUTHOR
 
 For `AppleSdHost` on J316s, set `NtasiSdHostDartMode=2` (`DWORD`) under `HKLM\SYSTEM\CurrentControlSet\Services\AppleSdHost\Parameters` to force 50 MHz PIO mode.
 
+For `AppleAopAudio` on T6000, optional `DWORD` `MicGainShift` (`0..6`, default `5` = `+30.1 dB`) under `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0081\0\Device Parameters` adjusts digital preamp gain in 6.02 dB steps.
+
 Touch ID switches default to off and must be paired across `aura/` and `mu/`:
 
 - `aura/`: pass `WINDOWS_TOUCHID=1` (or `--touchid` to [tools/build-and-deploy-stage2.sh](tools/build-and-deploy-stage2.sh)).
@@ -73,6 +76,7 @@ Host tests run from the monorepo root:
 
 ```sh
 sh Glass/drivers/AppleMcaAudio/tests/run-host-tests.sh
+sh Glass/drivers/AppleAopAudio/tests/run-host-tests.sh
 sh Glass/drivers/AppleCpuFreq/tests/run-host-tests.sh
 sh Glass/drivers/AppleSdHost/tests/run-host-tests.sh
 sh Glass/drivers/AppleBcmBluetooth/tests/run-host-tests.sh
@@ -88,7 +92,7 @@ sh Glass/drivers/AppleMesaBio/tests/run-host-tests.sh
 - Touch ID SPI sensor bring-up failed once after a 10-second hard power-off (`DiagSensorRc=-8`); a normal reboot recovered it with enrolled templates intact.
 - One `BugCheck 0x00000119` (`VIDEO_SCHEDULER_INTERNAL_ERROR`, `0x2`, `0xC000000D`) was observed earlier in `AppleAgxWddm` **0.1.960.6** and is not yet diagnosed.
 - Left USB-C ports (`XHC0`/`XHC1`, pushed in `a65bdad`, unverified for physical devices): `ACPI\PNP0D15\{0,1}` (`IRQ 36`/`37`, MMIO `0x60010000`/`0x60020000`) and `ROOT_HUB30` enumerate `OK`, but `NTASI_USB3_PIPE_SWITCH_PORT_MASK` is still `0x4` (right port only) and needs `0x7` before physical plug-in works.
-- Built-in PDM microphone (`AOPA` / `ACPI\NTAS0081` / `AppleAopAudio`, pushed in `a65bdad`, unverified on hardware): `0x293C00000` SRAM (`BootargsPlausible=1`) was confirmed, then bring-up hit four issues in sequence: (1) `hv_j316s_prepare_aop_dart()` in `a65bdad` left `dart-aop` SID 7 translating (`0x80`) and scanned DAPF `0x29380C000` as a second bank; (2) after bypassing SID 0/7 (`0x1100`, `DataPathState=1`), RTKit stalled (`0xC00000B5`, `I2A=0x24401`, `A2I=0x408c01`) on an inverted type mask (`~NTASI_RTKIT_MGMT_TYPE_MASK`) in system-endpoint buffer replies; (3) warm reboot does not reset AOP `CPU_RUN=1`; (4) boots running AOP bring-up coincided with `AppleBcmWifi` failing `WifiDeviceInitialize` (`0xC0000001`, recoverable via `pnputil /restart-device`), and a local `KeDelayExecutionThread` poll fix (**0.1.356.426**, not pushed) stretched boot timeouts to ~2-3 minutes due to Windows' 15.625 ms tick granularity.
+- `AppleAopAudio` hot-reinstall while AOP is already running (`CPU_RUN=1`) leaves the capture endpoint inactive (`State=4`); a cold reboot is required after updating the driver. Capture currently feeds raw amplified 3-channel audio to the Windows stack without 3-mic beamforming or dedicated noise suppression.
 - Camera (`ISP`), `ANE`, `AVD`/`AVE`, and external displays (HDMI / USB-C DP Alt-Mode) are not wired yet.
 - Requires `bcdedit /set testsigning on` and self-signed driver catalogs (anti-cheat and some DRM reject test signing).
 - `aura/` Stage 2 builds use `FILE_LIMIT=0x200000` (above the default `0x120000` assert).

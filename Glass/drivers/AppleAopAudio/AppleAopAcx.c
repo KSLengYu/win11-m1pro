@@ -141,62 +141,98 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_AOP_AUDIO, 0x5b7e0a92, 0x1c48, 0x4f3d, 0x9a,
 typedef struct _NTASI_AOP_STREAM_CONTEXT {
     PNTASI_AOP_ADAPTER Adapter;
     PACX_RTPACKET      Packets;
-    WDFMEMORY         *PacketMemory;
+    PMDL               PacketMdl;
     ULONG              PacketCount;
     ULONG              PacketSize;
+    ULONG              Channels;
+    ULONG              BitsPerSample;
+    ULONG              FrameBytes;
+    BOOLEAN            IsFloat;
 } NTASI_AOP_STREAM_CONTEXT, *PNTASI_AOP_STREAM_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NTASI_AOP_STREAM_CONTEXT, AppleAopGetStreamContext)
 
-/* ------------------------------------------------------- the one format -- */
+/* ----------------------------------------------------- data format list -- */
 
-static VOID AppleAopFillFormat(PKSDATAFORMAT_WAVEFORMATEXTENSIBLE Format)
+static VOID AppleAopFillWaveFormat(PKSDATAFORMAT_WAVEFORMATEXTENSIBLE Format,
+                                   WORD Channels, WORD ContainerBits, WORD ValidBits,
+                                   DWORD ChannelMask, BOOLEAN IsFloat)
 {
-    RtlZeroMemory(Format, sizeof(*Format));
+    WORD blockAlign = (WORD)(Channels * (ContainerBits / 8u));
+    const GUID *sub = IsFloat ? &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+                              : &KSDATAFORMAT_SUBTYPE_PCM;
 
+    RtlZeroMemory(Format, sizeof(*Format));
     Format->DataFormat.FormatSize = sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE);
-    Format->DataFormat.Flags = 0;
-    Format->DataFormat.SampleSize = NTASI_AOP_MIC_CHANNELS * (NTASI_AOP_MIC_SAMPLE_BITS / 8u);
-    Format->DataFormat.Reserved = 0;
+    Format->DataFormat.SampleSize = blockAlign;
     Format->DataFormat.MajorFormat = KSDATAFORMAT_TYPE_AUDIO;
-    Format->DataFormat.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    Format->DataFormat.SubFormat = *sub;
     Format->DataFormat.Specifier = KSDATAFORMAT_SPECIFIER_WAVEFORMATEX;
 
     Format->WaveFormatExt.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-    Format->WaveFormatExt.Format.nChannels = (WORD)NTASI_AOP_MIC_CHANNELS;
+    Format->WaveFormatExt.Format.nChannels = Channels;
     Format->WaveFormatExt.Format.nSamplesPerSec = NTASI_AOP_MIC_RATE;
-    Format->WaveFormatExt.Format.wBitsPerSample = (WORD)NTASI_AOP_MIC_SAMPLE_BITS;
-    Format->WaveFormatExt.Format.nBlockAlign =
-        (WORD)(NTASI_AOP_MIC_CHANNELS * (NTASI_AOP_MIC_SAMPLE_BITS / 8u));
-    Format->WaveFormatExt.Format.nAvgBytesPerSec =
-        NTASI_AOP_MIC_RATE * Format->WaveFormatExt.Format.nBlockAlign;
+    Format->WaveFormatExt.Format.wBitsPerSample = ContainerBits;
+    Format->WaveFormatExt.Format.nBlockAlign = blockAlign;
+    Format->WaveFormatExt.Format.nAvgBytesPerSec = NTASI_AOP_MIC_RATE * blockAlign;
     Format->WaveFormatExt.Format.cbSize =
         sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
 
-    Format->WaveFormatExt.Samples.wValidBitsPerSample = (WORD)NTASI_AOP_MIC_SAMPLE_BITS;
-    /*
-     * The three PDM microphones have no standard speaker positions.  The ADT
-     * reports enabledChannels = supportedChannels = 7, a 3-bit mask, and the
-     * channels are the FourCCs imi1/imi2/imi3.  Front-left / front-right /
-     * front-centre is the closest honest KS mapping for a three-element array
-     * and is what a mic-array endpoint conventionally advertises.
-     */
-    Format->WaveFormatExt.dwChannelMask =
-        SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER;
-    Format->WaveFormatExt.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    Format->WaveFormatExt.Samples.wValidBitsPerSample = ValidBits;
+    Format->WaveFormatExt.dwChannelMask = ChannelMask;
+    Format->WaveFormatExt.SubFormat = *sub;
+}
+
+static NTSTATUS AppleAopAddFormat(WDFDEVICE Device, ACXDATAFORMATLIST List,
+                                  WORD Channels, WORD ContainerBits, WORD ValidBits,
+                                  DWORD ChannelMask, BOOLEAN IsFloat, BOOLEAN MakeDefault)
+{
+    KSDATAFORMAT_WAVEFORMATEXTENSIBLE format;
+    ACX_DATAFORMAT_CONFIG formatConfig;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    ACXDATAFORMAT dataFormat = NULL;
+    NTSTATUS status;
+
+    AppleAopFillWaveFormat(&format, Channels, ContainerBits, ValidBits,
+                           ChannelMask, IsFloat);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = List;
+    ACX_DATAFORMAT_CONFIG_INIT_KS(&formatConfig, &format);
+    status = AcxDataFormatCreate(Device, &attributes, &formatConfig, &dataFormat);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AcxDataFormatListAddDataFormat(List, dataFormat);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (MakeDefault)
+        status = AcxDataFormatListAssignDefaultDataFormat(List, dataFormat);
+    return status;
+}
+
+static NTSTATUS AppleAopPopulateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST List)
+{
+    const DWORD maskStereo = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    const DWORD maskTri = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER;
+    NTSTATUS status;
+
+    /* Default 48 kHz 2ch 16-bit PCM for broad Windows app compatibility, plus
+     * 2ch 32-bit PCM, 2ch float32, and raw 3ch float32. */
+    status = AppleAopAddFormat(Device, List, 2u, 16u, 16u, maskStereo, FALSE, TRUE);
+    if (NT_SUCCESS(status))
+        status = AppleAopAddFormat(Device, List, 2u, 32u, 32u, maskStereo, FALSE, FALSE);
+    if (NT_SUCCESS(status))
+        status = AppleAopAddFormat(Device, List, 2u, 32u, 32u, maskStereo, TRUE, FALSE);
+    if (NT_SUCCESS(status))
+        status = AppleAopAddFormat(Device, List, 3u, 32u, 32u, maskTri, TRUE, FALSE);
+    return status;
 }
 
 static NTSTATUS AppleAopCreateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST *OutList)
 {
-    KSDATAFORMAT_WAVEFORMATEXTENSIBLE format;
-    ACX_DATAFORMAT_CONFIG formatConfig;
     ACX_DATAFORMAT_LIST_CONFIG listConfig;
     WDF_OBJECT_ATTRIBUTES attributes;
-    ACXDATAFORMAT dataFormat = NULL;
     ACXDATAFORMATLIST list = NULL;
     NTSTATUS status;
-
-    AppleAopFillFormat(&format);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = Device;
@@ -205,17 +241,7 @@ static NTSTATUS AppleAopCreateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST *Ou
     if (!NT_SUCCESS(status))
         return status;
 
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.ParentObject = list;
-    ACX_DATAFORMAT_CONFIG_INIT_KS(&formatConfig, &format);
-    status = AcxDataFormatCreate(Device, &attributes, &formatConfig, &dataFormat);
-    if (!NT_SUCCESS(status))
-        return status;
-
-    status = AcxDataFormatListAddDataFormat(list, dataFormat);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = AcxDataFormatListAssignDefaultDataFormat(list, dataFormat);
+    status = AppleAopPopulateFormatList(Device, list);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -266,7 +292,14 @@ static NTSTATUS AppleAopEvtStreamRun(ACXSTREAM Stream)
         return STATUS_INVALID_DEVICE_STATE;
 
     WdfWaitLockAcquire(ctx->Adapter->TransportLock, NULL);
+    WdfSpinLockAcquire(ctx->Adapter->HwLock);
+    ctx->Adapter->StreamByteOffset = 0;
+    ctx->Adapter->StreamFramesTransferred = 0;
+    ctx->Adapter->StreamLastPacketQpc = 0;
+    ctx->Adapter->PacketsCompleted = 0;
+    ctx->Adapter->Telemetry.PacketsCompleted = 0;
     ctx->Adapter->Stream = Stream;
+    WdfSpinLockRelease(ctx->Adapter->HwLock);
     status = AppleAopCaptureStart(ctx->Adapter);
     /*
      * Only claim RUN if the capture path actually started.  This used to be
@@ -316,35 +349,44 @@ static NTSTATUS AppleAopEvtStreamGetHwLatency(ACXSTREAM Stream, ULONG *FifoSize,
 
 static VOID AppleAopFreePacketArray(PNTASI_AOP_STREAM_CONTEXT Context)
 {
-    ULONG index;
-
-    if (Context->PacketMemory != NULL) {
-        for (index = 0; index < Context->PacketCount; index++) {
-            if (Context->PacketMemory[index] != NULL)
-                WdfObjectDelete(Context->PacketMemory[index]);
-        }
-        ExFreePoolWithTag(Context->PacketMemory, NTASI_AOP_POOL_TAG);
-        Context->PacketMemory = NULL;
-    }
     if (Context->Packets != NULL) {
         ExFreePoolWithTag(Context->Packets, NTASI_AOP_POOL_TAG);
         Context->Packets = NULL;
+    }
+    if (Context->PacketMdl != NULL) {
+        MmFreePagesFromMdl(Context->PacketMdl);
+        ExFreePool(Context->PacketMdl);
+        Context->PacketMdl = NULL;
     }
     Context->PacketCount = 0;
     Context->PacketSize = 0;
 }
 
-/*
- * ACX asks for PacketCount buffers of PacketSize bytes; the AOP wants one
- * contiguous cyclic ring.  Those are the same thing as long as the packets are
- * consecutive slices of the ring, which is exactly how the capture plan is
- * laid out: period_bytes == PacketSize and periods == PacketCount.
- *
- * The plan is what validates the request.  A PacketSize the ADMAC cannot carry,
- * or a ring past the DART-page ceiling, is refused here rather than clamped,
- * because an audio client that silently gets a different period than it asked
- * for produces glitches nobody can attribute.
- */
+static VOID AppleAopEvtStreamCleanup(WDFOBJECT Object)
+{
+    PNTASI_AOP_STREAM_CONTEXT ctx = AppleAopGetStreamContext((ACXSTREAM)Object);
+    PNTASI_AOP_ADAPTER adapter;
+
+    if (ctx == NULL || ctx->Adapter == NULL)
+        return;
+    adapter = ctx->Adapter;
+
+    WdfSpinLockAcquire(adapter->HwLock);
+    adapter->StreamPacketBuffer = NULL;
+    adapter->StreamPacketCount = 0;
+    adapter->StreamPacketSize = 0;
+    if (adapter->Stream == (ACXSTREAM)Object)
+        adapter->Stream = NULL;
+    WdfSpinLockRelease(adapter->HwLock);
+
+    WdfWaitLockAcquire(adapter->TransportLock, NULL);
+    AppleAopCaptureStop(adapter);
+    AppleAopCaptureRelease(adapter);
+    WdfWaitLockRelease(adapter->TransportLock);
+
+    AppleAopFreePacketArray(ctx);
+}
+
 static NTSTATUS AppleAopEvtStreamAllocateRtPackets(ACXSTREAM Stream, ULONG PacketCount,
                                                    ULONG PacketSize,
                                                    PACX_RTPACKET *Packets)
@@ -352,89 +394,111 @@ static NTSTATUS AppleAopEvtStreamAllocateRtPackets(ACXSTREAM Stream, ULONG Packe
     PNTASI_AOP_STREAM_CONTEXT ctx = AppleAopGetStreamContext(Stream);
     PNTASI_AOP_ADAPTER adapter;
     PACX_RTPACKET packets = NULL;
-    WDFMEMORY *memory = NULL;
+    PMDL mdl = NULL;
+    PUCHAR buffer = NULL;
+    PHYSICAL_ADDRESS lowAddr;
+    PHYSICAL_ADDRESS highAddr;
+    PHYSICAL_ADDRESS skipBytes;
+    SIZE_T totalBytes;
+    SIZE_T allocBytes;
     NTSTATUS status;
     ULONG index;
 
     if (ctx == NULL || ctx->Adapter == NULL)
         return STATUS_INVALID_DEVICE_STATE;
-    adapter = ctx->Adapter;
+    if (PacketCount == 0 || PacketCount > 64u || PacketSize == 0 ||
+        PacketSize > (1u << 20) || ctx->FrameBytes == 0 ||
+        (PacketSize % ctx->FrameBytes) != 0)
+        return STATUS_INVALID_PARAMETER;
 
+    adapter = ctx->Adapter;
+    WdfSpinLockAcquire(adapter->HwLock);
+    adapter->StreamPacketBuffer = NULL;
+    adapter->StreamPacketCount = 0;
+    adapter->StreamPacketSize = 0;
+    WdfSpinLockRelease(adapter->HwLock);
     AppleAopFreePacketArray(ctx);
 
-    status = AppleAopCaptureConfigure(adapter, PacketSize, PacketCount);
+    WdfWaitLockAcquire(adapter->TransportLock, NULL);
+    status = AppleAopCaptureConfigure(adapter, NTASI_AOP_DEFAULT_PERIOD_BYTES,
+                                      NTASI_AOP_DEFAULT_PERIODS);
+    WdfWaitLockRelease(adapter->TransportLock);
     if (!NT_SUCCESS(status))
         return status;
 
-    /*
-     * The capture plan is allowed to round a requested period DOWN to a whole
-     * frame or to clamp it to the hardware maximum, and every packet below is
-     * sliced at the plan's period rather than the requested one.  When the two
-     * differ the driver would be handing ACX packets that are not the size ACX
-     * asked for -- which is not something to paper over, because the audio
-     * engine sizes its own timing from the number it requested.
-     *
-     * Refuse instead, so the engine renegotiates.  In practice this never
-     * fires: the engine derives its request from nBlockAlign, which is the
-     * frame size the plan rounds to.
-     */
-    if (adapter->Plan.period_bytes != PacketSize) {
-        AppleAopCaptureRelease(adapter);
-        return STATUS_INVALID_PARAMETER;
-    }
+    totalBytes = (SIZE_T)PacketCount * (SIZE_T)PacketSize;
+    allocBytes = (totalBytes + PAGE_SIZE - 1u) & ~(SIZE_T)(PAGE_SIZE - 1u);
 
     packets = (PACX_RTPACKET)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                              sizeof(ACX_RTPACKET) * PacketCount,
                                              NTASI_AOP_POOL_TAG);
-    memory = (WDFMEMORY *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                          sizeof(WDFMEMORY) * PacketCount,
-                                          NTASI_AOP_POOL_TAG);
-    if (packets == NULL || memory == NULL) {
+    if (packets == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto fail;
     }
 
-    for (index = 0; index < PacketCount; index++) {
-        WDF_OBJECT_ATTRIBUTES attributes;
-        PUCHAR slice = (PUCHAR)adapter->Ring.Virtual +
-                       (SIZE_T)index * adapter->Plan.period_bytes;
+    lowAddr.QuadPart = 0LL;
+    highAddr.QuadPart = -1LL;
+    skipBytes.QuadPart = 0LL;
+    mdl = MmAllocatePagesForMdlEx(lowAddr, highAddr, skipBytes, allocBytes,
+                                  MmCached, MM_ALLOCATE_FULLY_REQUIRED);
+    if (mdl == NULL) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
+    }
 
-        WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-        attributes.ParentObject = Stream;
-        status = WdfMemoryCreatePreallocated(&attributes, slice,
-                                             adapter->Plan.period_bytes,
-                                             &memory[index]);
-        if (!NT_SUCCESS(status))
-            goto fail;
+    buffer = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+    if (buffer == NULL) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
+    }
+    RtlZeroMemory(buffer, allocBytes);
 
+    /* ACX 1.1 requires an MDL descriptor on packet 0 and invalid type on
+     * subsequent packets referencing offsets within the same buffer. */
+    ACX_RTPACKET_INIT(&packets[0]);
+    WDF_MEMORY_DESCRIPTOR_INIT_MDL(&packets[0].RtPacketBuffer, mdl, (ULONG)allocBytes);
+    packets[0].RtPacketOffset = 0u;
+    packets[0].RtPacketSize = PacketSize;
+
+    for (index = 1u; index < PacketCount; index++) {
         ACX_RTPACKET_INIT(&packets[index]);
-        WDF_MEMORY_DESCRIPTOR_INIT_HANDLE(&packets[index].RtPacketBuffer, memory[index],
-                                          NULL);
-        packets[index].RtPacketOffset = 0;
-        packets[index].RtPacketSize = adapter->Plan.period_bytes;
+        packets[index].RtPacketBuffer.Type = WdfMemoryDescriptorTypeInvalid;
+        packets[index].RtPacketOffset = index * PacketSize;
+        packets[index].RtPacketSize = PacketSize;
     }
 
     ctx->Packets = packets;
-    ctx->PacketMemory = memory;
+    ctx->PacketMdl = mdl;
     ctx->PacketCount = PacketCount;
-    ctx->PacketSize = adapter->Plan.period_bytes;
+    ctx->PacketSize = PacketSize;
+
+    WdfSpinLockAcquire(adapter->HwLock);
+    adapter->StreamPacketBuffer = buffer;
     adapter->StreamPacketCount = PacketCount;
-    adapter->StreamPacketSize = adapter->Plan.period_bytes;
+    adapter->StreamPacketSize = PacketSize;
+    adapter->StreamChannels = ctx->Channels;
+    adapter->StreamBitsPerSample = ctx->BitsPerSample;
+    adapter->StreamFrameBytes = ctx->FrameBytes;
+    adapter->StreamIsFloat = ctx->IsFloat;
+    adapter->StreamByteOffset = 0;
+    adapter->StreamFramesTransferred = 0;
+    adapter->StreamLastPacketQpc = 0;
+    WdfSpinLockRelease(adapter->HwLock);
 
     *Packets = packets;
     return STATUS_SUCCESS;
 
 fail:
-    if (memory != NULL) {
-        for (index = 0; index < PacketCount; index++) {
-            if (memory[index] != NULL)
-                WdfObjectDelete(memory[index]);
-        }
-        ExFreePoolWithTag(memory, NTASI_AOP_POOL_TAG);
+    if (mdl != NULL) {
+        MmFreePagesFromMdl(mdl);
+        ExFreePool(mdl);
     }
     if (packets != NULL)
         ExFreePoolWithTag(packets, NTASI_AOP_POOL_TAG);
+    WdfWaitLockAcquire(adapter->TransportLock, NULL);
     AppleAopCaptureRelease(adapter);
+    WdfWaitLockRelease(adapter->TransportLock);
     return status;
 }
 
@@ -449,12 +513,19 @@ static VOID AppleAopEvtStreamFreeRtPackets(ACXSTREAM Stream, PACX_RTPACKET Packe
     if (ctx == NULL)
         return;
 
-    AppleAopFreePacketArray(ctx);
     if (ctx->Adapter != NULL) {
+        WdfSpinLockAcquire(ctx->Adapter->HwLock);
+        ctx->Adapter->StreamPacketBuffer = NULL;
+        ctx->Adapter->StreamPacketCount = 0;
+        ctx->Adapter->StreamPacketSize = 0;
+        WdfSpinLockRelease(ctx->Adapter->HwLock);
+
         WdfWaitLockAcquire(ctx->Adapter->TransportLock, NULL);
+        AppleAopCaptureStop(ctx->Adapter);
         AppleAopCaptureRelease(ctx->Adapter);
         WdfWaitLockRelease(ctx->Adapter->TransportLock);
     }
+    AppleAopFreePacketArray(ctx);
 }
 
 static NTSTATUS AppleAopEvtStreamGetCapturePacket(ACXSTREAM Stream,
@@ -470,21 +541,13 @@ static NTSTATUS AppleAopEvtStreamGetCapturePacket(ACXSTREAM Stream,
 
     qpc = KeQueryPerformanceCounter(NULL);
 
-    /*
-     * MONOTONIC, not modulo the packet count.  The OS derives both the buffer
-     * offset and the stream position from this index, so wrapping it reports a
-     * stream whose position walks backwards every PacketCount packets.
-     *
-     * The last captured packet is the one before the current one, as
-     * Microsoft's own sample computes it.  Before anything has completed that
-     * underflows to 0xFFFFFFFF, left that way deliberately: answering 0 would
-     * claim packet 0 holds captured audio when nothing has been captured.
-     */
     WdfSpinLockAcquire(ctx->Adapter->HwLock);
     *LastCapturePacket = (ULONG)ctx->Adapter->PacketsCompleted - 1u;
+    *QPCPacketStart = (ctx->Adapter->StreamLastPacketQpc != 0)
+                          ? ctx->Adapter->StreamLastPacketQpc
+                          : (ULONGLONG)qpc.QuadPart;
     WdfSpinLockRelease(ctx->Adapter->HwLock);
 
-    *QPCPacketStart = (ULONGLONG)qpc.QuadPart;
     *MoreData = FALSE;
     return STATUS_SUCCESS;
 }
@@ -496,11 +559,6 @@ static NTSTATUS AppleAopEvtStreamGetCurrentPacket(ACXSTREAM Stream, PULONG Curre
     if (ctx == NULL || ctx->Adapter == NULL || ctx->PacketCount == 0)
         return STATUS_INVALID_DEVICE_STATE;
 
-    /*
-     * The monotonic count of completed packets, which is the index of the one
-     * being filled now.  NOT LastPeriodIndex: that is a slot within the DMA
-     * ring, so it wraps at the ring depth and is not a packet index at all.
-     */
     WdfSpinLockAcquire(ctx->Adapter->HwLock);
     *CurrentPacket = (ULONG)ctx->Adapter->PacketsCompleted;
     WdfSpinLockRelease(ctx->Adapter->HwLock);
@@ -513,8 +571,6 @@ static NTSTATUS AppleAopEvtStreamGetPresentationPosition(ACXSTREAM Stream,
 {
     PNTASI_AOP_STREAM_CONTEXT ctx = AppleAopGetStreamContext(Stream);
     LARGE_INTEGER qpc;
-    ULONG position = 0;
-    ULONGLONG completedBytes;
 
     if (ctx == NULL || ctx->Adapter == NULL)
         return STATUS_INVALID_DEVICE_STATE;
@@ -522,22 +578,9 @@ static NTSTATUS AppleAopEvtStreamGetPresentationPosition(ACXSTREAM Stream,
     qpc = KeQueryPerformanceCounter(NULL);
 
     WdfSpinLockAcquire(ctx->Adapter->HwLock);
-    if (!NT_SUCCESS(AppleAopCapturePosition(ctx->Adapter, &position))) {
-        WdfSpinLockRelease(ctx->Adapter->HwLock);
-        return STATUS_DEVICE_NOT_READY;
-    }
-    completedBytes = ctx->Adapter->PacketsCompleted *
-                     (ULONGLONG)ctx->Adapter->Plan.period_bytes;
+    *PositionInBlocks = ctx->Adapter->StreamFramesTransferred;
     WdfSpinLockRelease(ctx->Adapter->HwLock);
 
-    /*
-     * "Blocks" are frames.  frame_bytes is 12 here and is never zero for a plan
-     * that passed ntasi_aop_capture_plan, but the guard costs nothing.
-     */
-    if (ctx->Adapter->Plan.frame_bytes == 0)
-        return STATUS_DEVICE_NOT_READY;
-
-    *PositionInBlocks = completedBytes / ctx->Adapter->Plan.frame_bytes;
     *QPCPosition = (ULONGLONG)qpc.QuadPart;
     return STATUS_SUCCESS;
 }
@@ -554,6 +597,12 @@ NTSTATUS AppleAopEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, AC
     WDF_OBJECT_ATTRIBUTES attributes;
     PNTASI_AOP_STREAM_CONTEXT ctx;
     ACXSTREAM stream = NULL;
+    ULONG rate;
+    ULONG channels;
+    ULONG bits;
+    GUID subFmt;
+    BOOLEAN isFloat;
+    BOOLEAN formatOk;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(Circuit);
@@ -565,13 +614,16 @@ NTSTATUS AppleAopEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, AC
     if (AcxPinGetId(Pin) != NTASI_AOP_PIN_HOST_CAPTURE)
         return STATUS_NOT_SUPPORTED;
 
-    /*
-     * Refuse anything but the one format.  The AOP does not convert, so a
-     * mismatch here is not a negotiation the driver can win by trying.
-     */
-    if (AcxDataFormatGetSampleRate(StreamFormat) != NTASI_AOP_MIC_RATE ||
-        AcxDataFormatGetChannelsCount(StreamFormat) != NTASI_AOP_MIC_CHANNELS ||
-        AcxDataFormatGetBitsPerSample(StreamFormat) != NTASI_AOP_MIC_SAMPLE_BITS)
+    rate = AcxDataFormatGetSampleRate(StreamFormat);
+    channels = AcxDataFormatGetChannelsCount(StreamFormat);
+    bits = AcxDataFormatGetBitsPerSample(StreamFormat);
+    subFmt = AcxDataFormatGetSubFormat(StreamFormat);
+    isFloat = IsEqualGUID(&subFmt, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) ? TRUE : FALSE;
+    formatOk = (rate == NTASI_AOP_MIC_RATE) &&
+               ((channels == 2u && bits == 16u && !isFloat) ||
+                (channels == 2u && bits == 32u) ||
+                (channels == 3u && bits == 32u && isFloat));
+    if (!formatOk)
         return STATUS_NOT_SUPPORTED;
 
     ACX_STREAM_CALLBACKS_INIT(&streamCallbacks);
@@ -599,6 +651,8 @@ NTSTATUS AppleAopEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, AC
     AcxStreamInitSetAcxRtStreamSupportsNotifications(StreamInit);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, NTASI_AOP_STREAM_CONTEXT);
+    attributes.EvtCleanupCallback = AppleAopEvtStreamCleanup;
+    attributes.ExecutionLevel = WdfExecutionLevelPassive;
     status = AcxRtStreamCreate(Device, Circuit, &attributes, &StreamInit, &stream);
     if (!NT_SUCCESS(status))
         return status;
@@ -606,6 +660,10 @@ NTSTATUS AppleAopEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, AC
     ctx = AppleAopGetStreamContext(stream);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Adapter = adapter;
+    ctx->Channels = channels;
+    ctx->BitsPerSample = bits;
+    ctx->FrameBytes = channels * (bits / 8u);
+    ctx->IsFloat = isFloat;
     adapter->Stream = stream;
     adapter->Telemetry.StreamState = AcxStreamStateAcquire;
     adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_STREAM;
@@ -658,11 +716,21 @@ NTSTATUS AppleAopAcxCreateCircuit(PNTASI_AOP_ADAPTER Adapter)
     pinConfig.Type = AcxPinTypeSource;
     pinConfig.Communication = AcxPinCommunicationSink;
     pinConfig.Category = &KSCATEGORY_AUDIO;
+    pinConfig.MaxStreams = 1u;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = circuit;
     status = AcxPinCreate(circuit, &attributes, &pinConfig, &pins[0]);
     if (!NT_SUCCESS(status))
         return status;
+
+    {
+        ACXDATAFORMATLIST rawList = AcxPinGetRawDataFormatList(pins[0]);
+        if (rawList != NULL) {
+            status = AppleAopPopulateFormatList(device, rawList);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+    }
 
     status = AcxPinAssignModeDataFormatList(pins[0], &AUDIO_SIGNALPROCESSINGMODE_DEFAULT,
                                             formatList);

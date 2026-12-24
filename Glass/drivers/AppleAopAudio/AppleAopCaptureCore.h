@@ -160,6 +160,15 @@ int ntasi_aop_capture_position(const struct ntasi_aop_capture_plan *plan,
 
 /* -- sample conversion (integer only) ------------------------------------ */
 
+#define NTASI_AOP_MIC_GAIN_SHIFT_DEFAULT 5u /* 32x (+30.1 dB) for raw AOP PDM */
+#define NTASI_AOP_MIC_GAIN_SHIFT_MAX     6u /* 64x (+36.1 dB) ceiling */
+
+/*
+ * Multiply an IEEE-754 binary32 sample by 2^shift using pure integer ops
+ * (no FPU/NEON), saturating at +-1.0f and mapping zero/subnormal/NaN to 0.
+ */
+uint32_t ntasi_aop_f32_bits_scale_pow2(uint32_t bits, uint32_t shift);
+
 /*
  * IEEE-754 binary32 bit pattern -> a `frac_bits`-scaled two's-complement
  * integer, round-half-away-from-zero, saturating.  NaN becomes 0; infinities

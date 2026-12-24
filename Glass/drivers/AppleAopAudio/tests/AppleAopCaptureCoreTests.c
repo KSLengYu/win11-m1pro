@@ -281,6 +281,28 @@ static void test_convert(void)
                                     &written) == NTASI_AOP_ERR_ARGUMENT);
 }
 
+static void test_f32_gain_pow2(void)
+{
+    /* shift == 0 preserves normal floats, clears subnormal/NaN, clamps Inf. */
+    check(ntasi_aop_f32_bits_scale_pow2(f32_bits(0.5f), 0u) == f32_bits(0.5f));
+    check(ntasi_aop_f32_bits_scale_pow2(f32_bits(-0.25f), 0u) == f32_bits(-0.25f));
+    check(ntasi_aop_f32_bits_scale_pow2(0x00000001u, 0u) == 0u);
+    check(ntasi_aop_f32_bits_scale_pow2(0x7fc00000u, 0u) == 0u);
+    check(ntasi_aop_f32_bits_scale_pow2(0x7f800000u, 0u) == f32_bits(1.0f));
+    check(ntasi_aop_f32_bits_scale_pow2(0xff800000u, 0u) == f32_bits(-1.0f));
+
+    /* shift == 5 (32x, +30.1 dB) scales normals and saturates at +-1.0f. */
+    check(ntasi_aop_f32_bits_scale_pow2(f32_bits(0.015625f), 5u) == f32_bits(0.5f));
+    check(ntasi_aop_f32_bits_scale_pow2(f32_bits(-0.015625f), 5u) == f32_bits(-0.5f));
+    check(ntasi_aop_f32_bits_scale_pow2(f32_bits(0.03125f), 5u) == f32_bits(1.0f));
+    check(ntasi_aop_f32_bits_scale_pow2(f32_bits(-0.05f), 5u) == f32_bits(-1.0f));
+    check(ntasi_aop_f32_bits_scale_pow2(f32_bits(0.0f), 5u) == 0u);
+    check(ntasi_aop_f32_bits_scale_pow2(f32_bits(-0.0f), 5u) == 0u);
+
+    /* shift > MAX clamps to NTASI_AOP_MIC_GAIN_SHIFT_MAX (6 => 64x). */
+    check(ntasi_aop_f32_bits_scale_pow2(f32_bits(0.0078125f), 10u) == f32_bits(0.5f));
+}
+
 int main(void)
 {
     test_format_check();
@@ -289,6 +311,7 @@ int main(void)
     test_cyclic_descriptors();
     test_position();
     test_f32_scaling();
+    test_f32_gain_pow2();
     test_convert();
 
     if (failures != 0) {

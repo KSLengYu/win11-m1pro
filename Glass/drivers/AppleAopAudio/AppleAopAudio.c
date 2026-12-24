@@ -200,11 +200,14 @@ static VOID AppleAopReadBootPolicy(PNTASI_AOP_ADAPTER Adapter, WDFDEVICE Device)
 {
     WDFKEY key = NULL;
     ULONG value = 0;
+    ULONG gainValue = 0;
     DECLARE_CONST_UNICODE_STRING(name, L"BootPolicy");
     DECLARE_CONST_UNICODE_STRING(j316sName, L"J316sBootPolicy");
+    DECLARE_CONST_UNICODE_STRING(gainName, L"MicGainShift");
     NTSTATUS status;
 
     Adapter->BootPolicy = NTASI_AOP_BOOT_POLICY_AUTO;
+    Adapter->MicGainShift = Adapter->IsT6000 ? NTASI_AOP_MIC_GAIN_SHIFT_DEFAULT : 0u;
 
     status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
                                       WDF_NO_OBJECT_ATTRIBUTES, &key);
@@ -212,6 +215,9 @@ static VOID AppleAopReadBootPolicy(PNTASI_AOP_ADAPTER Adapter, WDFDEVICE Device)
         status = WdfRegistryQueryULong(key, Adapter->IsT6000 ? &j316sName : &name, &value);
         if (NT_SUCCESS(status) && value <= (ULONG)NTASI_AOP_BOOT_POLICY_PROBE_ONLY)
             Adapter->BootPolicy = (enum ntasi_aop_boot_policy)value;
+        status = WdfRegistryQueryULong(key, &gainName, &gainValue);
+        if (NT_SUCCESS(status) && gainValue <= NTASI_AOP_MIC_GAIN_SHIFT_MAX)
+            Adapter->MicGainShift = gainValue;
         WdfRegistryClose(key);
     }
 
@@ -235,6 +241,8 @@ static VOID AppleAopReadBootPolicy(PNTASI_AOP_ADAPTER Adapter, WDFDEVICE Device)
 static VOID AppleAopPublishTelemetry(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Flush)
 {
     DECLARE_CONST_UNICODE_STRING(valueName, NTASI_AOP_TELEMETRY_VALUE);
+    DECLARE_CONST_UNICODE_STRING(coldValueName, L"AppleAopAudioLastColdTelemetryV3");
+    DECLARE_CONST_UNICODE_STRING(afkDebugName, L"AppleAopAudioAfkDebug");
     WDFKEY key;
     NTSTATUS status;
 
@@ -260,6 +268,17 @@ static VOID AppleAopPublishTelemetry(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Flush)
     (VOID)WdfRegistryAssignValue(key, &valueName, REG_BINARY,
                                  (ULONG)sizeof(Adapter->Telemetry),
                                  &Adapter->Telemetry);
+
+    if (Flush &&
+        (Adapter->Telemetry.Sampled & NTASI_AOP_SAMPLED_BOOT_PLAN) != 0 &&
+        Adapter->BootPlan.mode == NTASI_AOP_BOOT_COLD) {
+        (VOID)WdfRegistryAssignValue(key, &coldValueName, REG_BINARY,
+                                     (ULONG)sizeof(Adapter->Telemetry),
+                                     &Adapter->Telemetry);
+        (VOID)WdfRegistryAssignValue(key, &afkDebugName, REG_BINARY,
+                                     (ULONG)sizeof(Adapter->AfkDebug),
+                                     Adapter->AfkDebug);
+    }
 
     if (Flush) {
         HANDLE rawHandle = WdfRegistryWdmGetHandle(key);

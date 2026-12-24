@@ -84,6 +84,8 @@ typedef uint32_t ULONG;
 typedef uint8_t  UCHAR;
 typedef int32_t  LONG;
 typedef uint64_t ULONGLONG;
+typedef char CHAR;
+typedef uint16_t USHORT;
 /* Defined so the header does not reach for <devioctl.h>, which we do not have. */
 #define CTL_CODE(DeviceType, Function, Method, Access) 0
 """

@@ -309,10 +309,16 @@ int ntasi_aop_afk_endpoint_recv(struct ntasi_aop_afk_endpoint *ep, uint64_t msg,
 
     switch (opcode) {
     case NTASI_AOP_AFK_OPC_INIT:
-        if (ep->state != NTASI_AOP_EP_INIT_SENT)
+        if (ep->state != NTASI_AOP_EP_INIT_SENT && ep->state != NTASI_AOP_EP_BUF_WANTED)
             goto fail;
         ep->state = NTASI_AOP_EP_BUF_WANTED;
         set_event(out, NTASI_AOP_ACT_SEND_INIT_ACK, 0);
+        return NTASI_AOP_OK;
+
+    case NTASI_AOP_AFK_MSG_INIT_ACK:
+        if (ep->state != NTASI_AOP_EP_INIT_SENT && ep->state != NTASI_AOP_EP_BUF_WANTED)
+            goto fail;
+        ep->state = NTASI_AOP_EP_BUF_WANTED;
         return NTASI_AOP_OK;
 
     case NTASI_AOP_AFK_OPC_GET_BUF: {

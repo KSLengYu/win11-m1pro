@@ -341,6 +341,57 @@ static void test_call_table(void)
     check(ntasi_aop_call_take(&table, tags[0], &retcode) == NTASI_AOP_ERR_MISMATCH);
 }
 
+static void test_endpoint_init_ack_orders(void)
+{
+    struct ntasi_aop_afk_endpoint ep;
+    struct ntasi_aop_afk_event ev;
+
+    /* (a) 0xa0 (INIT_ACK) -> 0x80 (INIT) -> 0x89 (GET_BUF) */
+    ntasi_aop_afk_endpoint_init(&ep, 0x22);
+    check(ntasi_aop_afk_endpoint_recv(&ep, ntasi_aop_afk_msg_init_ack(), &ev) ==
+          NTASI_AOP_OK);
+    check(ev.action == NTASI_AOP_ACT_NONE);
+    check(ep.state == NTASI_AOP_EP_BUF_WANTED);
+    check(ntasi_aop_afk_endpoint_recv(&ep, ntasi_aop_afk_msg_init(), &ev) ==
+          NTASI_AOP_OK);
+    check(ev.action == NTASI_AOP_ACT_SEND_INIT_ACK);
+    check(ep.state == NTASI_AOP_EP_BUF_WANTED);
+    check(ntasi_aop_afk_endpoint_recv(&ep, ((uint64_t)NTASI_AOP_AFK_OPC_GET_BUF << 48) |
+                                               0x00200000ull,
+                                      &ev) == NTASI_AOP_OK);
+    check(ev.action == NTASI_AOP_ACT_ALLOC_BUFFER);
+    check(ep.state == NTASI_AOP_EP_RINGS);
+
+    /* (b) 0x80 (INIT) -> 0xa0 (INIT_ACK) -> 0x89 (GET_BUF) */
+    ntasi_aop_afk_endpoint_init(&ep, 0x22);
+    check(ntasi_aop_afk_endpoint_recv(&ep, ntasi_aop_afk_msg_init(), &ev) ==
+          NTASI_AOP_OK);
+    check(ev.action == NTASI_AOP_ACT_SEND_INIT_ACK);
+    check(ntasi_aop_afk_endpoint_recv(&ep, ntasi_aop_afk_msg_init_ack(), &ev) ==
+          NTASI_AOP_OK);
+    check(ev.action == NTASI_AOP_ACT_NONE);
+    check(ep.state == NTASI_AOP_EP_BUF_WANTED);
+    check(ntasi_aop_afk_endpoint_recv(&ep, ((uint64_t)NTASI_AOP_AFK_OPC_GET_BUF << 48) |
+                                               0x00200000ull,
+                                      &ev) == NTASI_AOP_OK);
+    check(ev.action == NTASI_AOP_ACT_ALLOC_BUFFER);
+
+    /* (c) 0xa0 (INIT_ACK) -> 0x89 (GET_BUF) directly */
+    ntasi_aop_afk_endpoint_init(&ep, 0x22);
+    check(ntasi_aop_afk_endpoint_recv(&ep, ntasi_aop_afk_msg_init_ack(), &ev) ==
+          NTASI_AOP_OK);
+    check(ntasi_aop_afk_endpoint_recv(&ep, ((uint64_t)NTASI_AOP_AFK_OPC_GET_BUF << 48) |
+                                               0x00200000ull,
+                                      &ev) == NTASI_AOP_OK);
+    check(ev.action == NTASI_AOP_ACT_ALLOC_BUFFER);
+    check(ep.state == NTASI_AOP_EP_RINGS);
+
+    /* (d) 0xa0 rejected after NTASI_AOP_EP_RINGS */
+    check(ntasi_aop_afk_endpoint_recv(&ep, ntasi_aop_afk_msg_init_ack(), &ev) ==
+          NTASI_AOP_ERR_MISMATCH);
+    check(ep.state == NTASI_AOP_EP_FAILED);
+}
+
 int main(void)
 {
     test_doorbells();
@@ -349,6 +400,7 @@ int main(void)
     test_tx_plan();
     test_qe_header();
     test_endpoint_handshake();
+    test_endpoint_init_ack_orders();
     test_endpoint_ring_order_independence();
     test_call_table();
 

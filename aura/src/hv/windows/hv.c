@@ -1640,7 +1640,6 @@ static void hv_t8103_prepare_board(bool standalone)
 #define J316S_XHCI_SIZE       0x10000ULL
 #define J316S_AOP_ASC         0x293400000ULL
 #define J316S_AOP_DART0       0x293808000ULL
-#define J316S_AOP_DART1       0x29380c000ULL
 #define J316S_NWH2_MAGIC      0x3248574eU /* "NWH2" */
 #define J316S_SMC_GP0D        0x67503064U /* "gP0d" BCM4387 rail */
 #define J316S_SMC_GP1A        0x67503161U /* "gP1a" GL9755 rail */
@@ -2053,9 +2052,7 @@ static void hv_j316s_alias_xhci(const char *adt_path, u64 expected_pa, u64 alias
 static void hv_j316s_prepare_aop_dart(void)
 {
     int path[8];
-    u64 aop_asc = 0, dart0 = 0, dart1 = 0;
-    u64 banks[2];
-    int bank_count = 0;
+    u64 aop_asc = 0, dart0 = 0;
 
     if (adt_path_offset_trace(adt, "/arm-io/aop", path) <= 0 ||
         adt_get_reg(adt, path, "reg", 0, &aop_asc, NULL) != 0 || aop_asc != J316S_AOP_ASC) {
@@ -2069,46 +2066,47 @@ static void hv_j316s_prepare_aop_dart(void)
                (unsigned long)dart0);
         return;
     }
-    banks[bank_count++] = dart0;
-    if (adt_get_reg(adt, path, "reg", 1, &dart1, NULL) == 0 && dart1 == J316S_AOP_DART1)
-        banks[bank_count++] = dart1;
 
     u32 cpu_ctl = read32(aop_asc + 0x44);
-    for (int i = 0; i < bank_count; i++) {
-        u64 base = banks[i];
-        u32 params2 = read32(base + 0x04);
-        u32 cfg = read32(base + 0x60);
-        u32 stren = read32(base + 0xfc);
-        u32 tcr0 = read32(base + 0x100);
-        u32 tcr7 = read32(base + 0x11c);
+    u32 params2 = read32(dart0 + 0x04);
+    u32 cfg = read32(dart0 + 0x60);
+    u32 stren = read32(dart0 + 0xfc);
+    u32 tcr0 = read32(dart0 + 0x100);
+    u32 tcr7 = read32(dart0 + 0x11c);
 
-        printf("HV: J316s standalone: dart-aop[%d] cpu_ctl=0x%x params2=0x%x cfg=0x%x stren=0x%x tcr0=0x%x tcr7=0x%x\n",
-               i, cpu_ctl, params2, cfg, stren, tcr0, tcr7);
+    printf("HV: J316s standalone: dart-aop cpu_ctl=0x%x params2=0x%x cfg=0x%x stren=0x%x tcr0=0x%x tcr7=0x%x\n",
+           cpu_ctl, params2, cfg, stren, tcr0, tcr7);
 
-        if ((cfg & BIT(15)) != 0 || (params2 & BIT(0)) == 0) {
-            printf("HV: J316s standalone: dart-aop[%d] locked or no bypass; leaving unchanged\n", i);
-            continue;
-        }
+    if ((cfg & BIT(15)) != 0 || (params2 & BIT(0)) == 0) {
+        printf("HV: J316s standalone: dart-aop locked or no bypass; leaving unchanged\n");
+        return;
+    }
 
-        u32 sid_mask = 0;
-        /* Never yank a live running AOP out of translation. */
-        if (!(cpu_ctl & BIT(4)) || !(tcr0 & BIT(7))) {
-            write32(base + 0x100, BIT(8) | BIT(12));
-            sid_mask |= BIT(0);
-        }
-        if (!(tcr7 & BIT(7))) {
-            write32(base + 0x11c, BIT(8) | BIT(12));
-            sid_mask |= BIT(7);
-        }
-        if (sid_mask != 0) {
-            set32(base + 0xfc, sid_mask);
-            write32(base + 0x34, sid_mask);
-            write32(base + 0x20, BIT(20));
-            (void)poll32(base + 0x20, BIT(2), 0, 5000);
-            sysop("dsb sy");
-            printf("HV: J316s standalone: dart-aop[%d] bypass mask=0x%x -> stren=0x%x tcr0=0x%x tcr7=0x%x\n",
-                   i, sid_mask, read32(base + 0xfc), read32(base + 0x100), read32(base + 0x11c));
-        }
+    /* Never yank a live running AOP out of translation. */
+    bool aop_halted = (cpu_ctl & BIT(4)) == 0;
+    u32 sid_mask = 0;
+
+    if (aop_halted || !(tcr0 & BIT(7))) {
+        for (int j = 0; j < 4; j++)
+            write32(dart0 + 0x200 + 0 * 0x10 + j * 4, 0);
+        write32(dart0 + 0x100, BIT(8) | BIT(12));
+        sid_mask |= BIT(0);
+    }
+    if (aop_halted || !(tcr7 & BIT(7))) {
+        for (int j = 0; j < 4; j++)
+            write32(dart0 + 0x200 + 7 * 0x10 + j * 4, 0);
+        write32(dart0 + 0x11c, BIT(8) | BIT(12));
+        sid_mask |= BIT(7);
+    }
+    if (sid_mask != 0) {
+        set32(dart0 + 0xfc, sid_mask);
+        sysop("dsb sy");
+        write32(dart0 + 0x34, sid_mask);
+        write32(dart0 + 0x20, BIT(20));
+        (void)poll32(dart0 + 0x20, BIT(2), 0, 5000);
+        sysop("dsb sy");
+        printf("HV: J316s standalone: dart-aop bypass mask=0x%x -> stren=0x%x tcr0=0x%x tcr7=0x%x\n",
+               sid_mask, read32(dart0 + 0xfc), read32(dart0 + 0x100), read32(dart0 + 0x11c));
     }
 }
 

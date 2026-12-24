@@ -109,10 +109,14 @@
  * an unbounded loop: a coprocessor that never answers must fail the start, not
  * hang the PnP thread.
  */
-#define NTASI_AOP_MAILBOX_POLL_LIMIT   200000u /* 200 ms of 1 us stalls */
-#define NTASI_AOP_HANDSHAKE_POLL_LIMIT 500000u /* 500 ms for AFK bring-up */
-#define NTASI_AOP_CALL_POLL_LIMIT      200000u /* 200 ms per EPIC call */
+#define NTASI_AOP_MAILBOX_POLL_LIMIT   1000000u /* 1000 ms (yields at PASSIVE) */
+#define NTASI_AOP_HANDSHAKE_POLL_LIMIT 500000u  /* 500 ms for AFK bring-up */
+#define NTASI_AOP_CALL_POLL_LIMIT      200000u  /* 200 ms per EPIC call */
 #define NTASI_AOP_POLL_STALL_US        1u
+
+/* RTKit system endpoint buffers (crashlog, syslog, ioreport, oslog). */
+#define NTASI_AOP_RTKIT_SYSBUF_COUNT   4u
+#define NTASI_AOP_RTKIT_SYSBUF_MAX     (4u * 1024u * 1024u)
 
 /* Capture ring poll cadence.  A 10 ms period at 48 kHz wants ~2 ms ticks. */
 #define NTASI_AOP_CAPTURE_POLL_MS 2u
@@ -127,17 +131,23 @@
  * allocates exactly what the message asks for and the observed sizes are a few
  * KiB.
  */
-#define NTASI_AOP_AFK_BUFFER_MAX (64u * 1024u)
+#define NTASI_AOP_AFK_BUFFER_MAX  (1024u * 1024u)
+#define NTASI_AOP_EPIC_MSG_MAX    (64u * 1024u)
+#define NTASI_AOP_AFK_DEBUG_WORDS 16u
 
-/* Default capture geometry: 10 ms periods, four of them. */
-#define NTASI_AOP_DEFAULT_PERIOD_BYTES 5760u /* 480 frames x 12 bytes */
-#define NTASI_AOP_DEFAULT_PERIODS      4u
+/* Default capture geometry: 20 ms periods, eight of them (160 ms ring,
+ * 80 ms across the 4-slot ADMAC FIFO). */
+#define NTASI_AOP_DEFAULT_PERIOD_BYTES 11520u /* 960 frames x 12 bytes */
+#define NTASI_AOP_DEFAULT_PERIODS      8u
 
 typedef struct _NTASI_AOP_SHARED_BUFFER {
+    PVOID     RawVirtual;
+    ULONG     RawLength;
     PVOID     Virtual;
     PHYSICAL_ADDRESS Physical;
     ULONGLONG DeviceAddress; /* what the coprocessor is told */
     ULONG     Length;
+    MEMORY_CACHING_TYPE CacheType;
 } NTASI_AOP_SHARED_BUFFER, *PNTASI_AOP_SHARED_BUFFER;
 
 typedef struct _NTASI_AOP_AFK_ENDPOINT_STATE {
@@ -172,27 +182,39 @@ typedef struct _NTASI_AOP_ADAPTER {
     struct ntasi_aop_boot_plan  BootPlan;
 
     /* AFK / EPIC */
-    NTASI_AOP_AFK_ENDPOINT_STATE Endpoints[NTASI_AOP_AFK_EP_COUNT];
+    NTASI_AOP_SHARED_BUFFER       SysBuffers[NTASI_AOP_RTKIT_SYSBUF_COUNT];
+    BOOLEAN                       CrashlogReady;
+    NTASI_AOP_AFK_ENDPOINT_STATE  Endpoints[NTASI_AOP_AFK_EP_COUNT];
     struct ntasi_aop_call_table  Calls;
     UCHAR   AudioEndpoint;
+    UCHAR   AudioEpicSubVersion;
     ULONG   AudioChannel;
     BOOLEAN AudioServiceFound;
     BOOLEAN AudioAttached;
     BOOLEAN AudioConfigured;
+    ULONG   AfkDebug[NTASI_AOP_AFK_DEBUG_WORDS];
 
     /* PDM parameters */
     struct ntasi_aop_pdm_params Pdm;
     BOOLEAN PdmFromAcpi;
+    BOOLEAN PdmFromAdt;
     BOOLEAN PdmValidated;
+    ULONG   T6000AdtChipId;
+    ULONG   T6000AdtFlags;
+    ULONG   T6000AdmacSid;
 
     /* Capture */
     struct ntasi_aop_capture_plan Plan;
     NTASI_AOP_SHARED_BUFFER       Ring;
+    NTASI_AOP_SHARED_BUFFER       DartTables;
+    BOOLEAN  T6000AdmacDartInstalled;
     BOOLEAN  CaptureAvailable;
     BOOLEAN  CaptureRunning;
     ULONGLONG Submitted;      /* running byte position modulo 2 * ring_bytes */
+    ULONGLONG Reclaimed;      /* running completed byte pos modulo 2 * ring_bytes */
     ULONGLONG PacketsCompleted;
     ULONG     LastPeriodIndex;
+    ULONG     MicGainShift;
 
     WDFTIMER    CaptureTimer;
     WDFSPINLOCK HwLock;
@@ -203,8 +225,17 @@ typedef struct _NTASI_AOP_ADAPTER {
     ACXPIN     CapturePin;
     ACXPIN     BridgePin;
     ACXSTREAM  Stream;
+    PUCHAR     StreamPacketBuffer;
     ULONG      StreamPacketCount;
     ULONG      StreamPacketSize;
+    ULONG      StreamChannels;
+    ULONG      StreamBitsPerSample;
+    ULONG      StreamFrameBytes;
+    BOOLEAN    StreamIsFloat;
+    ULONG      StreamByteOffset;
+    ULONGLONG  StreamFramesTransferred;
+    ULONGLONG  StreamLastPacketQpc;
+    ULONG      CaptureReadPos;
 
     BOOLEAN HardwareReady;
     BOOLEAN HibernateExit; /* the last D0 exit went into hibernation */

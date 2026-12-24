@@ -11,14 +11,14 @@
 - 机型：`MacBookPro18,1`，板号 `J316s`，SoC `T6000`（10 核，`G13S`），16 GiB 内存
 - 屏幕：`3456x2234 @ 120 Hz`
 - 无线：`BCM4387` Wi-Fi（`14e4:4433`）与蓝牙（`14e4:5f71`）
-- 音频：`MCA0`（`ACPI\NTAS0080`），6 颗 `TAS2764`（`SN012776`）扬声器功放，`CS42L84` 3.5 mm 耳机编解码器
+- 音频：`MCA0`（`ACPI\NTAS0080`），6 颗 `TAS2764`（`SN012776`）扬声器功放，`CS42L84` 3.5 mm 耳机编解码器，`AOPA`（`ACPI\NTAS0081`）三麦 PDM 阵列
 - 读卡器：Genesys Logic `GL9755` SDXC（`17a0:9755`），接在 `apcie` port 1
 - 指纹：`ACPI\NTAS00B0`，T6000 冷启 SEP / Sepos13 / Mesa R3（`0x3352`）
 - 实测系统：Windows 11 Pro ARM64（`26300.9457`，zh-CN），`testsigning = Yes`
 
 ## 目录说明
 
-- `Glass/`（上游基线 `aurora-silicon/Glass@a5461e1`）：`AppleDisplay`（`Glass#117`）、`AppleBcmWifi` 0.151.0.2、`AppleBcmBluetooth` 0.36.0.0、`AppleMcaAudio` 0.4.8.0、`AppleMesaBio` 0.2.0.5、`AppleSdHost` 0.53.0.0、`AppleAic` / `AicHal` T6000 PCIe MSI bank `[1581, 1613)`、`AppleAopAudio`（T6000 在途未验通）、`AppleCpuFreqPep` T6000 温度键、`AppleSmcSensors` 1.0.7.1、Triton UMD 渲染修复、`AppleSpi3Diag` 单次中断 8 报告、`targets/j316s/`。
+- `Glass/`（上游基线 `aurora-silicon/Glass@a5461e1`）：`AppleDisplay`（`Glass#117`）、`AppleBcmWifi` 0.151.0.2、`AppleBcmBluetooth` 0.36.0.0、`AppleMcaAudio` 0.4.8.0、`AppleMesaBio` 0.2.0.5、`AppleSdHost` 0.53.0.0、`AppleAic` / `AicHal` T6000 PCIe MSI bank `[1581, 1613)`、`AppleAopAudio` 0.1.357.43、`AppleCpuFreqPep` T6000 温度键、`AppleSmcSensors` 1.0.7.1、Triton UMD 渲染修复、`AppleSpi3Diag` 单次中断 8 报告、`targets/j316s/`。
 - `aura/`（上游基线 `aurora-silicon/aura@533c66e`）：`aura#965`/`#966`/`#777`、独立 `winmu` 全非 TZ RAM 读写映射、`AGBP`+`AGG1` GPU 移交、`BCM4387` PCIe port 0 + `NWH2` v2 DART、`GL9755` PCIe port 1 初始化（`dart-apcie1` SID 1 MSI doorbell 映射 `0xffffc000`）、`USB-DRD0`/`1`/`2` 映射、`dart-aop` 预处理、60 fps shadow tick、T6000/J316s Touch ID SEP 移交与 `XARTWIN1` 原生写窗口（`WINDOWS_TOUCHID=1`）。
 - `mu/`（上游基线 `aurora-silicon/mu@9b0a3b7`）：`mu#52`/`#53`、`T600XFamilyPkg/AcpiTables/Cpus.asl` `_LPI` 空闲状态、`j316s-full-audio` 配置发布 `MCA0`（`NTAS0080`）、`XHC0`/`XHC1`、`AOPA`（`NTAS0081`）、门控 `MESA`（`NTAS00B0`，`NTASI_ENABLE_TOUCHID`），以及 `.github/workflows/build-mu-j316s.yml`。执行 **git submodule update --init --recursive** 拉取 `mu/` 下的微软 Mu 子模块。
 - [acpi/J316MCA.asl](acpi/J316MCA.asl)：`MCA0`（`NTAS0080`）独立 SSDT，与 `NtasiMediaJ316s.h` 的 9 个 MMIO 窗口对应。
@@ -42,6 +42,7 @@
 - 音频：`AppleMcaAudio` **0.4.8.0**（`oem42.inf`），同时支持内置 6 扬声器与 3.5 mm 耳机口（`CS42L84` 挂在 `i2c2 @ 0x4B`，Cluster 2 `TXA` / ADMAC ch 8，`ACXJACK` 插入检测 `JackPlugStatus=0x0F`、`JackHeadsetType=1`，硬件音量与静音可用）。
   - 6 扬声器在内核内做 48 kHz 纯定点二分频（45 Hz BW4 次声波高通 + 1 kHz LR4 分频）、最多 63 抽头 Q1.31 FIR 与峰值/冲程限幅，`TAS2764` `TDM_CFG4=0x12`（`SenseUseRxb=0`，`SeenLiveMask=0x3F`）。
   - 运行 `SpeakerGuardJ316s`（`speakerguardd-j316s.exe`，默认 `-6.0 dB`、`DvcFloorRaw=12`，250 ms 租约每 100 ms 续期）实测：150 Hz 下低音 `1288..1303 mV / 567..583 mW`、高音 `7..8 mV / 1 mW`；3 kHz 下低音 `14..15 mV / 0 mW`、高音 `1253..1254 mV / 526..534 mW`；`Fault=0x00`、`Tripped=0`、`Underruns=0`。停止服务后 500 ms 内回落到 `-20.0 dB`（`DvcFloorRaw=40`）。
+- 内置麦克风：`AppleAopAudio` **0.1.357.43**（`oem55.inf`，`ACPI\NTAS0081\0`）已打通 3 声道 48 kHz float32 PDM 阵列录音。驱动从 Aura EL2 ADT（`0x5300000000`）读取 J316s PDM 参数与 ADMAC SID 7，将 `dart-aop` SID 7 配置为 `TCR=0x1080`（`TRANSLATE_ENABLE | BYPASS_DAPF`）绕开未初始化的 DAPF（`0x29380C000`），并做纯整数 `+30.1 dB` 数字增益（`MicGainShift=5`，`clip=0`）。桌面实测录音清晰可用（`SHARED_METER_PK=-32.4 dBFS`，环境底噪 `-46.6..-46.3 dBFS`，`OVR=0`，`ALL_NON_OK_PRESENT=NONE`）。
 - CPU 调频、传感器、电源与睡眠：`AppleCpuFreqPep` 读取 T6000 die 与 4 颗 skin SMC 温度键（`die=59.7C skin=31.0C`，`2064/3228/3228 MHz`，`throttles=0`，`fail=0`）；`AppleSmcSensors` 1.0.7.1 解析 8 字节 `ioft` 与 J316s GPU 温度；`AppleSepAttest` 1.0.0.0 与 `ApplePmp` 1.0.9.0 正常加载（`NON_OK_DEVICES_COUNT=0`）。`_LPI` 深度空闲（`T600XFamilyPkg/AcpiTables/Cpus.asl`，FFixedHW PSCI 1.1 `WFI` + `CorePowerDown`）已生效：10 核均上报 `IdleStateCount=2`、`IdleImplementation=3`，2 秒采样 `_Total C1 d=4199`、`C2 d=10192`，约 98% 空闲时间在 `C2`。Stage 2 开启 `winsleep=1` 后 `ACPI\PNP0D80\1` 正常、`powercfg /a` 显示待机（S0 低电量待机）网络已连接，实测睡眠唤醒可用。
 - 键盘背光与电池：`AppleKbdBacklight` 可点亮（`DefaultBrightness=160`，`IdleOffSeconds=0`）；`AppleSmcBattery` **0.5.2.0** 在任务栏托盘正常显示电量与充电状态。
 - Touch ID：`AppleMesaBio` **0.2.0.5**（`oem36.inf`）配合 `aura`（`WINDOWS_TOUCHID=1`）和 `mu`（`NTASI_ENABLE_TOUCHID=1`）。实测 Windows Hello 录入、首次秒解、连续 3 次错手指拒识（3 次共 `1.64 s`，间隔 `1.26 s`、`0.38 s`）后换正确手指立刻解锁（`+1.18 s`），以及冷重启持久化（`DiagKsStep=69`、`DiagEnrolledCount=1`、`DiagXartRefusals=0`），状态存于 `C:\Windows\ServiceState\AppleMesaBio\`；macOS 启动与 Touch ID 均保持正常。
@@ -63,6 +64,8 @@
 
 J316s 上的 `AppleSdHost` 需在 `HKLM\SYSTEM\CurrentControlSet\Services\AppleSdHost\Parameters` 下设置 `NtasiSdHostDartMode=2`（`DWORD`）强制走 50 MHz PIO 模式。
 
+T6000 上的 `AppleAopAudio` 可在 `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0081\0\Device Parameters` 下设置可选 `DWORD` `MicGainShift`（`0..6`，默认 `5` 即 `+30.1 dB`，每档 6.02 dB）调整数字前级增益。
+
 Touch ID 开关默认关闭，需在 `aura/` 与 `mu/` 两边配对开启：
 
 - `aura/`：构建时传 `WINDOWS_TOUCHID=1`（或给 [tools/build-and-deploy-stage2.sh](tools/build-and-deploy-stage2.sh) 加 `--touchid`）。
@@ -73,6 +76,7 @@ Touch ID 开关默认关闭，需在 `aura/` 与 `mu/` 两边配对开启：
 
 ```sh
 sh Glass/drivers/AppleMcaAudio/tests/run-host-tests.sh
+sh Glass/drivers/AppleAopAudio/tests/run-host-tests.sh
 sh Glass/drivers/AppleCpuFreq/tests/run-host-tests.sh
 sh Glass/drivers/AppleSdHost/tests/run-host-tests.sh
 sh Glass/drivers/AppleBcmBluetooth/tests/run-host-tests.sh
@@ -88,7 +92,7 @@ sh Glass/drivers/AppleMesaBio/tests/run-host-tests.sh
 - 长按电源键 10 秒强制断电后，偶发 Touch ID 传感器 SPI 初始化失败（`DiagSensorRc=-8`），正常重启一次即可恢复，已录入指纹不受影响。
 - `AppleAgxWddm` **0.1.960.6** 早期出现过一次 `BugCheck 0x00000119`（`VIDEO_SCHEDULER_INTERNAL_ERROR`，`0x2`，`0xC000000D`），原因未定位。
 - 左侧两个 USB-C 口（`XHC0`/`XHC1`，已在 `a65bdad` 推送，实体设备插拔未验通）：`ACPI\PNP0D15\{0,1}`（IRQ `36`/`37`、MMIO `0x60010000`/`0x60020000`）与 `ROOT_HUB30` 枚举 `OK`，但 `NTASI_USB3_PIPE_SWITCH_PORT_MASK` 仍是 `0x4`（只切通右侧口），需改为 `0x7` 后才能测通左侧实体设备。
-- 内置 PDM 麦克风（`AOPA` / `ACPI\NTAS0081` / `AppleAopAudio`，已在 `a65bdad` 推送，未验通）：已确认 SRAM `0x293C00000`（`BootargsPlausible=1`），随后连续遇到四个问题：（1）`a65bdad` 中 `hv_j316s_prepare_aop_dart()` 漏切 `dart-aop` SID 7 bypass（保持 `0x80` translate），并误把 DAPF `0x29380C000` 当第二 bank；（2）双流进入 bypass（`0x1100`、`DataPathState=1`）后，RTKit 因系统端点缓冲应答位掩码写反（`~NTASI_RTKIT_MGMT_TYPE_MASK`）超时（`0xC00000B5`、`I2A=0x24401`、`A2I=0x408c01`）；（3）热重启不复位 AOP `CPU_RUN=1`；（4）触发 AOP 启动的轮次伴随 `AppleBcmWifi` 在 `WifiDeviceInitialize` 报 `0xC0000001`（`pnputil /restart-device` 可恢复），且本地未推送的 `KeDelayExecutionThread` 轮询改动（**0.1.356.426**）受 Windows 15.625 ms 时钟滴答影响把启动超时放大到约 2~3 分钟。
+- AOP 已在运行时（`CPU_RUN=1`）热更新 `AppleAopAudio` 会导致录音端点停留在 `State=4`，更换驱动版本后需要冷重启生效；当前直接将放大后的 3 声道流交给 Windows 默认音频管线，尚未实现三麦波束成形与专用降噪 APO。
 - 摄像头（`ISP`）、`ANE`、`AVD`/`AVE` 以及外接显示（HDMI / USB-C DP Alt-Mode）尚未接入。
 - 所有自编译驱动需要 `bcdedit /set testsigning on` 与自签名 catalog，反作弊和部分 DRM 会拒绝测试签名。
 - `aura/` Stage 2 使用 `FILE_LIMIT=0x200000`，高于默认 `0x120000` 断言。

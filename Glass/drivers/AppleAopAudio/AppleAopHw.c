@@ -11,6 +11,8 @@
  */
 
 #include "AppleAopAudio.h"
+#include "AppleAopT8152Core.h"
+#include "../../common/adt/AppleAdtCore.h"
 
 /* After AppleAopAudio.h: acpiioct.h is written against ntddk.h's typedefs and
  * does not include it itself. */
@@ -263,6 +265,8 @@ done:
  * (AppleRtkitCore.c) and the transport (AppleAscCore.c) are reused unchanged.
  */
 
+#define NTASI_AOP_MGMT_PING        3u
+#define NTASI_AOP_MGMT_PONG        4u
 #define NTASI_AOP_MGMT_START_EP    5u
 #define NTASI_AOP_MGMT_SET_IOP_PWR 6u
 #define NTASI_AOP_MGMT_IOP_PWR_ACK 7u
@@ -274,6 +278,48 @@ done:
 
 #define NTASI_AOP_PWR_STATE_ON   0x20u
 #define NTASI_AOP_PWR_STATE_INIT 0x220u
+
+#define NTASI_AOP_RTKIT_MSG_BUF_REQ  1u
+#define NTASI_AOP_RTKIT_BUF_SZ_SHIFT 44u
+#define NTASI_AOP_RTKIT_BUF_SZ_MASK  0xffull
+#define NTASI_AOP_RTKIT_BUF_IOVA_MASK 0xfffffffffffull
+
+#define NTASI_AOP_SYSLOG_LOG         5u
+#define NTASI_AOP_SYSLOG_INIT        8u
+#define NTASI_AOP_IOREPORT_ACK8      8u
+#define NTASI_AOP_IOREPORT_ACKC      0xcu
+
+#define NTASI_AOP_OSLOG_TYPE_SHIFT   56u
+#define NTASI_AOP_OSLOG_TYPE_BUF_REQ 1u
+#define NTASI_AOP_OSLOG_TYPE_LOG     2u
+#define NTASI_AOP_OSLOG_SIZE_SHIFT   36u
+#define NTASI_AOP_OSLOG_SIZE_MASK    0xfffffull
+#define NTASI_AOP_OSLOG_IOVA_MASK    0xfffffffffull
+#define NTASI_AOP_OSLOG_RESERVED_MASK 0x00ffffff00000000ull
+
+#define NTASI_AOP_SYSBUF_CRASHLOG    0u
+#define NTASI_AOP_SYSBUF_SYSLOG      1u
+#define NTASI_AOP_SYSBUF_IOREPORT    2u
+#define NTASI_AOP_SYSBUF_OSLOG       3u
+
+static NTSTATUS AppleAopAllocateSharedWithCache(ULONG Length,
+                                                MEMORY_CACHING_TYPE CacheType,
+                                                PNTASI_AOP_SHARED_BUFFER Buffer);
+static NTSTATUS AppleAopAllocateShared(ULONG Length, PNTASI_AOP_SHARED_BUFFER Buffer);
+
+static VOID AppleAopPollYield(ULONG *Polls, ULONG FastLimit)
+{
+    if (*Polls >= FastLimit && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        LARGE_INTEGER interval;
+
+        interval.QuadPart = -10000LL; /* 1 ms relative */
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        *Polls += 1000u;
+    } else {
+        KeStallExecutionProcessor(NTASI_AOP_POLL_STALL_US);
+        *Polls += 1u;
+    }
+}
 
 typedef struct _NTASI_AOP_INBOUND {
     struct ntasi_asc_message Message;
@@ -291,55 +337,161 @@ static NTSTATUS AppleAopSend(PNTASI_AOP_ADAPTER Adapter, UCHAR Endpoint, ULONGLO
     return STATUS_SUCCESS;
 }
 
-/*
- * Receive one message, waiting at most `PollLimit` microseconds.  System
- * endpoints other than management are answered inline with the minimum the
- * coprocessor needs to keep going, because RTKit refuses to boot when syslog /
- * ioreport / crashlog are not started, and those endpoints then ask for
- * buffers.  This driver has no DART mapping to hand them, so it answers every
- * buffer request with a zero DVA, which is what m1n1 does when it does not
- * want the log: the coprocessor treats it as "no buffer" and moves on.
- */
+static ULONG AppleAopRemainingUs(ULONGLONG Deadline)
+{
+    ULONGLONG now = KeQueryInterruptTime();
+    ULONGLONG remainUs;
+
+    if (now >= Deadline)
+        return 0;
+    remainUs = (Deadline - now + 9ull) / 10ull;
+    return (remainUs > 0xffffffffull) ? 0xffffffffu : (ULONG)remainUs;
+}
+
 static NTSTATUS AppleAopReceive(PNTASI_AOP_ADAPTER Adapter, ULONG PollLimit,
                                 NTASI_AOP_INBOUND *Out)
 {
-    ULONG polls;
+    ULONGLONG deadline;
+    ULONG polls = 0;
 
     Out->Valid = FALSE;
-    for (polls = 0; polls < PollLimit; polls++) {
+    if (PollLimit <= 1u) {
         int rc = ntasi_asc_receive(&Adapter->Asc, &Out->Message);
 
         if (rc == NTASI_ASC_OK) {
             Out->Valid = TRUE;
-            /*
-             * THE ONLY SETTER FOR RtkitCrashed.  Every inbound message in this
-             * driver passes through here, so this is the one place that sees a
-             * crashlog frame regardless of which handshake step was waiting.
-             *
-             * The endpoint is started unconditionally during boot (the
-             * `required[]` list below), and RTKit only ever sends on it after
-             * the coprocessor has taken a fatal fault -- so traffic arriving
-             * here IS the crash report.  We do not decode the payload; the
-             * driver has no DART mapping to hand it a log buffer and the fact
-             * of the crash is the diagnostic.
-             *
-             * Before this existed the field was declared, decoded and printed,
-             * and never written by any code path -- so it could only ever read
-             * 0, which the decoder rendered as "RTKit did not crash".  That is
-             * a register reading a plausible value nobody wrote.  The RTKIT_CRASH
-             * sampled bit is set on every pass so a clear bit now means "no
-             * message was ever received", not "no crash".
-             */
             Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_RTKIT_CRASH;
-            if (Out->Message.endpoint == NTASI_RTKIT_EP_CRASHLOG)
-                Adapter->Telemetry.RtkitCrashed = 1;
+            return STATUS_SUCCESS;
+        }
+        return (rc == NTASI_ASC_NO_MESSAGE) ? STATUS_IO_TIMEOUT : STATUS_IO_DEVICE_ERROR;
+    }
+
+    deadline = KeQueryInterruptTime() + (ULONGLONG)PollLimit * 10ull;
+    for (;;) {
+        int rc = ntasi_asc_receive(&Adapter->Asc, &Out->Message);
+
+        if (rc == NTASI_ASC_OK) {
+            Out->Valid = TRUE;
+            Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_RTKIT_CRASH;
             return STATUS_SUCCESS;
         }
         if (rc != NTASI_ASC_NO_MESSAGE)
             return STATUS_IO_DEVICE_ERROR;
-        KeStallExecutionProcessor(NTASI_AOP_POLL_STALL_US);
+        if (KeQueryInterruptTime() >= deadline)
+            break;
+        AppleAopPollYield(&polls, 200u);
     }
     return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS AppleAopReplySysBuffer(PNTASI_AOP_ADAPTER Adapter, UCHAR Endpoint,
+                                       ULONG Slot, ULONGLONG Payload)
+{
+    ULONG pages4k = (ULONG)((Payload >> NTASI_AOP_RTKIT_BUF_SZ_SHIFT) &
+                            NTASI_AOP_RTKIT_BUF_SZ_MASK);
+    ULONGLONG addr = Payload & NTASI_AOP_RTKIT_BUF_IOVA_MASK;
+    ULONG rawLen;
+    ULONG allocLen;
+    ULONGLONG reply;
+    NTSTATUS status;
+
+    if (addr != 0)
+        return STATUS_SUCCESS; /* SRAM pre-allocated by IOP: no reply */
+
+    rawLen = pages4k * 4096u;
+    allocLen = (rawLen + 16383u) & ~16383u;
+    if (allocLen == 0 || allocLen > NTASI_AOP_RTKIT_SYSBUF_MAX)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    if (Adapter->SysBuffers[Slot].Virtual != NULL)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+
+    status = AppleAopAllocateShared(allocLen, &Adapter->SysBuffers[Slot]);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    KeMemoryBarrier();
+    reply = ((ULONGLONG)NTASI_AOP_RTKIT_MSG_BUF_REQ << NTASI_RTKIT_MGMT_TYPE_SHIFT) |
+            ((ULONGLONG)pages4k << NTASI_AOP_RTKIT_BUF_SZ_SHIFT) |
+            (Adapter->SysBuffers[Slot].DeviceAddress & NTASI_AOP_RTKIT_BUF_IOVA_MASK);
+    return AppleAopSend(Adapter, Endpoint, reply);
+}
+
+static NTSTATUS AppleAopHandleSystemMessage(PNTASI_AOP_ADAPTER Adapter,
+                                            const NTASI_AOP_INBOUND *Inbound)
+{
+    UCHAR ep = (UCHAR)Inbound->Message.endpoint;
+    ULONGLONG payload = Inbound->Message.payload;
+    UCHAR msgType = ntasi_rtkit_mgmt_type(payload);
+
+    switch (ep) {
+    case NTASI_RTKIT_EP_CRASHLOG:
+        if (!Adapter->CrashlogReady && msgType == NTASI_AOP_RTKIT_MSG_BUF_REQ) {
+            Adapter->CrashlogReady = TRUE;
+            return AppleAopReplySysBuffer(Adapter, ep, NTASI_AOP_SYSBUF_CRASHLOG, payload);
+        }
+        Adapter->Telemetry.RtkitCrashed = 1;
+        Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_RTKIT_CRASH;
+        return STATUS_DEVICE_HARDWARE_ERROR;
+
+    case NTASI_RTKIT_EP_SYSLOG:
+        if (msgType == NTASI_AOP_RTKIT_MSG_BUF_REQ)
+            return AppleAopReplySysBuffer(Adapter, ep, NTASI_AOP_SYSBUF_SYSLOG, payload);
+        if (msgType == NTASI_AOP_SYSLOG_LOG)
+            return AppleAopSend(Adapter, ep, payload);
+        return STATUS_SUCCESS;
+
+    case NTASI_RTKIT_EP_IOREPORT:
+        if (msgType == NTASI_AOP_RTKIT_MSG_BUF_REQ)
+            return AppleAopReplySysBuffer(Adapter, ep, NTASI_AOP_SYSBUF_IOREPORT, payload);
+        if (msgType == NTASI_AOP_IOREPORT_ACK8 || msgType == NTASI_AOP_IOREPORT_ACKC)
+            return AppleAopSend(Adapter, ep, payload);
+        return STATUS_SUCCESS;
+
+    case NTASI_RTKIT_EP_OSLOG: {
+        ULONG oslogType = (ULONG)(payload >> NTASI_AOP_OSLOG_TYPE_SHIFT);
+
+        if (oslogType == NTASI_AOP_OSLOG_TYPE_BUF_REQ) {
+            ULONG sz = (ULONG)((payload >> NTASI_AOP_OSLOG_SIZE_SHIFT) &
+                               NTASI_AOP_OSLOG_SIZE_MASK);
+            ULONGLONG addr = (payload & NTASI_AOP_OSLOG_IOVA_MASK) << 12;
+            ULONG allocLen;
+            ULONGLONG reply;
+            NTSTATUS status;
+
+            if (addr != 0)
+                return STATUS_SUCCESS;
+            if (sz == 0)
+                return STATUS_DEVICE_PROTOCOL_ERROR;
+            allocLen = (sz + 16383u) & ~16383u;
+            if (allocLen == 0 || allocLen > NTASI_AOP_RTKIT_SYSBUF_MAX)
+                return STATUS_DEVICE_PROTOCOL_ERROR;
+            if (Adapter->SysBuffers[NTASI_AOP_SYSBUF_OSLOG].Virtual != NULL)
+                return STATUS_DEVICE_PROTOCOL_ERROR;
+
+            status = AppleAopAllocateShared(allocLen,
+                                            &Adapter->SysBuffers[NTASI_AOP_SYSBUF_OSLOG]);
+            if (!NT_SUCCESS(status))
+                return status;
+
+            KeMemoryBarrier();
+            reply = ((ULONGLONG)NTASI_AOP_OSLOG_TYPE_BUF_REQ << NTASI_AOP_OSLOG_TYPE_SHIFT) |
+                    ((ULONGLONG)sz << NTASI_AOP_OSLOG_SIZE_SHIFT) |
+                    ((Adapter->SysBuffers[NTASI_AOP_SYSBUF_OSLOG].DeviceAddress >> 12) &
+                     NTASI_AOP_OSLOG_IOVA_MASK);
+            return AppleAopSend(Adapter, ep, reply);
+        }
+        if (oslogType == NTASI_AOP_OSLOG_TYPE_LOG &&
+            (payload & NTASI_AOP_OSLOG_RESERVED_MASK) == 0)
+            return AppleAopSend(Adapter, ep, payload);
+        return STATUS_SUCCESS;
+    }
+
+    default:
+        if (msgType == NTASI_AOP_RTKIT_MSG_BUF_REQ &&
+            (payload & NTASI_AOP_RTKIT_BUF_IOVA_MASK) == 0)
+            return AppleAopSend(Adapter, ep, payload & NTASI_RTKIT_MGMT_TYPE_MASK);
+        return STATUS_SUCCESS;
+    }
 }
 
 static ULONGLONG AppleAopMgmt(UCHAR Type, ULONGLONG Base)
@@ -448,21 +600,25 @@ static NTSTATUS AppleAopRtkitBoot(PNTASI_AOP_ADAPTER Adapter)
     Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_RTKIT_EPMAP;
 
     /*
-     * Start the system endpoints RTKit insists on.  Failure to start one of
-     * these is fatal for the coprocessor's own boot, so it is fatal here too.
+     * Start the system endpoints in rtkit.c order, then any remaining
+     * advertised system endpoints (1..31).
      */
     {
-        static const UCHAR required[] = { NTASI_RTKIT_EP_CRASHLOG,
+        static const UCHAR required[] = { NTASI_RTKIT_EP_DEBUG,
+                                          NTASI_RTKIT_EP_CRASHLOG,
                                           NTASI_RTKIT_EP_SYSLOG,
-                                          NTASI_RTKIT_EP_DEBUG,
-                                          NTASI_RTKIT_EP_IOREPORT };
+                                          NTASI_RTKIT_EP_IOREPORT,
+                                          NTASI_RTKIT_EP_OSLOG };
+        ULONG startedMask = 0;
         ULONG index;
+        UCHAR ep;
 
         for (index = 0; index < RTL_NUMBER_OF(required); index++) {
             UCHAR endpoint = required[index];
 
             if ((Adapter->Telemetry.RtkitSystemEndpoints & (1ul << endpoint)) == 0)
                 continue;
+            startedMask |= (1ul << endpoint);
             status = AppleAopSend(
                 Adapter, NTASI_RTKIT_EP_MGMT,
                 AppleAopMgmt(NTASI_AOP_MGMT_START_EP,
@@ -471,9 +627,22 @@ static NTSTATUS AppleAopRtkitBoot(PNTASI_AOP_ADAPTER Adapter)
             if (!NT_SUCCESS(status))
                 return status;
         }
+        for (ep = 1u; ep < NTASI_AOP_RTKIT_SYSTEM_ENDPOINT_LIMIT; ep++) {
+            if ((Adapter->Telemetry.RtkitSystemEndpoints & (1ul << ep)) == 0)
+                continue;
+            if ((startedMask & (1ul << ep)) != 0)
+                continue;
+            status = AppleAopSend(
+                Adapter, NTASI_RTKIT_EP_MGMT,
+                AppleAopMgmt(NTASI_AOP_MGMT_START_EP,
+                             ((ULONGLONG)ep << NTASI_AOP_MGMT_START_EP_SHIFT) |
+                                 NTASI_AOP_MGMT_START_EP_FLAG));
+            if (!NT_SUCCESS(status))
+                return status;
+        }
     }
 
-    /* Wait for the IOP power acknowledgement, answering log traffic as it comes. */
+    /* Wait for the IOP power acknowledgement, servicing system endpoints. */
     for (guard = 0; guard < 256u; guard++) {
         status = AppleAopReceive(Adapter, NTASI_AOP_MAILBOX_POLL_LIMIT, &inbound);
         if (!NT_SUCCESS(status))
@@ -482,18 +651,11 @@ static NTSTATUS AppleAopRtkitBoot(PNTASI_AOP_ADAPTER Adapter)
             ntasi_rtkit_mgmt_type(inbound.Message.payload) ==
                 NTASI_AOP_MGMT_IOP_PWR_ACK)
             break;
-        /*
-         * Anything else at this point is a log endpoint asking for a buffer.
-         * Answer with a zero payload of the same management type, which is the
-         * "I have nothing for you" reply; the coprocessor proceeds without a
-         * log region.  We never map DRAM for the AOP, so this is the only
-         * honest answer available.
-         */
         if (inbound.Message.endpoint != NTASI_RTKIT_EP_MGMT &&
             inbound.Message.endpoint < NTASI_AOP_RTKIT_SYSTEM_ENDPOINT_LIMIT) {
-            (VOID)AppleAopSend(Adapter, (UCHAR)inbound.Message.endpoint,
-                               inbound.Message.payload &
-                                   ~(ULONGLONG)NTASI_RTKIT_MGMT_TYPE_MASK);
+            status = AppleAopHandleSystemMessage(Adapter, &inbound);
+            if (!NT_SUCCESS(status))
+                return status;
         }
     }
     if (guard >= 256u)
@@ -505,6 +667,33 @@ static NTSTATUS AppleAopRtkitBoot(PNTASI_AOP_ADAPTER Adapter)
     if (!NT_SUCCESS(status))
         return status;
 
+    /* Briefly drain system endpoints while waiting for AP_PWR_ACK (200 ms). */
+    {
+        ULONGLONG deadline = KeQueryInterruptTime() + 2000000ull; /* 200 ms */
+
+        for (;;) {
+            ULONG remainUs = AppleAopRemainingUs(deadline);
+
+            if (remainUs == 0)
+                break;
+            status = AppleAopReceive(Adapter, remainUs, &inbound);
+            if (status == STATUS_IO_TIMEOUT)
+                break;
+            if (!NT_SUCCESS(status))
+                return status;
+            if (inbound.Message.endpoint == NTASI_RTKIT_EP_MGMT &&
+                ntasi_rtkit_mgmt_type(inbound.Message.payload) ==
+                    NTASI_AOP_MGMT_AP_PWR_ACK)
+                break;
+            if (inbound.Message.endpoint > 0u &&
+                inbound.Message.endpoint < NTASI_AOP_RTKIT_SYSTEM_ENDPOINT_LIMIT) {
+                status = AppleAopHandleSystemMessage(Adapter, &inbound);
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
+        }
+    }
+
     Adapter->Telemetry.RtkitBooted = 1;
     Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_RTKIT_BOOTED;
     return STATUS_SUCCESS;
@@ -514,45 +703,79 @@ static NTSTATUS AppleAopRtkitBoot(PNTASI_AOP_ADAPTER Adapter)
 
 static VOID AppleAopFreeShared(PNTASI_AOP_SHARED_BUFFER Buffer)
 {
-    if (Buffer->Virtual != NULL) {
+    if (Buffer->RawVirtual != NULL) {
+        MmFreeContiguousMemorySpecifyCache(Buffer->RawVirtual, Buffer->RawLength,
+                                           Buffer->CacheType);
+    } else if (Buffer->Virtual != NULL) {
         MmFreeContiguousMemorySpecifyCache(Buffer->Virtual, Buffer->Length,
-                                           MmCached);
-        Buffer->Virtual = NULL;
+                                           Buffer->CacheType);
     }
+    Buffer->RawVirtual = NULL;
+    Buffer->RawLength = 0;
+    Buffer->Virtual = NULL;
     Buffer->Length = 0;
     Buffer->DeviceAddress = 0;
     Buffer->Physical.QuadPart = 0;
+    Buffer->CacheType = MmCached;
 }
 
 /*
- * Allocate a coprocessor-visible buffer.  The device address is the physical
- * address, which is correct ONLY when the aop_dart stream is in bypass; every
- * caller checks Adapter->Telemetry.DataPathState first.  A 42-bit ceiling is
- * imposed because aop.rs sets exactly that DMA mask.
+ * Allocate a coprocessor-visible buffer aligned to the 16 KiB dart-aop page.
+ * The device address is the physical address, which is correct ONLY when the
+ * aop_dart stream is in bypass; every caller checks
+ * Adapter->Telemetry.DataPathState first.  A 42-bit ceiling is imposed because
+ * aop.rs sets exactly that DMA mask.
  */
 #define NTASI_AOP_DMA_ADDRESS_LIMIT 0x40000000000ull /* 1 << 42 */
 
-static NTSTATUS AppleAopAllocateShared(ULONG Length, PNTASI_AOP_SHARED_BUFFER Buffer)
+static NTSTATUS AppleAopAllocateSharedWithCache(ULONG Length,
+                                                MEMORY_CACHING_TYPE CacheType,
+                                                PNTASI_AOP_SHARED_BUFFER Buffer)
 {
     PHYSICAL_ADDRESS low;
     PHYSICAL_ADDRESS high;
     PHYSICAL_ADDRESS boundary;
+    ULONG alignedLen;
+    ULONG rawLen;
+    PVOID rawVa;
+    ULONGLONG rawPa;
+    ULONG pad;
 
     RtlZeroMemory(Buffer, sizeof(*Buffer));
+    if (Length == 0 || Length > 0xffffffffu - (2u * NTASI_AOP_DART_PAGE_SIZE))
+        return STATUS_INVALID_PARAMETER;
+
+    alignedLen = (Length + NTASI_AOP_DART_PAGE_SIZE - 1u) &
+                 ~(NTASI_AOP_DART_PAGE_SIZE - 1u);
+    rawLen = alignedLen + NTASI_AOP_DART_PAGE_SIZE;
     low.QuadPart = 0;
     high.QuadPart = (LONGLONG)(NTASI_AOP_DMA_ADDRESS_LIMIT - 1ull);
     boundary.QuadPart = 0;
 
-    Buffer->Virtual = MmAllocateContiguousMemorySpecifyCache(Length, low, high,
-                                                             boundary, MmCached);
-    if (Buffer->Virtual == NULL)
+    rawVa = MmAllocateContiguousMemorySpecifyCache(rawLen, low, high,
+                                                   boundary, CacheType);
+    if (rawVa == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    RtlZeroMemory(Buffer->Virtual, Length);
-    Buffer->Physical = MmGetPhysicalAddress(Buffer->Virtual);
-    Buffer->DeviceAddress = (ULONGLONG)Buffer->Physical.QuadPart;
+    RtlZeroMemory(rawVa, rawLen);
+    rawPa = (ULONGLONG)MmGetPhysicalAddress(rawVa).QuadPart;
+    pad = (ULONG)((NTASI_AOP_DART_PAGE_SIZE -
+                   (rawPa & (NTASI_AOP_DART_PAGE_SIZE - 1ull))) &
+                  (NTASI_AOP_DART_PAGE_SIZE - 1ull));
+
+    Buffer->RawVirtual = rawVa;
+    Buffer->RawLength = rawLen;
+    Buffer->Virtual = (PUCHAR)rawVa + pad;
+    Buffer->Physical.QuadPart = (LONGLONG)(rawPa + pad);
+    Buffer->DeviceAddress = rawPa + pad;
     Buffer->Length = Length;
+    Buffer->CacheType = CacheType;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS AppleAopAllocateShared(ULONG Length, PNTASI_AOP_SHARED_BUFFER Buffer)
+{
+    return AppleAopAllocateSharedWithCache(Length, MmCached, Buffer);
 }
 
 static PUCHAR AppleAopRingBase(PNTASI_AOP_AFK_ENDPOINT_STATE State,
@@ -575,125 +798,314 @@ static VOID AppleAopRingStore32(PNTASI_AOP_AFK_ENDPOINT_STATE State, ULONG Offse
     RtlCopyMemory((PUCHAR)State->Shared.Virtual + Offset, &Value, sizeof(Value));
 }
 
-/*
- * Drive one AFK endpoint's handshake to RUNNING.  The state machine and every
- * ring computation live in AppleAopAfkCore; this only moves bytes and rings
- * doorbells.
- */
-static NTSTATUS AppleAopAfkStartEndpoint(PNTASI_AOP_ADAPTER Adapter, ULONG Slot)
+static NTSTATUS AppleAopEpicReadEntry(PNTASI_AOP_AFK_ENDPOINT_STATE State,
+                                      PUCHAR Buffer, ULONG BufferLength,
+                                      PULONG OutLength, PULONG OutChannel,
+                                      PULONG OutType);
+
+static VOID AppleAopRecordAfkFailure(PNTASI_AOP_ADAPTER Adapter, ULONG Slot,
+                                     UCHAR Endpoint, ULONG Code, ULONG Opcode,
+                                     ULONG State)
 {
-    PNTASI_AOP_AFK_ENDPOINT_STATE state = &Adapter->Endpoints[Slot];
-    UCHAR endpoint = (UCHAR)(NTASI_AOP_AFK_EP_FIRST + Slot);
-    NTASI_AOP_INBOUND inbound;
-    NTSTATUS status;
+    Adapter->AfkDebug[1] |= (1ul << Slot);
+    if (Adapter->AfkDebug[2] == 0) {
+        Adapter->AfkDebug[2] = Endpoint;
+        Adapter->AfkDebug[3] = Code;
+        Adapter->AfkDebug[4] = Opcode;
+        Adapter->AfkDebug[5] = State;
+    }
+}
+
+static VOID AppleAopDrainAfkRx(PNTASI_AOP_ADAPTER Adapter, ULONG Slot,
+                               PUCHAR Scratch, ULONG ScratchLen)
+{
+    PNTASI_AOP_AFK_ENDPOINT_STATE state;
     ULONG guard;
 
-    if (state->Shared.Virtual != NULL)
-        return STATUS_DEVICE_BUSY;
-    ntasi_aop_afk_endpoint_init(&state->Core, endpoint);
-
-    status = AppleAopSend(Adapter, NTASI_RTKIT_EP_MGMT,
-                          AppleAopMgmt(NTASI_AOP_MGMT_START_EP,
-                                       ((ULONGLONG)endpoint
-                                        << NTASI_AOP_MGMT_START_EP_SHIFT) |
-                                           NTASI_AOP_MGMT_START_EP_FLAG));
-    if (!NT_SUCCESS(status))
-        return status;
-
-    status = AppleAopSend(Adapter, endpoint, ntasi_aop_afk_msg_init());
-    if (!NT_SUCCESS(status))
-        return status;
-    state->Core.state = NTASI_AOP_EP_INIT_SENT;
+    if (Scratch == NULL || ScratchLen == 0 || Slot >= NTASI_AOP_AFK_EP_COUNT)
+        return;
+    state = &Adapter->Endpoints[Slot];
+    if (state->Shared.Virtual == NULL || !state->Core.have_rx)
+        return;
 
     for (guard = 0; guard < 64u; guard++) {
-        struct ntasi_aop_afk_event event;
-        int rc;
+        struct ntasi_aop_epic_header header;
+        struct ntasi_aop_service_announce announce;
+        ULONG length = 0;
+        ULONG channel = 0;
+        ULONG type = 0;
+        NTSTATUS read = AppleAopEpicReadEntry(state, Scratch, ScratchLen,
+                                              &length, &channel, &type);
 
-        status = AppleAopReceive(Adapter, NTASI_AOP_HANDSHAKE_POLL_LIMIT, &inbound);
-        if (!NT_SUCCESS(status))
-            return status;
-        if (inbound.Message.endpoint != endpoint)
+        if (read == STATUS_NO_MORE_ENTRIES || !NT_SUCCESS(read))
+            break;
+        if (ntasi_aop_epic_header_decode(Scratch, length, &header) != NTASI_AOP_OK)
+            continue;
+        if (header.sub_version >= 4u && length >= 0x22u) {
+            header.tag = (uint16_t)Scratch[0x20u] |
+                         ((uint16_t)Scratch[0x21u] << 8);
+        }
+        if (header.category != NTASI_AOP_EPIC_CATEGORY_REPORT ||
+            header.subtype != NTASI_AOP_EPIC_SUBTYPE_STD_SERVICE)
+            continue;
+        if (ntasi_aop_service_announce_parse(Scratch + NTASI_AOP_EPIC_HEADER_SIZE,
+                                             length - NTASI_AOP_EPIC_HEADER_SIZE,
+                                             &announce) != NTASI_AOP_OK)
             continue;
 
-        rc = ntasi_aop_afk_endpoint_recv(&state->Core, inbound.Message.payload, &event);
-        if (rc != NTASI_AOP_OK)
-            return STATUS_DEVICE_PROTOCOL_ERROR;
-
-        switch (event.action) {
-        case NTASI_AOP_ACT_SEND_INIT_ACK:
-            status = AppleAopSend(Adapter, endpoint, ntasi_aop_afk_msg_init_ack());
-            break;
-
-        case NTASI_AOP_ACT_ALLOC_BUFFER: {
-            ULONG length = (ULONG)event.param;
-            ULONGLONG doorbell = 0;
-
-            if (length == 0 || length > NTASI_AOP_AFK_BUFFER_MAX)
-                return STATUS_DEVICE_PROTOCOL_ERROR;
-            if (!NT_SUCCESS(AppleAopDartInspect(Adapter)))
-                return STATUS_DEVICE_NOT_READY;
-            status = AppleAopAllocateShared(length, &state->Shared);
-            if (!NT_SUCCESS(status))
-                return status;
-            if (ntasi_aop_afk_msg_getbuf_ack(state->Shared.DeviceAddress, &doorbell) !=
-                NTASI_AOP_OK) {
-                AppleAopFreeShared(&state->Shared);
-                return STATUS_DEVICE_CONFIGURATION_ERROR;
-            }
-            KeMemoryBarrier();
-            status = AppleAopSend(Adapter, endpoint, doorbell);
-            if (!NT_SUCCESS(status))
-                AppleAopFreeShared(&state->Shared);
-            break;
+        Adapter->AfkDebug[8]++;
+        if (ntasi_aop_service_is_audio(&announce)) {
+            Adapter->AudioEndpoint = state->Core.index;
+            Adapter->AudioChannel = announce.channel;
+            Adapter->AudioEpicSubVersion = (header.sub_version >= 4u) ? 4u : 2u;
+            Adapter->AudioServiceFound = TRUE;
+            Adapter->Telemetry.AudioEndpoint = state->Core.index;
+            Adapter->Telemetry.AudioChannel = announce.channel;
+            Adapter->Telemetry.AudioServiceFound = 1;
+            Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_AUDIO_SERVICE;
+            Adapter->AfkDebug[7] = Adapter->AudioEpicSubVersion;
+            Adapter->AfkDebug[9] = Adapter->AudioEndpoint;
+            Adapter->AfkDebug[10] = Adapter->AudioChannel;
         }
-
-        case NTASI_AOP_ACT_SET_RX:
-        case NTASI_AOP_ACT_SET_TX: {
-            struct ntasi_aop_afk_ring ring;
-            struct ntasi_aop_afk_event followUp;
-            uint32_t bufsz;
-            uint32_t offset;
-            uint32_t unusedSize = 0;
-            BOOLEAN isRx = (event.action == NTASI_AOP_ACT_SET_RX) ? TRUE : FALSE;
-
-            if (state->Shared.Virtual == NULL)
-                return STATUS_DEVICE_PROTOCOL_ERROR;
-            ntasi_aop_afk_rb_decode_init(event.param, &unusedSize, &offset);
-            if (offset + 4u > state->Shared.Length)
-                return STATUS_DEVICE_PROTOCOL_ERROR;
-            bufsz = AppleAopRingLoad32(state, offset);
-            if (ntasi_aop_afk_ring_parse(event.param, bufsz, state->Shared.Length,
-                                         &ring) != NTASI_AOP_OK)
-                return STATUS_DEVICE_PROTOCOL_ERROR;
-            if (ntasi_aop_afk_endpoint_set_ring(&state->Core, isRx ? true : false, &ring,
-                                                &followUp) != NTASI_AOP_OK)
-                return STATUS_DEVICE_PROTOCOL_ERROR;
-            if (followUp.action == NTASI_AOP_ACT_SEND_START)
-                status = AppleAopSend(Adapter, endpoint, ntasi_aop_afk_msg_start());
-            break;
-        }
-
-        case NTASI_AOP_ACT_SEND_START:
-            status = AppleAopSend(Adapter, endpoint, ntasi_aop_afk_msg_start());
-            break;
-
-        case NTASI_AOP_ACT_DRAIN_RX:
-        case NTASI_AOP_ACT_NONE:
-        default:
-            break;
-        }
-
-        if (!NT_SUCCESS(status))
-            return status;
-        if (state->Core.state == NTASI_AOP_EP_RUNNING) {
-            state->Running = TRUE;
-            Adapter->Telemetry.AfkEndpointsStarted |= (1ul << Slot);
-            return STATUS_SUCCESS;
-        }
-        if (state->Core.state == NTASI_AOP_EP_FAILED)
-            return STATUS_DEVICE_PROTOCOL_ERROR;
     }
-    return STATUS_IO_TIMEOUT;
+}
+
+static VOID AppleAopHandleAfkDoorbell(PNTASI_AOP_ADAPTER Adapter, ULONG Slot,
+                                      ULONGLONG Payload, PUCHAR Scratch,
+                                      ULONG ScratchLen)
+{
+    PNTASI_AOP_AFK_ENDPOINT_STATE state;
+    UCHAR endpoint;
+    struct ntasi_aop_afk_event event;
+    ULONG opcode = ntasi_aop_afk_msg_opcode(Payload);
+    NTSTATUS status = STATUS_SUCCESS;
+    int rc;
+
+    if (Slot >= NTASI_AOP_AFK_EP_COUNT)
+        return;
+    state = &Adapter->Endpoints[Slot];
+    if (!state->Present)
+        return;
+
+    endpoint = (UCHAR)(NTASI_AOP_AFK_EP_FIRST + Slot);
+    Adapter->AfkDebug[0]++;
+
+    rc = ntasi_aop_afk_endpoint_recv(&state->Core, Payload, &event);
+    if (rc != NTASI_AOP_OK) {
+        AppleAopRecordAfkFailure(Adapter, Slot, endpoint, (ULONG)(-(LONG)rc),
+                                 opcode, (ULONG)state->Core.state);
+        return;
+    }
+
+    switch (event.action) {
+    case NTASI_AOP_ACT_SEND_INIT_ACK:
+        status = AppleAopSend(Adapter, endpoint, ntasi_aop_afk_msg_init_ack());
+        break;
+
+    case NTASI_AOP_ACT_ALLOC_BUFFER: {
+        ULONG length = (ULONG)event.param;
+        ULONGLONG doorbell = 0;
+
+        Adapter->AfkDebug[6] = length;
+        if (length == 0 || length > NTASI_AOP_AFK_BUFFER_MAX) {
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+            break;
+        }
+        if (!NT_SUCCESS(AppleAopDartInspect(Adapter))) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
+        status = AppleAopAllocateShared(length, &state->Shared);
+        if (!NT_SUCCESS(status))
+            break;
+        if (ntasi_aop_afk_msg_getbuf_ack(state->Shared.DeviceAddress, &doorbell) !=
+            NTASI_AOP_OK) {
+            AppleAopFreeShared(&state->Shared);
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            break;
+        }
+        KeMemoryBarrier();
+        status = AppleAopSend(Adapter, endpoint, doorbell);
+        if (!NT_SUCCESS(status))
+            AppleAopFreeShared(&state->Shared);
+        break;
+    }
+
+    case NTASI_AOP_ACT_SET_RX:
+    case NTASI_AOP_ACT_SET_TX: {
+        struct ntasi_aop_afk_ring ring;
+        struct ntasi_aop_afk_event followUp;
+        uint32_t bufsz;
+        uint32_t offset;
+        uint32_t unusedSize = 0;
+        BOOLEAN isRx = (event.action == NTASI_AOP_ACT_SET_RX) ? TRUE : FALSE;
+
+        if (state->Shared.Virtual == NULL) {
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+            break;
+        }
+        ntasi_aop_afk_rb_decode_init(event.param, &unusedSize, &offset);
+        if (offset + 4u > state->Shared.Length) {
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+            break;
+        }
+        KeMemoryBarrier();
+        bufsz = AppleAopRingLoad32(state, offset);
+        if (ntasi_aop_afk_ring_parse(event.param, bufsz, state->Shared.Length,
+                                     &ring) != NTASI_AOP_OK) {
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+            break;
+        }
+        if (ntasi_aop_afk_endpoint_set_ring(&state->Core, isRx ? true : false, &ring,
+                                            &followUp) != NTASI_AOP_OK) {
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+            break;
+        }
+        if (followUp.action == NTASI_AOP_ACT_SEND_START)
+            status = AppleAopSend(Adapter, endpoint, ntasi_aop_afk_msg_start());
+        break;
+    }
+
+    case NTASI_AOP_ACT_SEND_START:
+        status = AppleAopSend(Adapter, endpoint, ntasi_aop_afk_msg_start());
+        break;
+
+    case NTASI_AOP_ACT_DRAIN_RX:
+        AppleAopDrainAfkRx(Adapter, Slot, Scratch, ScratchLen);
+        break;
+
+    case NTASI_AOP_ACT_NONE:
+    default:
+        break;
+    }
+
+    if (!NT_SUCCESS(status)) {
+        AppleAopRecordAfkFailure(Adapter, Slot, endpoint, (ULONG)status,
+                                 opcode, (ULONG)state->Core.state);
+        return;
+    }
+    if (state->Core.state == NTASI_AOP_EP_RUNNING && !state->Running) {
+        state->Running = TRUE;
+        Adapter->Telemetry.AfkEndpointsStarted |= (1ul << Slot);
+        AppleAopDrainAfkRx(Adapter, Slot, Scratch, ScratchLen);
+    }
+}
+
+static NTSTATUS AppleAopPumpMailboxOnce(PNTASI_AOP_ADAPTER Adapter, PUCHAR Scratch,
+                                        ULONG ScratchLen, PBOOLEAN OutSawAny)
+{
+    ULONG guard;
+    BOOLEAN sawAny = FALSE;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    for (guard = 0; guard < 64u; guard++) {
+        NTASI_AOP_INBOUND inbound;
+        NTSTATUS recvStatus = AppleAopReceive(Adapter, 1u, &inbound);
+        UCHAR ep;
+
+        if (recvStatus == STATUS_IO_TIMEOUT)
+            break;
+        if (!NT_SUCCESS(recvStatus)) {
+            status = recvStatus;
+            break;
+        }
+        sawAny = TRUE;
+        ep = (UCHAR)inbound.Message.endpoint;
+
+        if (ep == NTASI_RTKIT_EP_MGMT) {
+            if (ntasi_rtkit_mgmt_type(inbound.Message.payload) ==
+                NTASI_AOP_MGMT_PING) {
+                status = AppleAopSend(Adapter, NTASI_RTKIT_EP_MGMT,
+                                      AppleAopMgmt(NTASI_AOP_MGMT_PONG, 0ull));
+                if (!NT_SUCCESS(status))
+                    break;
+            }
+        } else if (ep < NTASI_AOP_RTKIT_SYSTEM_ENDPOINT_LIMIT) {
+            status = AppleAopHandleSystemMessage(Adapter, &inbound);
+            if (!NT_SUCCESS(status))
+                break;
+        } else if (ep >= NTASI_AOP_AFK_EP_FIRST &&
+                   ep < NTASI_AOP_AFK_EP_FIRST + NTASI_AOP_AFK_EP_COUNT) {
+            AppleAopHandleAfkDoorbell(Adapter,
+                                      (ULONG)ep - NTASI_AOP_AFK_EP_FIRST,
+                                      inbound.Message.payload, Scratch, ScratchLen);
+        }
+    }
+
+    if (OutSawAny != NULL)
+        *OutSawAny = sawAny;
+    return status;
+}
+
+static NTSTATUS AppleAopStartAllAfkEndpoints(PNTASI_AOP_ADAPTER Adapter)
+{
+    UCHAR *scratch = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                              NTASI_AOP_EPIC_MSG_MAX,
+                                              NTASI_AOP_POOL_TAG);
+    ULONG slot;
+    ULONGLONG deadline;
+    ULONG polls = 0;
+
+    if (scratch == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    RtlZeroMemory(Adapter->AfkDebug, sizeof(Adapter->AfkDebug));
+    Adapter->AudioEpicSubVersion = 2u;
+
+    for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
+        PNTASI_AOP_AFK_ENDPOINT_STATE state = &Adapter->Endpoints[slot];
+        UCHAR endpoint = (UCHAR)(NTASI_AOP_AFK_EP_FIRST + slot);
+        BOOLEAN sawAny = FALSE;
+        NTSTATUS status;
+
+        if (!state->Present || state->Shared.Virtual != NULL)
+            continue;
+        ntasi_aop_afk_endpoint_init(&state->Core, endpoint);
+
+        status = AppleAopSend(Adapter, NTASI_RTKIT_EP_MGMT,
+                              AppleAopMgmt(NTASI_AOP_MGMT_START_EP,
+                                           ((ULONGLONG)endpoint
+                                            << NTASI_AOP_MGMT_START_EP_SHIFT) |
+                                               NTASI_AOP_MGMT_START_EP_FLAG));
+        if (!NT_SUCCESS(status)) {
+            AppleAopRecordAfkFailure(Adapter, slot, endpoint, (ULONG)status,
+                                     NTASI_AOP_MGMT_START_EP,
+                                     (ULONG)state->Core.state);
+            continue;
+        }
+        status = AppleAopSend(Adapter, endpoint, ntasi_aop_afk_msg_init());
+        if (!NT_SUCCESS(status)) {
+            AppleAopRecordAfkFailure(Adapter, slot, endpoint, (ULONG)status,
+                                     NTASI_AOP_AFK_OPC_INIT,
+                                     (ULONG)state->Core.state);
+            continue;
+        }
+        (VOID)AppleAopPumpMailboxOnce(Adapter, scratch, NTASI_AOP_EPIC_MSG_MAX,
+                                      &sawAny);
+    }
+
+    deadline = KeQueryInterruptTime() + 40000000ull; /* 4000 ms */
+    while (!Adapter->AudioServiceFound && KeQueryInterruptTime() < deadline) {
+        BOOLEAN sawAny = FALSE;
+
+        (VOID)AppleAopPumpMailboxOnce(Adapter, scratch, NTASI_AOP_EPIC_MSG_MAX,
+                                      &sawAny);
+        if (!sawAny) {
+            for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
+                if (Adapter->Endpoints[slot].Running) {
+                    AppleAopDrainAfkRx(Adapter, slot, scratch,
+                                       NTASI_AOP_EPIC_MSG_MAX);
+                }
+            }
+            if (!Adapter->AudioServiceFound && KeQueryInterruptTime() < deadline)
+                AppleAopPollYield(&polls, 200u);
+        } else {
+            polls = 0;
+        }
+    }
+
+    ExFreePoolWithTag(scratch, NTASI_AOP_POOL_TAG);
+    return STATUS_SUCCESS;
 }
 
 static VOID AppleAopAfkStopEndpoint(PNTASI_AOP_ADAPTER Adapter,
@@ -853,7 +1265,8 @@ static NTSTATUS AppleAopEpicCall(PNTASI_AOP_ADAPTER Adapter, const UCHAR *Payloa
     ULONG messageLength;
     uint16_t tag = 0;
     NTSTATUS status;
-    ULONG guard;
+    ULONGLONG deadline;
+    ULONG polls = 0;
 
     if (!Adapter->AudioServiceFound)
         return STATUS_DEVICE_NOT_READY;
@@ -869,7 +1282,7 @@ static NTSTATUS AppleAopEpicCall(PNTASI_AOP_ADAPTER Adapter, const UCHAR *Payloa
     messageLength = NTASI_AOP_EPIC_HEADER_SIZE + PayloadLength;
     message = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, messageLength,
                                        NTASI_AOP_POOL_TAG);
-    reply = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, NTASI_AOP_AFK_BUFFER_MAX,
+    reply = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, NTASI_AOP_EPIC_MSG_MAX,
                                      NTASI_AOP_POOL_TAG);
     if (message == NULL || reply == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
@@ -882,6 +1295,13 @@ static NTSTATUS AppleAopEpicCall(PNTASI_AOP_ADAPTER Adapter, const UCHAR *Payloa
         status = STATUS_INTERNAL_ERROR;
         goto done;
     }
+    if (Adapter->AudioEpicSubVersion >= 4u) {
+        message[NTASI_AOP_EPIC_OFF_SUB_VERSION] = 4u;
+        message[0x18u] = 0u;
+        message[0x19u] = 0u;
+        message[0x20u] = (UCHAR)(tag & 0xffu);
+        message[0x21u] = (UCHAR)((tag >> 8) & 0xffu);
+    }
     RtlCopyMemory(message + NTASI_AOP_EPIC_HEADER_SIZE, Payload, PayloadLength);
 
     status = AppleAopEpicWriteEntry(Adapter, state, Adapter->AudioChannel,
@@ -889,17 +1309,29 @@ static NTSTATUS AppleAopEpicCall(PNTASI_AOP_ADAPTER Adapter, const UCHAR *Payloa
     if (!NT_SUCCESS(status))
         goto done;
 
-    for (guard = 0; guard < 4096u; guard++) {
+    deadline = KeQueryInterruptTime() + 5000000ull; /* 500 ms */
+    while (KeQueryInterruptTime() < deadline) {
         struct ntasi_aop_epic_header header;
         struct ntasi_aop_reply parsed;
         ULONG length = 0;
         ULONG channel = 0;
         ULONG type = 0;
 
-        status = AppleAopEpicReadEntry(state, reply, NTASI_AOP_AFK_BUFFER_MAX, &length,
+        status = AppleAopEpicReadEntry(state, reply, NTASI_AOP_EPIC_MSG_MAX, &length,
                                        &channel, &type);
         if (status == STATUS_NO_MORE_ENTRIES) {
-            KeStallExecutionProcessor(NTASI_AOP_POLL_STALL_US * 50u);
+            BOOLEAN sawAny = FALSE;
+            NTSTATUS pumpStatus = AppleAopPumpMailboxOnce(Adapter, NULL, 0, &sawAny);
+
+            if (!NT_SUCCESS(pumpStatus)) {
+                status = pumpStatus;
+                goto done;
+            }
+            if (!sawAny && KeQueryInterruptTime() < deadline) {
+                AppleAopPollYield(&polls, 200u);
+            } else {
+                polls = 0;
+            }
             status = STATUS_IO_TIMEOUT;
             continue;
         }
@@ -907,6 +1339,15 @@ static NTSTATUS AppleAopEpicCall(PNTASI_AOP_ADAPTER Adapter, const UCHAR *Payloa
             goto done;
         if (ntasi_aop_epic_header_decode(reply, length, &header) != NTASI_AOP_OK)
             continue;
+        if (header.sub_version >= 4u && length >= 0x22u) {
+            header.tag = (uint16_t)reply[0x20u] |
+                         ((uint16_t)reply[0x21u] << 8);
+        }
+        if (header.category == NTASI_AOP_EPIC_CATEGORY_REPLY) {
+            Adapter->AfkDebug[13] = header.sub_version;
+            Adapter->AfkDebug[14] = header.tag;
+            Adapter->AfkDebug[15] = header.subtype;
+        }
         if (header.category != NTASI_AOP_EPIC_CATEGORY_REPLY || header.tag != tag)
             continue;
         if (ntasi_aop_reply_parse(&header, reply + NTASI_AOP_EPIC_HEADER_SIZE,
@@ -942,17 +1383,23 @@ done:
  */
 static NTSTATUS AppleAopFindAudioService(PNTASI_AOP_ADAPTER Adapter)
 {
-    UCHAR *buffer = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                             NTASI_AOP_AFK_BUFFER_MAX,
-                                             NTASI_AOP_POOL_TAG);
+    UCHAR *buffer;
     ULONG slot;
-    ULONG sweep;
+    ULONGLONG deadline;
+    ULONG polls = 0;
     NTSTATUS status = STATUS_NOT_FOUND;
 
+    if (Adapter->AudioServiceFound)
+        return STATUS_SUCCESS;
+
+    buffer = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                      NTASI_AOP_EPIC_MSG_MAX,
+                                      NTASI_AOP_POOL_TAG);
     if (buffer == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    for (sweep = 0; sweep < 512u && !Adapter->AudioServiceFound; sweep++) {
+    deadline = KeQueryInterruptTime() + 5000000ull; /* 500 ms */
+    while (!Adapter->AudioServiceFound && KeQueryInterruptTime() < deadline) {
         BOOLEAN sawAnything = FALSE;
 
         for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
@@ -966,7 +1413,7 @@ static NTSTATUS AppleAopFindAudioService(PNTASI_AOP_ADAPTER Adapter)
 
             if (!state->Running)
                 continue;
-            read = AppleAopEpicReadEntry(state, buffer, NTASI_AOP_AFK_BUFFER_MAX,
+            read = AppleAopEpicReadEntry(state, buffer, NTASI_AOP_EPIC_MSG_MAX,
                                          &length, &channel, &type);
             if (read == STATUS_NO_MORE_ENTRIES)
                 continue;
@@ -983,21 +1430,46 @@ static NTSTATUS AppleAopFindAudioService(PNTASI_AOP_ADAPTER Adapter)
                                                  length - NTASI_AOP_EPIC_HEADER_SIZE,
                                                  &announce) != NTASI_AOP_OK)
                 continue;
+            Adapter->AfkDebug[8]++;
             if (!ntasi_aop_service_is_audio(&announce))
                 continue;
 
             Adapter->AudioEndpoint = state->Core.index;
             Adapter->AudioChannel = announce.channel;
+            Adapter->AudioEpicSubVersion = (header.sub_version >= 4u) ? 4u : 2u;
             Adapter->AudioServiceFound = TRUE;
             Adapter->Telemetry.AudioEndpoint = state->Core.index;
             Adapter->Telemetry.AudioChannel = announce.channel;
             Adapter->Telemetry.AudioServiceFound = 1;
             Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_AUDIO_SERVICE;
+            Adapter->AfkDebug[7] = Adapter->AudioEpicSubVersion;
+            Adapter->AfkDebug[9] = Adapter->AudioEndpoint;
+            Adapter->AfkDebug[10] = Adapter->AudioChannel;
             status = STATUS_SUCCESS;
             break;
         }
-        if (!sawAnything)
-            KeStallExecutionProcessor(NTASI_AOP_POLL_STALL_US * 200u);
+        if (!sawAnything) {
+            BOOLEAN pumpSawAny = FALSE;
+            NTSTATUS pumpStatus = AppleAopPumpMailboxOnce(Adapter, buffer,
+                                                          NTASI_AOP_EPIC_MSG_MAX,
+                                                          &pumpSawAny);
+
+            if (!NT_SUCCESS(pumpStatus)) {
+                status = pumpStatus;
+                break;
+            }
+            if (Adapter->AudioServiceFound) {
+                status = STATUS_SUCCESS;
+                break;
+            }
+            if (!pumpSawAny && KeQueryInterruptTime() < deadline) {
+                AppleAopPollYield(&polls, 200u);
+            } else {
+                polls = 0;
+            }
+        } else {
+            polls = 0;
+        }
     }
 
     ExFreePoolWithTag(buffer, NTASI_AOP_POOL_TAG);
@@ -1113,20 +1585,234 @@ static BOOLEAN AppleAopReadAcpiPdmBlob(PNTASI_AOP_ADAPTER Adapter,
  * says 120" question is settled in AppleAopAudioCore.h: 120 is the wire array's
  * capacity and 100 is the tap count filterLengths implies.
  */
+#define NTASI_AOP_ADT_MAX_MAPPERS 32u
+
+#define NTASI_AOP_ADT_FLAG_CHIP_T6000    0x01u
+#define NTASI_AOP_ADT_FLAG_PDM2_SEEN     0x02u
+#define NTASI_AOP_ADT_FLAG_DC24_SEEN     0x04u
+#define NTASI_AOP_ADT_FLAG_HFDC24_SEEN   0x08u
+#define NTASI_AOP_ADT_FLAG_IOMMU_PARENT  0x10u
+#define NTASI_AOP_ADT_FLAG_SID_RESOLVED  0x20u
+#define NTASI_AOP_ADT_FLAG_PDM_APPLIED   0x40u
+#define NTASI_AOP_ADT_FLAG_PDM_INVALID   0x80u
+
+typedef struct _NTASI_AOP_ADT_MAPPER {
+    const char *NodePtr;
+    ULONG Phandle;
+    ULONG Sid;
+    BOOLEAN HasPhandle;
+    BOOLEAN HasSid;
+} NTASI_AOP_ADT_MAPPER;
+
+typedef struct _NTASI_AOP_ADT_WALK_CTX {
+    struct ntasi_aop_pdm_params Pdm;
+    ULONG Flags;
+    ULONG AdmacIommuParent;
+    ULONG MapperCount;
+    NTASI_AOP_ADT_MAPPER Mappers[NTASI_AOP_ADT_MAX_MAPPERS];
+} NTASI_AOP_ADT_WALK_CTX;
+
+static int AppleAopT6000AdtCallback(
+    const char *const *Path,
+    const uint32_t *PathLen,
+    uint32_t Depth,
+    const char *PropName,
+    const uint8_t *PropVal,
+    uint32_t PropSize,
+    uint32_t PropRawSize,
+    void *UserCtx)
+{
+    NTASI_AOP_ADT_WALK_CTX *ctx = (NTASI_AOP_ADT_WALK_CTX *)UserCtx;
+    const char *nodeName = Path[Depth];
+    uint32_t nodeLen = PathLen[Depth];
+
+    (void)PropRawSize;
+
+    if (Depth >= 2u &&
+        AppleAdtStrEq(Path[Depth - 1u], PathLen[Depth - 1u], "aop-audio")) {
+        if (AppleAdtStrEq(nodeName, nodeLen, "audio-pdm2")) {
+            ctx->Flags |= NTASI_AOP_ADT_FLAG_PDM2_SEEN;
+            if (PropSize >= 4u) {
+                ULONG v = AppleAdtRd32(PropVal);
+                if (AppleAdtStrEq(PropName, 32u, "bytesPerSample"))
+                    ctx->Pdm.bytes_per_sample = v;
+                else if (AppleAdtStrEq(PropName, 32u, "clockSource"))
+                    ctx->Pdm.clock_source = v;
+                else if (AppleAdtStrEq(PropName, 32u, "pdmFrequency"))
+                    ctx->Pdm.pdm_frequency = v;
+                else if (AppleAdtStrEq(PropName, 32u, "pdmcFrequency"))
+                    ctx->Pdm.pdmc_frequency = v;
+                else if (AppleAdtStrEq(PropName, 32u, "slowClockSpeed"))
+                    ctx->Pdm.slow_clock_speed = v;
+                else if (AppleAdtStrEq(PropName, 32u, "fastClockSpeed"))
+                    ctx->Pdm.fast_clock_speed = v;
+                else if (AppleAdtStrEq(PropName, 32u, "channelPolaritySelect"))
+                    ctx->Pdm.channel_polarity_select = v;
+                else if (AppleAdtStrEq(PropName, 32u, "channelPhaseSelect"))
+                    ctx->Pdm.channel_phase_select = v;
+                else if (AppleAdtStrEq(PropName, 32u, "channelCount"))
+                    ctx->Pdm.channel_count = (uint8_t)v;
+                else if (AppleAdtStrEq(PropName, 32u, "micTurnOnTimeMs"))
+                    ctx->Pdm.mic_turn_on_time_ms = (uint16_t)v;
+                else if (AppleAdtStrEq(PropName, 32u, "micSettleTimeMs"))
+                    ctx->Pdm.mic_settle_time_ms = (uint16_t)v;
+            }
+        } else if (AppleAdtStrEq(nodeName, nodeLen, "dc-2400000")) {
+            ctx->Flags |= NTASI_AOP_ADT_FLAG_DC24_SEEN;
+            if (AppleAdtStrEq(PropName, 32u, "latency") && PropSize >= 4u) {
+                ctx->Pdm.latency = AppleAdtRd32(PropVal);
+            } else if (AppleAdtStrEq(PropName, 32u, "filterLengths") && PropSize >= 4u) {
+                ctx->Pdm.filter_lengths = AppleAdtRd32(PropVal);
+            } else if (AppleAdtStrEq(PropName, 32u, "ratios") && PropSize >= 3u) {
+                ctx->Pdm.ratio1 = PropVal[0];
+                ctx->Pdm.ratio2 = PropVal[1];
+                ctx->Pdm.ratio3 = PropVal[2];
+            } else if (AppleAdtStrEq(PropName, 32u, "coefficients") &&
+                       PropSize > 0u && PropSize <= NTASI_AOP_PDM_COEFF_BYTES &&
+                       (PropSize % 4u) == 0u) {
+                RtlZeroMemory(ctx->Pdm.coefficients, sizeof(ctx->Pdm.coefficients));
+                RtlCopyMemory(ctx->Pdm.coefficients, PropVal, PropSize);
+                ctx->Pdm.coefficient_count = PropSize / 4u;
+            }
+        } else if (AppleAdtStrEq(nodeName, nodeLen, "hfdc-2400000")) {
+            ctx->Flags |= NTASI_AOP_ADT_FLAG_HFDC24_SEEN;
+        }
+    } else if (Depth >= 2u &&
+               AppleAdtStrEq(Path[Depth - 1u], PathLen[Depth - 1u], "arm-io") &&
+               AppleAdtStrEq(nodeName, nodeLen, "admac-aop-audio")) {
+        if (AppleAdtStrEq(PropName, 32u, "iommu-parent") && PropSize >= 4u) {
+            ctx->AdmacIommuParent = AppleAdtRd32(PropVal);
+            ctx->Flags |= NTASI_AOP_ADT_FLAG_IOMMU_PARENT;
+        }
+    } else if (Depth >= 2u &&
+               AppleAdtStrEq(Path[Depth - 1u], PathLen[Depth - 1u], "dart-aop")) {
+        NTASI_AOP_ADT_MAPPER *entry = NULL;
+
+        if (ctx->MapperCount > 0u &&
+            ctx->Mappers[ctx->MapperCount - 1u].NodePtr == nodeName) {
+            entry = &ctx->Mappers[ctx->MapperCount - 1u];
+        } else if (ctx->MapperCount < NTASI_AOP_ADT_MAX_MAPPERS) {
+            entry = &ctx->Mappers[ctx->MapperCount++];
+            entry->NodePtr = nodeName;
+        }
+        if (entry != NULL && PropSize >= 4u) {
+            if (AppleAdtStrEq(PropName, 32u, "AAPL,phandle")) {
+                entry->Phandle = AppleAdtRd32(PropVal);
+                entry->HasPhandle = TRUE;
+            } else if (AppleAdtStrEq(PropName, 32u, "reg")) {
+                entry->Sid = AppleAdtRd32(PropVal);
+                entry->HasSid = TRUE;
+            }
+        }
+    }
+    return 1;
+}
+
+static ULONG AppleAopT6000AdmacSid(const NTASI_AOP_ADAPTER *Adapter);
+
+static BOOLEAN AppleAopReadT6000AdtParams(PNTASI_AOP_ADAPTER Adapter,
+                                           struct ntasi_aop_pdm_params *OutParams)
+{
+    PHYSICAL_ADDRESS pa;
+    PVOID probeMap;
+    PVOID fullMap;
+    uint32_t chipId;
+    uint32_t fullSize;
+    NTASI_AOP_ADT_WALK_CTX *ctx = NULL;
+    BOOLEAN applied = FALSE;
+    ULONG i;
+#if defined(_M_ARM64)
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+#else
+    uint64_t adtPa = APPLE_ADT_AURA_EL2_PA;
+#endif
+
+    Adapter->T6000AdtChipId = 0u;
+    Adapter->T6000AdtFlags = 0u;
+
+    pa.QuadPart = (LONGLONG)adtPa;
+    probeMap = MmMapIoSpaceEx(pa, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+    if (probeMap == NULL)
+        return FALSE;
+
+    chipId = AppleAdtDetectChipId((const uint8_t *)probeMap, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace(probeMap, APPLE_ADT_PROBE_BYTES);
+    if (chipId == 0u)
+        return FALSE;
+
+    Adapter->T6000AdtChipId = chipId;
+    fullSize = AppleAdtMapBytesForChip(chipId);
+    fullMap = MmMapIoSpaceEx(pa, fullSize, PAGE_READONLY);
+    if (fullMap == NULL)
+        return FALSE;
+
+    ctx = (NTASI_AOP_ADT_WALK_CTX *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                    sizeof(*ctx),
+                                                    NTASI_AOP_POOL_TAG);
+    if (ctx == NULL) {
+        MmUnmapIoSpace(fullMap, fullSize);
+        return FALSE;
+    }
+
+    ntasi_aop_pdm_params_default(&ctx->Pdm);
+    if (chipId == 0x6000u)
+        ctx->Flags |= NTASI_AOP_ADT_FLAG_CHIP_T6000;
+
+    (VOID)AppleAdtWalkProps((const uint8_t *)fullMap, fullSize,
+                            AppleAopT6000AdtCallback, ctx);
+    MmUnmapIoSpace(fullMap, fullSize);
+
+    if ((ctx->Flags & NTASI_AOP_ADT_FLAG_IOMMU_PARENT) != 0u) {
+        for (i = 0u; i < ctx->MapperCount; i++) {
+            if (ctx->Mappers[i].HasPhandle && ctx->Mappers[i].HasSid &&
+                ctx->Mappers[i].Phandle == ctx->AdmacIommuParent &&
+                ctx->Mappers[i].Sid > 0u && ctx->Mappers[i].Sid < 16u) {
+                Adapter->T6000AdmacSid = ctx->Mappers[i].Sid;
+                ctx->Flags |= NTASI_AOP_ADT_FLAG_SID_RESOLVED;
+                break;
+            }
+        }
+    }
+
+    if ((ctx->Flags & (NTASI_AOP_ADT_FLAG_PDM2_SEEN | NTASI_AOP_ADT_FLAG_DC24_SEEN)) ==
+        (NTASI_AOP_ADT_FLAG_PDM2_SEEN | NTASI_AOP_ADT_FLAG_DC24_SEEN)) {
+        uint32_t implied = ntasi_aop_pdm_tap_count(ctx->Pdm.filter_lengths);
+        if (ntasi_aop_pdm_params_validate(&ctx->Pdm) == NTASI_AOP_OK &&
+            implied == ctx->Pdm.coefficient_count) {
+            *OutParams = ctx->Pdm;
+            ctx->Flags |= NTASI_AOP_ADT_FLAG_PDM_APPLIED;
+            applied = TRUE;
+        } else {
+            ctx->Flags |= NTASI_AOP_ADT_FLAG_PDM_INVALID;
+        }
+    } else if ((ctx->Flags & (NTASI_AOP_ADT_FLAG_PDM2_SEEN |
+                              NTASI_AOP_ADT_FLAG_DC24_SEEN)) != 0u) {
+        ctx->Flags |= NTASI_AOP_ADT_FLAG_PDM_INVALID;
+    }
+
+    Adapter->T6000AdtFlags = ctx->Flags;
+    ExFreePoolWithTag(ctx, NTASI_AOP_POOL_TAG);
+    return applied;
+}
+
 NTSTATUS AppleAopReadPdmParams(PNTASI_AOP_ADAPTER Adapter)
 {
     uint32_t implied;
 
+    Adapter->PdmFromAcpi = FALSE;
+    Adapter->PdmFromAdt = FALSE;
+
     /*
-     * ACPI first, the compiled-in J414s table second.  Both go through the
-     * same validation below, so a blob that disagrees with filterLengths is
-     * refused rather than trusted for having come from firmware.
+     * ACPI first, live T6000 ADT second, compiled-in J414s table last.
+     * All go through the same validation below.
      */
     if (AppleAopReadAcpiPdmBlob(Adapter, &Adapter->Pdm)) {
         Adapter->PdmFromAcpi = TRUE;
+    } else if (Adapter->IsT6000 && AppleAopReadT6000AdtParams(Adapter, &Adapter->Pdm)) {
+        Adapter->PdmFromAdt = TRUE;
     } else {
         ntasi_aop_pdm_params_default(&Adapter->Pdm);
-        Adapter->PdmFromAcpi = FALSE;
     }
 
     implied = ntasi_aop_pdm_tap_count(Adapter->Pdm.filter_lengths);
@@ -1159,40 +1845,60 @@ static NTSTATUS AppleAopConfigureAudio(PNTASI_AOP_ADAPTER Adapter)
         ULONG index;
 
         for (index = 0; index < RTL_NUMBER_OF(devices); index++) {
+            Adapter->AfkDebug[11] = 1u + index;
             if (ntasi_aop_build_attach_device(devices[index], buffer, sizeof(buffer),
-                                              &length) != NTASI_AOP_OK)
+                                              &length) != NTASI_AOP_OK) {
+                Adapter->AfkDebug[12] = (ULONG)STATUS_INTERNAL_ERROR;
                 return STATUS_INTERNAL_ERROR;
+            }
             status = AppleAopEpicCall(Adapter, buffer, (ULONG)length, NULL);
-            if (!NT_SUCCESS(status))
+            if (!NT_SUCCESS(status)) {
+                Adapter->AfkDebug[12] = (ULONG)status;
                 return status;
+            }
         }
     }
     Adapter->AudioAttached = TRUE;
     Adapter->Telemetry.AudioAttached = 1;
     Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_AUDIO_ATTACH;
 
-    if (ntasi_aop_build_lpai_message(buffer, sizeof(buffer), &length) != NTASI_AOP_OK)
+    Adapter->AfkDebug[11] = 4u;
+    if (ntasi_aop_build_lpai_message(buffer, sizeof(buffer), &length) != NTASI_AOP_OK) {
+        Adapter->AfkDebug[12] = (ULONG)STATUS_INTERNAL_ERROR;
         return STATUS_INTERNAL_ERROR;
+    }
     status = AppleAopEpicCall(Adapter, buffer, (ULONG)length, NULL);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        Adapter->AfkDebug[12] = (ULONG)status;
         return status;
+    }
 
     if (!Adapter->PdmValidated)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
+    Adapter->AfkDebug[11] = 5u;
     if (ntasi_aop_build_pdm_message(&Adapter->Pdm, buffer, sizeof(buffer), &length) !=
-        NTASI_AOP_OK)
+        NTASI_AOP_OK) {
+        Adapter->AfkDebug[12] = (ULONG)STATUS_INTERNAL_ERROR;
         return STATUS_INTERNAL_ERROR;
+    }
     status = AppleAopEpicCall(Adapter, buffer, (ULONG)length, NULL);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        Adapter->AfkDebug[12] = (ULONG)status;
         return status;
+    }
 
+    Adapter->AfkDebug[11] = 6u;
     if (ntasi_aop_build_decimator_message(&Adapter->Pdm, buffer, sizeof(buffer),
-                                          &length) != NTASI_AOP_OK)
+                                          &length) != NTASI_AOP_OK) {
+        Adapter->AfkDebug[12] = (ULONG)STATUS_INTERNAL_ERROR;
         return STATUS_INTERNAL_ERROR;
+    }
     status = AppleAopEpicCall(Adapter, buffer, (ULONG)length, NULL);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        Adapter->AfkDebug[12] = (ULONG)status;
         return status;
+    }
 
     Adapter->AudioConfigured = TRUE;
     Adapter->Telemetry.AudioConfigured = 1;
@@ -1234,8 +1940,38 @@ static NTSTATUS AppleAopSetPowerState(PNTASI_AOP_ADAPTER Adapter,
  * Asahi Linux's apple-dart.c and t600x-die0.dtsi for the register and SID
  * assignments.
  */
-#define NTASI_AOP_DART_T6000_STREAM_ENABLE  0x00fcu
-#define NTASI_AOP_DART_T6000_BYPASS_SUPPORT 0x00000001u
+#define NTASI_AOP_DART_T6000_STREAM_ENABLE   0x00fcu
+#define NTASI_AOP_DART_T6000_BYPASS_SUPPORT  0x00000001u
+#define NTASI_AOP_DART_T6000_TLBCMD          0x0020u
+#define NTASI_AOP_DART_T6000_TLBBUSY         (1u << 2)
+#define NTASI_AOP_DART_T6000_TLBFLUSH        (1u << 20)
+#define NTASI_AOP_DART_T6000_TLBSEL          0x0034u
+#define NTASI_AOP_DART_T6000_ERROR           0x0040u
+#define NTASI_AOP_DART_T6000_LOCK            0x0060u
+#define NTASI_AOP_DART_T6000_LOCKED          (1u << 15)
+#define NTASI_AOP_DART_T6000_TCR_BASE        0x0100u
+#define NTASI_AOP_DART_T6000_TTBR_BASE       0x0200u
+#define NTASI_AOP_DART_T6000_TTBR_STRIDE     0x0010u
+#define NTASI_AOP_DART_T6000_TTBR_COUNT      4u
+#define NTASI_AOP_DART_T6000_TCR_TRANSLATE   (1u << 7)
+#define NTASI_AOP_DART_T6000_TCR_BYPASS_DAPF (1u << 12)
+#define NTASI_AOP_DART_T6000_TCR_TRANSLATE_BYPASS_DAPF \
+    (NTASI_AOP_DART_T6000_TCR_TRANSLATE | NTASI_AOP_DART_T6000_TCR_BYPASS_DAPF)
+#define NTASI_AOP_DART_T6000_TCR_BYPASS      ((1u << 8) | (1u << 12))
+#define NTASI_AOP_DART_T6000_TTBR_VALID      (1u << 31)
+#define NTASI_AOP_DART_T6000_TTBR_ADDR_MASK  0x7fffffffu
+#define NTASI_AOP_DART_T6000_ADMAC_SID       7u
+#define NTASI_AOP_DART_T6000_PTE_OFFSET_MASK 0x000000fffffffc00ull
+#define NTASI_AOP_DART_T6000_PTE_L1_FLAGS    0x1ull
+#define NTASI_AOP_DART_T6000_PTE_L2_FLAGS    ((0xfffull << 40) | 0x1ull)
+#define NTASI_AOP_T6000_ADMAC_IOVA_BASE      0x40000000ull
+
+static ULONG AppleAopT6000AdmacSid(const NTASI_AOP_ADAPTER *Adapter)
+{
+    return (Adapter->T6000AdmacSid > 0u && Adapter->T6000AdmacSid < 16u)
+               ? Adapter->T6000AdmacSid
+               : NTASI_AOP_DART_T6000_ADMAC_SID;
+}
 
 typedef struct _NTASI_AOP_DART_LAYOUT {
     ULONG TcrBase;
@@ -1261,18 +1997,192 @@ static VOID AppleAopDartReadTcr(PNTASI_AOP_ADAPTER Adapter,
                                const NTASI_AOP_DART_LAYOUT *Layout)
 {
     PVOID dart = Adapter->Mapped[NTASI_AOP_RES_DART];
+    ULONG admacSid = Adapter->IsT6000 ? AppleAopT6000AdmacSid(Adapter)
+                                      : Layout->AdmacSid;
 
     Adapter->Telemetry.DartTcrStreamAop =
         AppleAopRead32(dart, Layout->TcrBase + NTASI_AOP_DART_STREAM_AOP * 4u);
     Adapter->Telemetry.DartTcrStreamAdmac =
-        AppleAopRead32(dart, Layout->TcrBase + Layout->AdmacSid * 4u);
+        AppleAopRead32(dart, Layout->TcrBase + admacSid * 4u);
     Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DART_TCR;
+}
+
+static NTSTATUS AppleAopT6000DartFlushSid(PVOID Dart, ULONG Sid)
+{
+    ULONG waited;
+
+    for (waited = 0u; waited < 1000u; waited++) {
+        if ((AppleAopRead32(Dart, NTASI_AOP_DART_T6000_TLBCMD) &
+             NTASI_AOP_DART_T6000_TLBBUSY) == 0u) {
+            break;
+        }
+        KeStallExecutionProcessor(1);
+    }
+    if (waited == 1000u)
+        return STATUS_IO_TIMEOUT;
+
+    AppleAopWrite32(Dart, NTASI_AOP_DART_T6000_TLBSEL, 1u << Sid);
+    AppleAopWrite32(Dart, NTASI_AOP_DART_T6000_TLBCMD, NTASI_AOP_DART_T6000_TLBFLUSH);
+    for (waited = 0u; waited < 1000u; waited++) {
+        if ((AppleAopRead32(Dart, NTASI_AOP_DART_T6000_TLBCMD) &
+             NTASI_AOP_DART_T6000_TLBBUSY) == 0u) {
+            return STATUS_SUCCESS;
+        }
+        KeStallExecutionProcessor(1);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static VOID AppleAopT6000AdmacDartUninstall(PNTASI_AOP_ADAPTER Adapter)
+{
+    if (Adapter->T6000AdmacDartInstalled &&
+        Adapter->Mapped[NTASI_AOP_RES_DART] != NULL) {
+        PVOID dart = Adapter->Mapped[NTASI_AOP_RES_DART];
+        const ULONG sid = AppleAopT6000AdmacSid(Adapter);
+        const ULONG mask = 1u << sid;
+        const ULONG tcrOff = NTASI_AOP_DART_T6000_TCR_BASE + sid * 4u;
+        const ULONG ttbr0Off = NTASI_AOP_DART_T6000_TTBR_BASE +
+                               sid * NTASI_AOP_DART_T6000_TTBR_STRIDE;
+        ULONG stren;
+        ULONG j;
+
+        stren = AppleAopRead32(dart, NTASI_AOP_DART_T6000_STREAM_ENABLE);
+        AppleAopWrite32(dart, NTASI_AOP_DART_T6000_STREAM_ENABLE, stren & ~mask);
+        AppleAopWrite32(dart, tcrOff, 0u);
+        for (j = 0u; j < NTASI_AOP_DART_T6000_TTBR_COUNT; j++)
+            AppleAopWrite32(dart, ttbr0Off + j * 4u, 0u);
+        AppleAopWrite32(dart, tcrOff, NTASI_AOP_DART_T6000_TCR_BYPASS);
+        KeMemoryBarrier();
+        (VOID)AppleAopT6000DartFlushSid(dart, sid);
+        stren = AppleAopRead32(dart, NTASI_AOP_DART_T6000_STREAM_ENABLE);
+        AppleAopWrite32(dart, NTASI_AOP_DART_T6000_STREAM_ENABLE, stren | mask);
+    }
+
+    Adapter->T6000AdmacDartInstalled = FALSE;
+    AppleAopFreeShared(&Adapter->DartTables);
+}
+
+static NTSTATUS AppleAopT6000AdmacDartInstall(PNTASI_AOP_ADAPTER Adapter)
+{
+    PVOID dart = Adapter->Mapped[NTASI_AOP_RES_DART];
+    const ULONG sid = AppleAopT6000AdmacSid(Adapter);
+    const ULONG mask = 1u << sid;
+    const ULONG tcrOff = NTASI_AOP_DART_T6000_TCR_BASE + sid * 4u;
+    const ULONG ttbr0Off = NTASI_AOP_DART_T6000_TTBR_BASE +
+                           sid * NTASI_AOP_DART_T6000_TTBR_STRIDE;
+    ULONG pages;
+    ULONG p;
+    ULONG j;
+    ULONG err;
+    ULONG stren;
+    ULONG ttbr;
+    ULONGLONG l1Pa;
+    ULONGLONG l2Pa;
+    ULONGLONG ringPa;
+    ULONGLONG l2Field;
+    PULONGLONG l1;
+    PULONGLONG l2;
+    NTSTATUS status;
+
+    if (!Adapter->IsT6000 || dart == NULL || Adapter->Ring.Virtual == NULL ||
+        Adapter->Plan.mapped_bytes == 0u ||
+        (Adapter->Plan.mapped_bytes % NTASI_AOP_DART_PAGE_SIZE) != 0u)
+        return STATUS_INVALID_PARAMETER;
+
+    if ((AppleAopRead32(dart, NTASI_AOP_DART_T6000_LOCK) &
+         NTASI_AOP_DART_T6000_LOCKED) != 0u)
+        return STATUS_ACCESS_DENIED;
+
+    pages = Adapter->Plan.mapped_bytes / NTASI_AOP_DART_PAGE_SIZE;
+    if (pages == 0u || pages > 2048u)
+        return STATUS_INVALID_PARAMETER;
+
+    status = AppleAopAllocateSharedWithCache(2u * NTASI_AOP_DART_PAGE_SIZE,
+                                             MmNonCached,
+                                             &Adapter->DartTables);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    l1Pa = (ULONGLONG)Adapter->DartTables.Physical.QuadPart;
+    l2Pa = l1Pa + NTASI_AOP_DART_PAGE_SIZE;
+    ringPa = (ULONGLONG)Adapter->Ring.Physical.QuadPart;
+    if (((l1Pa | l2Pa | ringPa) & (NTASI_AOP_DART_PAGE_SIZE - 1ull)) != 0ull) {
+        AppleAopFreeShared(&Adapter->DartTables);
+        return STATUS_INVALID_ADDRESS;
+    }
+
+    if (((l1Pa >> 12) & ~(ULONGLONG)NTASI_AOP_DART_T6000_TTBR_ADDR_MASK) != 0ull) {
+        AppleAopFreeShared(&Adapter->DartTables);
+        return STATUS_INVALID_ADDRESS;
+    }
+    ttbr = (ULONG)(l1Pa >> 12) | NTASI_AOP_DART_T6000_TTBR_VALID;
+
+    l1 = (PULONGLONG)Adapter->DartTables.Virtual;
+    l2 = (PULONGLONG)((PUCHAR)Adapter->DartTables.Virtual + NTASI_AOP_DART_PAGE_SIZE);
+
+    l2Field = ((l2Pa >> 14) << 10) & NTASI_AOP_DART_T6000_PTE_OFFSET_MASK;
+    if ((l2Field >> 10) != (l2Pa >> 14)) {
+        AppleAopFreeShared(&Adapter->DartTables);
+        return STATUS_INVALID_ADDRESS;
+    }
+    l1[(SIZE_T)(NTASI_AOP_T6000_ADMAC_IOVA_BASE >> 25)] =
+        l2Field | NTASI_AOP_DART_T6000_PTE_L1_FLAGS;
+
+    for (p = 0u; p < pages; p++) {
+        ULONGLONG pa = ringPa + (ULONGLONG)p * NTASI_AOP_DART_PAGE_SIZE;
+        ULONGLONG pField = ((pa >> 14) << 10) & NTASI_AOP_DART_T6000_PTE_OFFSET_MASK;
+
+        if ((pField >> 10) != (pa >> 14)) {
+            AppleAopFreeShared(&Adapter->DartTables);
+            return STATUS_INVALID_ADDRESS;
+        }
+        l2[p] = pField | NTASI_AOP_DART_T6000_PTE_L2_FLAGS;
+    }
+
+    KeMemoryBarrier();
+
+    /* Program ADMAC SID ONLY with BYPASS_DAPF; never touch SID 0 (AOP RTKit). */
+    stren = AppleAopRead32(dart, NTASI_AOP_DART_T6000_STREAM_ENABLE);
+    AppleAopWrite32(dart, NTASI_AOP_DART_T6000_STREAM_ENABLE, stren & ~mask);
+    AppleAopWrite32(dart, tcrOff, 0u);
+    err = AppleAopRead32(dart, NTASI_AOP_DART_T6000_ERROR);
+    if (err != 0u)
+        AppleAopWrite32(dart, NTASI_AOP_DART_T6000_ERROR, err);
+    AppleAopWrite32(dart, ttbr0Off, ttbr);
+    for (j = 1u; j < NTASI_AOP_DART_T6000_TTBR_COUNT; j++)
+        AppleAopWrite32(dart, ttbr0Off + j * 4u, 0u);
+    KeMemoryBarrier();
+    AppleAopWrite32(dart, tcrOff, NTASI_AOP_DART_T6000_TCR_TRANSLATE_BYPASS_DAPF);
+    Adapter->T6000AdmacDartInstalled = TRUE;
+
+    status = AppleAopT6000DartFlushSid(dart, sid);
+    if (!NT_SUCCESS(status)) {
+        AppleAopT6000AdmacDartUninstall(Adapter);
+        return status;
+    }
+
+    stren = AppleAopRead32(dart, NTASI_AOP_DART_T6000_STREAM_ENABLE);
+    AppleAopWrite32(dart, NTASI_AOP_DART_T6000_STREAM_ENABLE, stren | mask);
+
+    if (AppleAopRead32(dart, tcrOff) != NTASI_AOP_DART_T6000_TCR_TRANSLATE_BYPASS_DAPF ||
+        AppleAopRead32(dart, ttbr0Off) != ttbr ||
+        (AppleAopRead32(dart, NTASI_AOP_DART_T6000_STREAM_ENABLE) & mask) == 0u) {
+        AppleAopT6000AdmacDartUninstall(Adapter);
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+
+    Adapter->Ring.DeviceAddress = NTASI_AOP_T6000_ADMAC_IOVA_BASE;
+    Adapter->Telemetry.DartTcrStreamAdmac = NTASI_AOP_DART_T6000_TCR_TRANSLATE_BYPASS_DAPF;
+    Adapter->Telemetry.DartTtbrStreamAdmac = ttbr;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS AppleAopDartInspect(PNTASI_AOP_ADAPTER Adapter)
 {
     const NTASI_AOP_DART_LAYOUT *layout =
         Adapter->IsT6000 ? &AppleAopDartT6000 : &AppleAopDartT8110;
+    ULONG admacSid = Adapter->IsT6000 ? AppleAopT6000AdmacSid(Adapter)
+                                      : layout->AdmacSid;
     PVOID dart = Adapter->Mapped[NTASI_AOP_RES_DART];
     NTASI_AOP_DATAPATH_STATE state = NtasiAopDataPathBlockedNoDart;
     ULONG log2PageSize;
@@ -1293,7 +2203,7 @@ NTSTATUS AppleAopDartInspect(PNTASI_AOP_ADAPTER Adapter)
         geometryValid =
             (Adapter->Telemetry.DartParams2 & NTASI_AOP_DART_T6000_BYPASS_SUPPORT) != 0;
         enabledStreams = AppleAopRead32(dart, NTASI_AOP_DART_T6000_STREAM_ENABLE);
-        requiredStreams = (1u << NTASI_AOP_DART_STREAM_AOP) | (1u << layout->AdmacSid);
+        requiredStreams = (1u << NTASI_AOP_DART_STREAM_AOP) | (1u << admacSid);
     } else {
         Adapter->Telemetry.DartParams3 = AppleAopRead32(dart, NTASI_DART_T8110_PARAMS3_OFFSET);
         Adapter->Telemetry.DartParams4 = AppleAopRead32(dart, NTASI_DART_T8110_PARAMS4_OFFSET);
@@ -1306,20 +2216,33 @@ NTSTATUS AppleAopDartInspect(PNTASI_AOP_ADAPTER Adapter)
     Adapter->Telemetry.DartTtbrStreamAop =
         AppleAopRead32(dart, layout->TtbrBase + NTASI_AOP_DART_STREAM_AOP * layout->TtbrStride);
     Adapter->Telemetry.DartTtbrStreamAdmac =
-        AppleAopRead32(dart, layout->TtbrBase + layout->AdmacSid * layout->TtbrStride);
+        AppleAopRead32(dart, layout->TtbrBase + admacSid * layout->TtbrStride);
     Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_DART_TTBR;
 
-    if (!geometryValid || log2PageSize != NTASI_DART_T8110_PAGE_SHIFT)
+    if (!geometryValid || log2PageSize != NTASI_DART_T8110_PAGE_SHIFT) {
         state = NtasiAopDataPathBlockedParams;
-    else if (((Adapter->Telemetry.DartTcrStreamAop |
-               Adapter->Telemetry.DartTcrStreamAdmac) & layout->TranslateOrRemap) != 0)
+    } else if (Adapter->IsT6000 && Adapter->T6000AdmacDartInstalled) {
+        if ((Adapter->Telemetry.DartTcrStreamAop & layout->TranslateOrRemap) != 0u ||
+            (Adapter->Telemetry.DartTcrStreamAop & layout->BypassDart) == 0u ||
+            (Adapter->Telemetry.DartTcrStreamAdmac &
+             NTASI_AOP_DART_T6000_TCR_TRANSLATE) == 0u ||
+            (Adapter->Telemetry.DartTtbrStreamAdmac &
+             NTASI_AOP_DART_T6000_TTBR_VALID) == 0u ||
+            (enabledStreams & requiredStreams) != requiredStreams) {
+            state = NtasiAopDataPathBlockedStreamOff;
+        } else {
+            state = NtasiAopDataPathBypass;
+        }
+    } else if (((Adapter->Telemetry.DartTcrStreamAop |
+                 Adapter->Telemetry.DartTcrStreamAdmac) & layout->TranslateOrRemap) != 0) {
         state = NtasiAopDataPathBlockedTranslate;
-    else if (((Adapter->Telemetry.DartTcrStreamAop &
-               Adapter->Telemetry.DartTcrStreamAdmac) & layout->BypassDart) == 0 ||
-             (enabledStreams & requiredStreams) != requiredStreams)
+    } else if (((Adapter->Telemetry.DartTcrStreamAop &
+                 Adapter->Telemetry.DartTcrStreamAdmac) & layout->BypassDart) == 0 ||
+               (enabledStreams & requiredStreams) != requiredStreams) {
         state = NtasiAopDataPathBlockedStreamOff;
-    else
+    } else {
         state = NtasiAopDataPathBypass;
+    }
 
 done:
     Adapter->Telemetry.DataPathState = state;
@@ -1332,7 +2255,6 @@ done:
 NTSTATUS AppleAopBringUp(PNTASI_AOP_ADAPTER Adapter)
 {
     NTSTATUS status;
-    ULONG slot;
 
     Adapter->Mailbox = (PUCHAR)Adapter->Mapped[NTASI_AOP_RES_ASC] + NTASI_AOP_MBOX_OFFSET;
 
@@ -1385,17 +2307,9 @@ NTSTATUS AppleAopBringUp(PNTASI_AOP_ADAPTER Adapter)
 
     ntasi_aop_call_table_init(&Adapter->Calls);
 
-    for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
-        if (!Adapter->Endpoints[slot].Present)
-            continue;
-        /*
-         * One endpoint refusing to start is not fatal: the AOP publishes
-         * accelerometer, gyro, ALS and wake-hint endpoints this driver has no
-         * use for, and a machine that lacks one of them must still reach the
-         * microphone.
-         */
-        (VOID)AppleAopAfkStartEndpoint(Adapter, slot);
-    }
+    status = AppleAopStartAllAfkEndpoints(Adapter);
+    if (!NT_SUCCESS(status))
+        return status;
 
     status = AppleAopFindAudioService(Adapter);
     if (!NT_SUCCESS(status))
@@ -1524,7 +2438,15 @@ NTSTATUS AppleAopCaptureConfigure(PNTASI_AOP_ADAPTER Adapter, ULONG PeriodBytes,
 
     AppleAopCaptureRelease(Adapter);
 
-    status = AppleAopAllocateShared(Adapter->Plan.mapped_bytes, &Adapter->Ring);
+    /*
+     * aop_admac on T6000 is non-coherent; match AppleMcaDma.c by allocating
+     * the DMA capture ring MmNonCached on T6000 so the CPU always reads live
+     * samples instead of stale cache lines.
+     */
+    status = AppleAopAllocateSharedWithCache(
+        Adapter->Plan.mapped_bytes,
+        Adapter->IsT6000 ? MmNonCached : MmCached,
+        &Adapter->Ring);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -1538,7 +2460,16 @@ NTSTATUS AppleAopCaptureConfigure(PNTASI_AOP_ADAPTER Adapter, ULONG PeriodBytes,
         return STATUS_INVALID_ADDRESS;
     }
 
+    if (Adapter->IsT6000) {
+        status = AppleAopT6000AdmacDartInstall(Adapter);
+        if (!NT_SUCCESS(status)) {
+            AppleAopCaptureRelease(Adapter);
+            return status;
+        }
+    }
+
     Adapter->Submitted = 0;
+    Adapter->Reclaimed = 0;
     Adapter->PacketsCompleted = 0;
     Adapter->LastPeriodIndex = 0;
 
@@ -1557,6 +2488,7 @@ NTSTATUS AppleAopCaptureConfigure(PNTASI_AOP_ADAPTER Adapter, ULONG PeriodBytes,
 
 VOID AppleAopCaptureRelease(PNTASI_AOP_ADAPTER Adapter)
 {
+    AppleAopT6000AdmacDartUninstall(Adapter);
     AppleAopFreeShared(&Adapter->Ring);
     Adapter->CaptureAvailable = FALSE;
     Adapter->Telemetry.CaptureAvailable = 0;
@@ -1584,21 +2516,33 @@ NTSTATUS AppleAopCaptureStart(PNTASI_AOP_ADAPTER Adapter)
         ntasi_aop_capture_fifoctl(&fifoctl) != NTASI_AOP_OK)
         return STATUS_INTERNAL_ERROR;
 
-    /* Power the front end: off/idle -> "pw1 " -> "pwrd", never skipping. */
+    /*
+     * Power ADMAC on first ("idle" -> "pw1 "), arm RX channel 1, and ONLY THEN
+     * transition hpai to "pwrd" (matching AppleAopT8152Hw.c and aop_audio.py).
+     */
     status = AppleAopSetPowerState(Adapter, NTASI_AOP_PSTATE_OFF, NTASI_AOP_PSTATE_IDLE);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = AppleAopSetPowerState(Adapter, NTASI_AOP_PSTATE_IDLE, NTASI_AOP_PSTATE_ON);
     if (!NT_SUCCESS(status))
         return status;
 
     sramSize = AppleAopAdmacRead(Adapter, NTASI_ADMAC_REG_RX_SRAM_SIZE);
-    if (ntasi_admac_alloc_carveout(sramSize, &allocated, &carveout) != NTASI_ADMAC_OK)
+    if (ntasi_admac_alloc_carveout(sramSize, &allocated, &carveout) != NTASI_ADMAC_OK) {
+        (VOID)AppleAopSetPowerState(Adapter, NTASI_AOP_PSTATE_IDLE, NTASI_AOP_PSTATE_OFF);
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
     AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_ctl(channel),
-                       NTASI_ADMAC_CHAN_CTL_RST_RINGS);
+                       NTASI_ADMAC_CHAN_CTL_RST_RINGS | 0x2u);
     AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_ctl(channel), 0);
+    if ((AppleAopAdmacRead(Adapter, ntasi_admac_reg_desc_ring(channel)) &
+         NTASI_ADMAC_RING_ERR) != 0u) {
+        AppleAopAdmacWrite(Adapter, ntasi_admac_reg_desc_ring(channel),
+                           NTASI_ADMAC_RING_ERR);
+    }
+    if ((AppleAopAdmacRead(Adapter, ntasi_admac_reg_report_ring(channel)) &
+         NTASI_ADMAC_RING_ERR) != 0u) {
+        AppleAopAdmacWrite(Adapter, ntasi_admac_reg_report_ring(channel),
+                           NTASI_ADMAC_RING_ERR);
+    }
     AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_sram_carveout(channel), carveout);
     AppleAopAdmacWrite(Adapter, ntasi_admac_reg_bus_width(channel), busWidth);
     AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_fifoctl(channel), fifoctl);
@@ -1619,15 +2563,35 @@ NTSTATUS AppleAopCaptureStart(PNTASI_AOP_ADAPTER Adapter)
      */
     WdfSpinLockAcquire(Adapter->HwLock);
     Adapter->Submitted = 0;
+    Adapter->Reclaimed = 0;
     Adapter->PacketsCompleted = 0;
     Adapter->LastPeriodIndex = 0;
+    Adapter->CaptureReadPos = 0;
+    Adapter->StreamByteOffset = 0;
+    Adapter->StreamFramesTransferred = 0;
+    Adapter->StreamLastPacketQpc = 0;
+
+    if (Adapter->Ring.Virtual != NULL && Adapter->Plan.ring_bytes != 0u) {
+        RtlZeroMemory(Adapter->Ring.Virtual, Adapter->Plan.ring_bytes);
+        KeMemoryBarrier();
+    }
 
     /* Prime the descriptor ring; it is 4 slots deep. */
     for (index = 0; index < NTASI_ADMAC_RING_DEPTH && index < Adapter->Plan.periods;
          index++) {
+        if ((AppleAopAdmacRead(Adapter, ntasi_admac_reg_desc_ring(channel)) &
+             NTASI_ADMAC_RING_FULL) != 0u) {
+            break;
+        }
         status = AppleAopAdmacSubmitDescriptor(Adapter);
         if (!NT_SUCCESS(status)) {
+            AppleAopAdmacWrite(Adapter, ntasi_admac_reg_stop_for(channel),
+                               ntasi_admac_start_stop_bit(channel));
+            AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_ctl(channel),
+                               NTASI_ADMAC_CHAN_CTL_RST_RINGS);
             WdfSpinLockRelease(Adapter->HwLock);
+            (VOID)AppleAopSetPowerState(Adapter, NTASI_AOP_PSTATE_IDLE,
+                                        NTASI_AOP_PSTATE_OFF);
             return status;
         }
     }
@@ -1636,6 +2600,20 @@ NTSTATUS AppleAopCaptureStart(PNTASI_AOP_ADAPTER Adapter)
                        ntasi_admac_start_stop_bit(channel));
     Adapter->CaptureRunning = TRUE;
     WdfSpinLockRelease(Adapter->HwLock);
+
+    status = AppleAopSetPowerState(Adapter, NTASI_AOP_PSTATE_IDLE, NTASI_AOP_PSTATE_ON);
+    if (!NT_SUCCESS(status)) {
+        WdfSpinLockAcquire(Adapter->HwLock);
+        Adapter->CaptureRunning = FALSE;
+        WdfSpinLockRelease(Adapter->HwLock);
+        AppleAopAdmacWrite(Adapter, ntasi_admac_reg_stop_for(channel),
+                           ntasi_admac_start_stop_bit(channel));
+        AppleAopAdmacWrite(Adapter, ntasi_admac_reg_chan_ctl(channel),
+                           NTASI_ADMAC_CHAN_CTL_RST_RINGS);
+        (VOID)AppleAopSetPowerState(Adapter, NTASI_AOP_PSTATE_IDLE,
+                                    NTASI_AOP_PSTATE_OFF);
+        return status;
+    }
 
     WdfTimerStart(Adapter->CaptureTimer,
                   WDF_REL_TIMEOUT_IN_MS(NTASI_AOP_CAPTURE_POLL_MS));
@@ -1663,6 +2641,9 @@ VOID AppleAopCaptureStop(PNTASI_AOP_ADAPTER Adapter)
 
     WdfTimerStop(Adapter->CaptureTimer, TRUE);
 
+    if (Adapter->AudioConfigured)
+        (VOID)AppleAopSetPowerState(Adapter, NTASI_AOP_PSTATE_ON, NTASI_AOP_PSTATE_IDLE);
+
     if (Adapter->Mapped[NTASI_AOP_RES_ADMAC] != NULL) {
         AppleAopAdmacWrite(Adapter, ntasi_admac_reg_stop_for(channel),
                            ntasi_admac_start_stop_bit(channel));
@@ -1670,10 +2651,8 @@ VOID AppleAopCaptureStop(PNTASI_AOP_ADAPTER Adapter)
                            NTASI_ADMAC_CHAN_CTL_RST_RINGS);
     }
 
-    if (Adapter->AudioConfigured) {
-        (VOID)AppleAopSetPowerState(Adapter, NTASI_AOP_PSTATE_ON, NTASI_AOP_PSTATE_IDLE);
+    if (Adapter->AudioConfigured)
         (VOID)AppleAopSetPowerState(Adapter, NTASI_AOP_PSTATE_IDLE, NTASI_AOP_PSTATE_OFF);
-    }
 }
 
 /*
@@ -1717,63 +2696,161 @@ NTSTATUS AppleAopCapturePosition(PNTASI_AOP_ADAPTER Adapter, PULONG Position)
  * doing it on a timer costs latency and nothing else, which is exactly the
  * trade that lets first light happen without a GSIV.
  */
+static VOID AppleAopDeliverCaptureFramesLocked(PNTASI_AOP_ADAPTER Adapter,
+                                               const VOID *Src3chF32,
+                                               ULONG Frames)
+{
+    ULONG framesLeft = Frames;
+    ULONG srcFrame = 0;
+    ULONG totalBytes;
+
+    if (Adapter->StreamPacketBuffer == NULL || Adapter->StreamPacketCount == 0 ||
+        Adapter->StreamPacketSize == 0 || Adapter->StreamFrameBytes == 0)
+        return;
+
+    totalBytes = Adapter->StreamPacketCount * Adapter->StreamPacketSize;
+
+    while (framesLeft > 0) {
+        ULONG inPacket = Adapter->StreamByteOffset % Adapter->StreamPacketSize;
+        ULONG spaceBytes = Adapter->StreamPacketSize - inPacket;
+        ULONG spaceFrames = spaceBytes / Adapter->StreamFrameBytes;
+        ULONG chunkFrames = (framesLeft < spaceFrames) ? framesLeft : spaceFrames;
+        PUCHAR dst = Adapter->StreamPacketBuffer + Adapter->StreamByteOffset;
+
+        if (chunkFrames == 0) {
+            Adapter->StreamByteOffset = 0;
+            break;
+        }
+
+        if (Adapter->MicGainShift > 0u) {
+            uint32_t scaled[64u * 3u];
+            const uint32_t *src = ((const uint32_t *)Src3chF32) +
+                                  (SIZE_T)srcFrame * 3u;
+            ULONG sampleCount;
+            ULONG s;
+
+            if (chunkFrames > 64u)
+                chunkFrames = 64u;
+            sampleCount = chunkFrames * 3u;
+            for (s = 0u; s < sampleCount; s++)
+                scaled[s] = ntasi_aop_f32_bits_scale_pow2(src[s],
+                                                          Adapter->MicGainShift);
+            ntasi_t8152_convert_hpai_frames(
+                scaled, dst, chunkFrames,
+                Adapter->StreamChannels, Adapter->StreamBitsPerSample,
+                Adapter->StreamIsFloat != FALSE);
+        } else {
+            ntasi_t8152_convert_hpai_frames(
+                ((const uint32_t *)Src3chF32) + (SIZE_T)srcFrame * 3u,
+                dst, chunkFrames,
+                Adapter->StreamChannels, Adapter->StreamBitsPerSample,
+                Adapter->StreamIsFloat != FALSE);
+        }
+
+        Adapter->StreamByteOffset += chunkFrames * Adapter->StreamFrameBytes;
+        Adapter->StreamFramesTransferred += chunkFrames;
+        srcFrame += chunkFrames;
+        framesLeft -= chunkFrames;
+
+        if (Adapter->StreamByteOffset % Adapter->StreamPacketSize == 0) {
+            LARGE_INTEGER qpc = KeQueryPerformanceCounter(NULL);
+            ULONG completed = (ULONG)Adapter->PacketsCompleted;
+
+            Adapter->StreamLastPacketQpc = (ULONGLONG)qpc.QuadPart;
+            Adapter->PacketsCompleted++;
+            Adapter->Telemetry.PacketsCompleted = Adapter->PacketsCompleted;
+            if (Adapter->StreamByteOffset >= totalBytes)
+                Adapter->StreamByteOffset = 0;
+
+            if (Adapter->Stream != NULL) {
+                (VOID)AcxRtStreamNotifyPacketComplete(Adapter->Stream, completed,
+                                                      Adapter->StreamLastPacketQpc);
+            }
+        }
+    }
+}
+
 VOID AppleAopCapturePoll(PNTASI_AOP_ADAPTER Adapter)
 {
     ULONG channel = ntasi_aop_capture_channel();
     ULONG reports = 0;
-    ULONG position = 0;
-    ULONG periodIndex;
+    ULONG descRing;
+    ULONG reportRing;
+    BOOLEAN ringErr = FALSE;
     ULONG index;
 
     if (!Adapter->CaptureRunning)
         return;
 
-    (VOID)AppleAopCaptureResidue(Adapter, &reports);
     Adapter->Telemetry.PollTicks++;
     /*
      * MSI NEVER DELIVERS ON THIS PLATFORM, so this timer is the capture path's
      * only completion drain -- the same rule Bluetooth runs under.  With this
      * bit clear, PollTicks/PollOverruns/PacketsCompleted all being 0 means the
      * DPC never ran; with it set, 0 packets against a non-zero tick count is a
-     * real "the timer fires but ADMAC completes nothing" measurement.  Those
-     * are different faults and they must not share a representation.
-     *
-     * These three counters are written at DISPATCH_LEVEL and are NOT flushed
-     * here -- AppleAopPublishTelemetry is PASSIVE-only.  They reach the
-     * registry when the next PnP callback publishes, i.e. at RELEASED.
+     * real "the timer fires but ADMAC completes nothing" measurement.
      */
     Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_POLL;
 
-    for (index = 0; index < reports && index < NTASI_ADMAC_RING_DEPTH; index++) {
-        /* Consume the report word pair and hand the slot a fresh descriptor. */
-        (VOID)AppleAopAdmacRead(Adapter, ntasi_admac_reg_report_read(channel));
-        (VOID)AppleAopAdmacRead(Adapter, ntasi_admac_reg_report_read(channel));
-        (VOID)AppleAopAdmacSubmitDescriptor(Adapter);
+    /*
+     * Each ADMAC report is 4 u32 words (countval_lo, countval_hi, unk1, flags).
+     * Drain every complete report while REPORT_RING_EMPTY is clear; leaving
+     * partial words stalls READOUT_PROGRESS and blocks further reports.
+     */
+    while (reports < NTASI_ADMAC_RING_DEPTH) {
+        ULONG wordIdx;
+        ULONG reportWords[4];
+
+        reportRing = AppleAopAdmacRead(Adapter, ntasi_admac_reg_report_ring(channel));
+        if ((reportRing & NTASI_ADMAC_RING_EMPTY) != 0u)
+            break;
+        for (wordIdx = 0; wordIdx < 4u; wordIdx++) {
+            reportWords[wordIdx] =
+                AppleAopAdmacRead(Adapter, ntasi_admac_reg_report_read(channel));
+        }
+        (VOID)reportWords;
+        reports++;
     }
 
-    if (!NT_SUCCESS(AppleAopCapturePosition(Adapter, &position)))
+    descRing = AppleAopAdmacRead(Adapter, ntasi_admac_reg_desc_ring(channel));
+    reportRing = AppleAopAdmacRead(Adapter, ntasi_admac_reg_report_ring(channel));
+    if ((descRing & NTASI_ADMAC_RING_ERR) != 0u) {
+        AppleAopAdmacWrite(Adapter, ntasi_admac_reg_desc_ring(channel),
+                           NTASI_ADMAC_RING_ERR);
+        ringErr = TRUE;
+    }
+    if ((reportRing & NTASI_ADMAC_RING_ERR) != 0u) {
+        AppleAopAdmacWrite(Adapter, ntasi_admac_reg_report_ring(channel),
+                           NTASI_ADMAC_RING_ERR);
+        ringErr = TRUE;
+    }
+    if (ringErr || reports >= NTASI_ADMAC_RING_DEPTH)
+        Adapter->Telemetry.PollOverruns++;
+
+    /* Refill only while the descriptor ring has a free slot. */
+    for (index = 0; index < NTASI_ADMAC_RING_DEPTH; index++) {
+        descRing = AppleAopAdmacRead(Adapter, ntasi_admac_reg_desc_ring(channel));
+        if ((descRing & NTASI_ADMAC_RING_FULL) != 0u)
+            break;
+        if (!NT_SUCCESS(AppleAopAdmacSubmitDescriptor(Adapter)))
+            break;
+    }
+
+    if (reports == 0u || Adapter->Ring.Virtual == NULL ||
+        Adapter->Plan.ring_bytes == 0 || Adapter->Plan.period_bytes == 0 ||
+        Adapter->Plan.period_frames == 0)
         return;
-    if (Adapter->Plan.period_bytes == 0)
-        return;
 
-    periodIndex = position / Adapter->Plan.period_bytes;
-    if (periodIndex != Adapter->LastPeriodIndex) {
-        ULONG advanced = (periodIndex + Adapter->Plan.periods - Adapter->LastPeriodIndex) %
-                         Adapter->Plan.periods;
-
-        if (advanced > 1u)
-            Adapter->Telemetry.PollOverruns++;
-        Adapter->PacketsCompleted += advanced;
-        Adapter->LastPeriodIndex = periodIndex;
-        Adapter->Telemetry.PacketsCompleted = Adapter->PacketsCompleted;
-
-        if (Adapter->Stream != NULL) {
-            LARGE_INTEGER qpc = KeQueryPerformanceCounter(NULL);
-
-            (VOID)AcxRtStreamNotifyPacketComplete(Adapter->Stream,
-                                                  Adapter->PacketsCompleted - 1ull,
-                                                  (ULONGLONG)qpc.QuadPart);
-        }
+    KeMemoryBarrier();
+    for (index = 0; index < reports; index++) {
+        AppleAopDeliverCaptureFramesLocked(
+            Adapter,
+            (PUCHAR)Adapter->Ring.Virtual + Adapter->CaptureReadPos,
+            Adapter->Plan.period_frames);
+        Adapter->CaptureReadPos = (Adapter->CaptureReadPos + Adapter->Plan.period_bytes) %
+                                  Adapter->Plan.ring_bytes;
+        Adapter->Reclaimed = (Adapter->Reclaimed + Adapter->Plan.period_bytes) %
+                             (2ull * Adapter->Plan.ring_bytes);
     }
 }
 
@@ -1797,7 +2874,12 @@ VOID AppleAopRefreshVolatile(PNTASI_AOP_ADAPTER Adapter)
     Adapter->Telemetry.AdmacChannel = channel;
     Adapter->Telemetry.AdmacIrqIndex = irqIndex;
 
-    if (Adapter->Mapped[NTASI_AOP_RES_ADMAC] != NULL) {
+    /*
+     * aop_admac (0x293980000 on T6000) is power-gated off while hpai is in
+     * "idle" state and triggers a fatal L2C bus error if read before
+     * AppleAopCaptureStart() transitions hpai to "pw1 "/"pwrd".
+     */
+    if (Adapter->CaptureRunning && Adapter->Mapped[NTASI_AOP_RES_ADMAC] != NULL) {
         Adapter->Telemetry.AdmacImprint = AppleAopAdmacRead(Adapter,
                                                             NTASI_ADMAC_REG_IMPRINT);
         Adapter->Telemetry.AdmacTxSramSize =

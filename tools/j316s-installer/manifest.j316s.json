@@ -116,7 +116,7 @@
   ],
   "expected_versions": {
     "AppleAgxWddm": "0.1.960.9",
-    "AppleAne": "0.2.9.0",
+    "AppleAne": "0.2.10.0",
     "AppleIsp": "0.3.20.0",
     "AppleMcaAudio": "0.4.8.0",
     "AppleAopAudio": "0.1.357.174",

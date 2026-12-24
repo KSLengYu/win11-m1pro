@@ -22,6 +22,15 @@ static void test_constants_and_tables(void)
     check(NTASI_ANE_H13_CHIP_FAMILY == 13u, "H13 family");
     check(NTASI_ANE_H13_PS_BASE_T6000 == UINT64_C(0x28e08c000), "ane0 ps_base");
     check(NTASI_ANE_H13_DART_COUNT == 3u, "3 DART instances");
+    check(NTASI_ANE_H13_DART_SID_COUNT == 16u, "16 DART SIDs");
+    check(NTASI_ANE_H13_DART_ALL_SIDS == 0xffffu, "all 16 DART SIDs mask");
+    check(NTASI_ANE_H13_WS_WINDOW_BASE == UINT64_C(0x7e000000), "workspace window base");
+    check((NTASI_ANE_H13_WS_IOVA_BASE >> 25) == 0x3fu, "workspace maps root slot 0x3f");
+    check(NTASI_ANE_H13_WS_IOVA_BASE >= NTASI_ANE_H13_WS_WINDOW_BASE &&
+              NTASI_ANE_H13_WS_IOVA_BASE +
+                      (uint64_t)NTASI_ANE_H13_WS_BACKING_PAGES * NTASI_ANE_H13_PAGE_SIZE <=
+                  NTASI_ANE_H13_WS_WINDOW_BASE + NTASI_ANE_H13_WS_WINDOW_SIZE,
+          "workspace backing lies inside root[0x3f] window");
     check(NTASI_ANE_H13_TUNABLE_COUNT == 12u, "12 static tunables");
     check(NTASI_ANE_H13_PMGR_STEP_COUNT == 7u, "7 PMGR offsets");
     check(NTASI_ANE_H13_PMGR_PS_ON == 0x0fu, "PMGR active value");

@@ -61,7 +61,7 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertIn("AppleIsp", tiers["peripherals"])
         self.assertEqual(self.manifest["stage2_flags"], ["--touchid", "--winsleep"])
         self.assertEqual(self.manifest["expected_versions"]["AppleIsp"], "0.3.20.0")
-        self.assertEqual(self.manifest["expected_versions"]["AppleAne"], "0.2.9.0")
+        self.assertEqual(self.manifest["expected_versions"]["AppleAne"], "0.2.10.0")
 
     def test_partition_plan_valid(self):
         plan, errs = MOD.compute_partition_plan(_mock_disk(200, 80, 100), self.manifest, "MacBookPro18,1")

@@ -575,6 +575,8 @@ typedef struct _ANE_DEVICE_STATE {
     PUCHAR H13Dart[NTASI_ANE_H13_DART_COUNT];
     PVOID  H13DummyCpu;
     uint64_t H13DummyPhys;
+    PVOID  H13WsPages[NTASI_ANE_H13_WS_BACKING_PAGES];
+    uint64_t H13WsPhys[NTASI_ANE_H13_WS_BACKING_PAGES];
     uint32_t H13Vers;
     uint64_t DapfRanges[APPLE_ADT_MAX_DAPF_RANGES][2];
     uint32_t DapfCount;
@@ -3944,7 +3946,7 @@ AneH13DartFlushSid0(_Inout_ ANE_DEVICE_STATE *Dev)
         PUCHAR dart = Dev->H13Dart[d];
         if (!dart)
             continue;
-        AneWr32(dart, ANE_H13_DART_STREAM_SELECT, 1u);
+        AneWr32(dart, ANE_H13_DART_STREAM_SELECT, NTASI_ANE_H13_DART_ALL_SIDS);
         AneWr32(dart, ANE_H13_DART_STREAM_CMD, ANE_H13_DART_CMD_INVALIDATE);
         (void)AnePoll32(dart, ANE_H13_DART_STREAM_CMD, ANE_H13_DART_CMD_BUSY, 0u, 1u, 10000ULL);
     }
@@ -3985,11 +3987,19 @@ AneH13DartAttachSid0(_Inout_ ANE_DEVICE_STATE *Dev)
             Dev->FailStep = 30u + d;
             return STATUS_ACCESS_DENIED;
         }
-        AneWr32(dart, ANE_H13_DART_TTBR0, ttbrVal);
-        AneWr32(dart, ANE_H13_DART_TCR0, ANE_H13_DART_TCR_TRANSLATE);
+        for (uint32_t sid = 0u; sid < NTASI_ANE_H13_DART_SID_COUNT; ++sid) {
+            AneWr32(dart, ANE_H13_DART_TTBR0 + (4u * sid + 0u) * 4u, ttbrVal);
+            AneWr32(dart, ANE_H13_DART_TTBR0 + (4u * sid + 1u) * 4u, 0u);
+            AneWr32(dart, ANE_H13_DART_TTBR0 + (4u * sid + 2u) * 4u, 0u);
+            AneWr32(dart, ANE_H13_DART_TTBR0 + (4u * sid + 3u) * 4u, 0u);
+            AneWr32(dart, ANE_H13_DART_TCR0 + sid * 4u, ANE_H13_DART_TCR_TRANSLATE);
+        }
         AneWr32(dart, ANE_H13_DART_ENABLED_STREAMS,
-                AneRd32(dart, ANE_H13_DART_ENABLED_STREAMS) | 1u);
+                AneRd32(dart, ANE_H13_DART_ENABLED_STREAMS) | NTASI_ANE_H13_DART_ALL_SIDS);
+        AneWr32(dart, ANE_H13_DART_ERROR, 0xffffffffu);
         mirrored[d] = (uint64_t)AneRd32(dart, ANE_H13_DART_TTBR0);
+        if (AneRd32(dart, ANE_H13_DART_TTBR0 + 15u * 16u) != (uint32_t)mirrored[d])
+            mirrored[d] = 0ULL;
     }
     if (!ntasi_ane_h13_dart_ttbr_mirror_valid(mirrored)) {
         Dev->FailStep = 33u;
@@ -4069,8 +4079,43 @@ AneH13InitDart(_Inout_ ANE_DEVICE_STATE *Dev)
     l2Table[0] = leafPte;
     KeMemoryBarrier();
 
+    /* Allocate 1 MiB (64 x 16 KiB) backing store for the internal workspace at 0x7f100000
+     * inside root[0x3F] ([0x7e000000, 0x80000000)) used by H13 DART1 SID 15. */
+    for (uint32_t i = 0u; i < NTASI_ANE_H13_WS_BACKING_PAGES; ++i) {
+        if (!Dev->H13WsPages[i]) {
+            PVOID wsMem = MmAllocateContiguousMemorySpecifyCache(
+                ANE_PAGE_SIZE, low, high, boundary, MmNonCached);
+            if (!wsMem) {
+                Dev->FailStep = 38u;
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            RtlZeroMemory(wsMem, ANE_PAGE_SIZE);
+            Dev->H13WsPages[i] = wsMem;
+            Dev->H13WsPhys[i] = (uint64_t)MmGetPhysicalAddress(wsMem).QuadPart;
+        }
+    }
+    volatile uint64_t *wsL2 = NULL;
+    NTSTATUS wsSt = AneH13DartGetLeafTable(Dev, NTASI_ANE_H13_WS_WINDOW_BASE, TRUE, &wsL2);
+    if (!NT_SUCCESS(wsSt)) {
+        Dev->FailStep = 38u;
+        return wsSt;
+    }
+    for (uint32_t i = 0u; i < 2048u; ++i)
+        wsL2[i] = leafPte;
+    uint32_t wsStartIdx = (uint32_t)((NTASI_ANE_H13_WS_IOVA_BASE >> ANE_PAGE_SHIFT) & 0x7ffu);
+    for (uint32_t i = 0u; i < NTASI_ANE_H13_WS_BACKING_PAGES; ++i) {
+        uint64_t wsPte = 0ULL;
+        if (ntasi_dart_pte_encode(&ntasi_dart_params_t6000, Dev->H13WsPhys[i], 0ULL, &wsPte) !=
+            NTASI_DART_OK) {
+            Dev->FailStep = 38u;
+            return STATUS_INVALID_ADDRESS;
+        }
+        wsL2[wsStartIdx + i] = wsPte;
+    }
+    KeMemoryBarrier();
+
     Dev->FreeSpans[0].Base = NTASI_ANE_H13_IOVA_MIN;
-    Dev->FreeSpans[0].Size = NTASI_ANE_H13_IOVA_MAX - NTASI_ANE_H13_IOVA_MIN;
+    Dev->FreeSpans[0].Size = NTASI_ANE_H13_WS_WINDOW_BASE - NTASI_ANE_H13_IOVA_MIN;
     Dev->FreeSpanCount = 1u;
 
     return AneH13DartAttachSid0(Dev);
@@ -4354,7 +4399,30 @@ AneH13ExecuteLocked(_Inout_ ANE_DEVICE_STATE *Dev,
     for (uint32_t d = 0u; d < NTASI_ANE_H13_DART_COUNT; ++d) {
         Dev->DartErr[d] = 0u;
         Dev->DartErrAddr[d] = 0ULL;
+        if (Dev->H13Dart[d])
+            AneWr32(Dev->H13Dart[d], ANE_H13_DART_ERROR, 0xffffffffu);
     }
+
+    /* Drain any stale event entries and ACK before pushing a new request. */
+    uint32_t stale1 = AneRd32(tm, ANE_H13_TM_IRQ_EVT1_CNT_OFF);
+    if (stale1 > 64u)
+        stale1 = 64u;
+    for (uint32_t e = 0u; e < stale1; ++e) {
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_INFO_OFF);
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_UNK1_OFF);
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_TIME_OFF);
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_UNK2_OFF);
+    }
+    uint32_t stale2 = AneRd32(tm, ANE_H13_TM_IRQ_EVT2_CNT_OFF);
+    if (stale2 > 64u)
+        stale2 = 64u;
+    for (uint32_t e = 0u; e < stale2; ++e) {
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_INFO_OFF);
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_UNK1_OFF);
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_TIME_OFF);
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_UNK2_OFF);
+    }
+    AneWr32(tm, ANE_H13_TM_UNK_IRQ_ACK_OFF, AneRd32(tm, ANE_H13_TM_UNK_IRQ_ACK_OFF) | 2u);
 
     uint32_t reqSize1 = ntasi_ane_h13_tq_req_size1(req->td_size);
     uint32_t reqAddr1 = (uint32_t)(req->fifo_iova & 0xffffffffULL);
@@ -4372,36 +4440,68 @@ AneH13ExecuteLocked(_Inout_ ANE_DEVICE_STATE *Dev,
     __dsb(_ARM64_BARRIER_SY);
     AneWr32(tm, ANE_H13_TM_REQ_PUSH_OFF, ntasi_ane_h13_tm_req_push(qid));
 
-    BOOLEAN pollOk = AnePoll32(tm, ANE_H13_TM_STATUS_OFF, 1u, 1u, 1000u, 1000000ULL);
+    BOOLEAN pollOk = FALSE;
+    uint32_t evtMask = 0u;
+    uint64_t lastTs = 0ULL;
+    uint64_t idleStartUs = 0ULL;
+    BOOLEAN earlyDartFault = FALSE;
+    uint64_t deadlineUs = t0 + 1000000ULL;
+    for (;;) {
+        for (uint32_t d = 0u; d < NTASI_ANE_H13_DART_COUNT; ++d) {
+            PUCHAR dart = Dev->H13Dart[d];
+            if (dart && (AneRd32(dart, ANE_H13_DART_ERROR) & ANE_H13_DART_ERROR_FLAG) != 0u) {
+                earlyDartFault = TRUE;
+                break;
+            }
+        }
+        if (earlyDartFault)
+            break;
+
+        uint32_t cnt1 = AneRd32(tm, ANE_H13_TM_IRQ_EVT1_CNT_OFF);
+        if (cnt1 > 64u)
+            cnt1 = 64u;
+        for (uint32_t e = 0u; e < cnt1; ++e) {
+            (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_INFO_OFF);
+            (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_UNK1_OFF);
+            uint32_t ts = AneRd32(tm, ANE_H13_TM_IRQ_EVT1_TIME_OFF);
+            (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_UNK2_OFF);
+            if (ts != 0u)
+                lastTs = ts;
+            evtMask |= 1u;
+        }
+        uint32_t cnt2 = AneRd32(tm, ANE_H13_TM_IRQ_EVT2_CNT_OFF);
+        if (cnt2 > 64u)
+            cnt2 = 64u;
+        for (uint32_t e = 0u; e < cnt2; ++e) {
+            (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_INFO_OFF);
+            (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_UNK1_OFF);
+            uint32_t ts = AneRd32(tm, ANE_H13_TM_IRQ_EVT2_TIME_OFF);
+            (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_UNK2_OFF);
+            if (ts != 0u)
+                lastTs = ts;
+            evtMask |= 2u;
+        }
+        if (cnt1 > 0u || cnt2 > 0u)
+            AneWr32(tm, ANE_H13_TM_UNK_IRQ_ACK_OFF, AneRd32(tm, ANE_H13_TM_UNK_IRQ_ACK_OFF) | 2u);
+
+        uint64_t nowUs = AneNowUs();
+        if ((AneRd32(tm, ANE_H13_TM_STATUS_OFF) & 1u) != 0u) {
+            if (idleStartUs == 0ULL)
+                idleStartUs = nowUs;
+            uint64_t idleSinceUs = nowUs - idleStartUs;
+            if (evtMask == 3u ||
+                (evtMask != 0u && idleSinceUs >= 200ULL) ||
+                idleSinceUs >= 5000ULL) {
+                pollOk = TRUE;
+                break;
+            }
+        }
+        if (nowUs >= deadlineUs)
+            break;
+        AneSleepUs(20u);
+    }
     uint32_t commitInfo = AneRd32(tm, ANE_H13_TM_COMMIT_INFO_OFF);
     (void)ntasi_ane_h13_committed_nid(commitInfo);
-
-    uint64_t lastTs = 0ULL;
-    uint32_t cnt1 = AneRd32(tm, ANE_H13_TM_IRQ_EVT1_CNT_OFF);
-    if (cnt1 > 64u)
-        cnt1 = 64u;
-    for (uint32_t e = 0u; e < cnt1; ++e) {
-        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_INFO_OFF);
-        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_UNK1_OFF);
-        uint32_t ts = AneRd32(tm, ANE_H13_TM_IRQ_EVT1_TIME_OFF);
-        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_UNK2_OFF);
-        if (ts != 0u)
-            lastTs = ts;
-    }
-
-    AneWr32(tm, ANE_H13_TM_UNK_IRQ_ACK_OFF, AneRd32(tm, ANE_H13_TM_UNK_IRQ_ACK_OFF) | 2u);
-
-    uint32_t cnt2 = AneRd32(tm, ANE_H13_TM_IRQ_EVT2_CNT_OFF);
-    if (cnt2 > 64u)
-        cnt2 = 64u;
-    for (uint32_t e = 0u; e < cnt2; ++e) {
-        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_INFO_OFF);
-        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_UNK1_OFF);
-        uint32_t ts = AneRd32(tm, ANE_H13_TM_IRQ_EVT2_TIME_OFF);
-        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_UNK2_OFF);
-        if (ts != 0u)
-            lastTs = ts;
-    }
 
     AneWr32(tq, qOff + ANE_H13_TQ_STATUS_OFF, 0u);
     AneH13DartCaptureErrors(Dev);
@@ -4417,8 +4517,8 @@ AneH13ExecuteLocked(_Inout_ ANE_DEVICE_STATE *Dev,
 
     if (!pollOk || dartAny != 0u) {
         Out->EventState = 2u;
-        Out->FailStep = pollOk ? 221u : 220u;
-        Out->LastError = pollOk ? dartAny : (uint32_t)STATUS_IO_TIMEOUT;
+        Out->FailStep = (pollOk || earlyDartFault) ? 221u : 220u;
+        Out->LastError = (dartAny != 0u) ? dartAny : (uint32_t)STATUS_IO_TIMEOUT;
         Dev->FailStep = Out->FailStep;
         Dev->LastError = Out->LastError;
         Dev->ExecErrors++;
@@ -4426,6 +4526,7 @@ AneH13ExecuteLocked(_Inout_ ANE_DEVICE_STATE *Dev,
     }
 
     if (!reuseBuffers) {
+        __dsb(_ARM64_BARRIER_SY);
         uint8_t *outDst = (uint8_t *)(Out + 1);
         uint32_t outOff = 0u;
         for (uint32_t i = 0u; i < prog->SurfaceCount; ++i) {
@@ -4457,8 +4558,10 @@ AneH13CleanStop(_Inout_ ANE_DEVICE_STATE *Dev)
 
     for (uint32_t d = 0u; d < NTASI_ANE_H13_DART_COUNT; ++d) {
         PUCHAR dart = Dev->H13Dart[d];
-        if (dart)
-            AneWr32(dart, ANE_H13_DART_TCR0, 0u);
+        if (dart) {
+            for (uint32_t sid = 0u; sid < NTASI_ANE_H13_DART_SID_COUNT; ++sid)
+                AneWr32(dart, ANE_H13_DART_TCR0 + sid * 4u, 0u);
+        }
     }
     AneH13DartFlushSid0(Dev);
 
@@ -4772,6 +4875,13 @@ AneCleanupHardware(_Inout_ ANE_DEVICE_STATE *Dev)
         n = next;
     }
     Dev->PtNodes = NULL;
+    for (uint32_t i = 0u; i < NTASI_ANE_H13_WS_BACKING_PAGES; ++i) {
+        if (Dev->H13WsPages[i]) {
+            MmFreeContiguousMemorySpecifyCache(Dev->H13WsPages[i], ANE_PAGE_SIZE, MmNonCached);
+            Dev->H13WsPages[i] = NULL;
+            Dev->H13WsPhys[i] = 0ULL;
+        }
+    }
     if (Dev->H13DummyCpu) {
         MmFreeContiguousMemorySpecifyCache(Dev->H13DummyCpu, ANE_PAGE_SIZE, MmNonCached);
         Dev->H13DummyCpu = NULL;

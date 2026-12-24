@@ -13,6 +13,9 @@
  *                           to run live ANE inference and power-cycle verification
  *   --burn <ms>           : With --fixture-dir, run continuous H17 ANE inferences
  *                           via WDDM Node 0 to drive live Task Manager NPU % utilization
+ *   --h13-hwx <dir>       : Load user-compiled H13 model.hwx (+ input.bin,
+ *                           expected_out.bin) directly from <dir> and run
+ *                           5x+2x deterministic inference + power-cycle verify
  *   (default)             : DXCore NPU enumeration + IOCTL_ANE_INIT + caps +
  *                           clean cold power-cycle verification (no proprietary blobs).
  */
@@ -89,6 +92,31 @@ static int str_eq16(const char *a, const char *b)
         if (a[i] == 0) return 1;
     }
     return b[16] == 0;
+}
+
+static int str_eq_ascii(const char *a, const char *b)
+{
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++; b++;
+    }
+    return *a == *b;
+}
+
+static int str_eq_sym_name(const char *a, const char *b)
+{
+    if (!a || !b) return 0;
+    while (*a && *b && *a != '@' && *b != '@') {
+        if (*a != *b) return 0;
+        a++; b++;
+    }
+    return (*a == 0 || *a == '@') && (*b == 0 || *b == '@');
+}
+
+static uint64_t align_up_16k(uint64_t v)
+{
+    return (v + 0x3fffULL) & ~0x3fffULL;
 }
 
 static int str_contains(const char *hay, const char *needle)
@@ -913,6 +941,9 @@ static void print_caps(const ANE_CAPS_OUT *c)
     out_str("] err=[0x"); out_hex(c->DartErr[0], 1);
     out_str(",0x"); out_hex(c->DartErr[1], 1);
     out_str(",0x"); out_hex(c->DartErr[2], 1);
+    out_str("] err_addr=[0x"); out_hex(c->DartErrAddr[0], 1);
+    out_str(",0x"); out_hex(c->DartErrAddr[1], 1);
+    out_str(",0x"); out_hex(c->DartErrAddr[2], 1);
     out_str("]\r\n");
 }
 
@@ -1210,6 +1241,404 @@ static int run_fixture_suite(ANE_CHANNEL *ch, const char *fixtureDir, uint32_t r
     return rc;
 }
 
+/* --------------------------------------------------------- H13 HWX Loader & Runner */
+
+typedef struct _H13_SEG_INFO {
+    char     Name[17];
+    uint64_t Vm;
+    uint64_t VmSize;
+    uint64_t FileOff;
+    uint64_t FileSize;
+    uint64_t FirstSectSize;
+} H13_SEG_INFO;
+
+typedef struct _H13_SYM_INFO {
+    uint64_t Vm;
+    char     Name[64];
+} H13_SYM_INFO;
+
+typedef struct _H13_DIR_INFO {
+    uint32_t Dir; /* 1=input, 2=output */
+    char     Name[64];
+} H13_DIR_INFO;
+
+static void copy_cstr(char *dst, size_t cap, const uint8_t *src, size_t max_src)
+{
+    size_t i = 0;
+    while (i + 1u < cap && i < max_src && src[i] != 0) {
+        dst[i] = (char)src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
+
+static int load_h13_hwx_program(ANE_CHANNEL *ch, const char *fixtureDir,
+                                uint32_t *outHandle, uint32_t *outInBytes,
+                                uint32_t *outOutBytes)
+{
+    HANDLE heap = GetProcessHeap();
+    char p_hwx[512];
+    join_path(fixtureDir, "model.hwx", p_hwx, sizeof(p_hwx));
+    uint32_t hwx_sz = 0;
+    uint8_t *hwx = read_file_alloc(p_hwx, &hwx_sz);
+    if (!hwx || hwx_sz < 32u) {
+        out_str("ERR: Missing or truncated model.hwx in "); out_str(fixtureDir); out_str("\r\n");
+        if (hwx) HeapFree(heap, 0, hwx);
+        return 1;
+    }
+    uint32_t magic = rd32(hwx + 0);
+    if (magic != 0xbeeffaceu && magic != 0xfeedfacfu) {
+        out_str("ERR: Unexpected HWX magic 0x"); out_hex(magic, 8); out_str("\r\n");
+        HeapFree(heap, 0, hwx);
+        return 1;
+    }
+
+    uint32_t ncmds = rd32(hwx + 16);
+    typedef struct _H13_PARSE_CTX {
+        H13_SEG_INFO segs[32];
+        H13_SYM_INFO syms[32];
+        H13_DIR_INFO dirs[32];
+        uint64_t     barVm[32];
+    } H13_PARSE_CTX;
+    H13_PARSE_CTX *ctx = (H13_PARSE_CTX *)HeapAlloc(heap, HEAP_ZERO_MEMORY, sizeof(H13_PARSE_CTX));
+    if (!ctx) {
+        HeapFree(heap, 0, hwx);
+        return 1;
+    }
+    H13_SEG_INFO *segs = ctx->segs;
+    H13_SYM_INFO *syms = ctx->syms;
+    H13_DIR_INFO *dirs = ctx->dirs;
+    uint64_t *barVm = ctx->barVm;
+    uint32_t segCount = 0, symCount = 0, dirCount = 0;
+    int hasBars = 0;
+    uint64_t textFo = 0, textSz = 0, constFo = 0, constSz = 0;
+
+    uint32_t off = 32u;
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        if (off + 8u > hwx_sz) break;
+        uint32_t cmd = rd32(hwx + off);
+        uint32_t cmdsz = rd32(hwx + off + 4);
+        if (cmdsz < 8u || off + cmdsz > hwx_sz) break;
+
+        if (cmd == 0x19u && cmdsz >= 72u && segCount < 32u) {
+            H13_SEG_INFO *sg = &segs[segCount++];
+            copy_cstr(sg->Name, sizeof(sg->Name), hwx + off + 8, 16);
+            sg->Vm = rd64(hwx + off + 24);
+            sg->VmSize = rd64(hwx + off + 32);
+            sg->FileOff = rd64(hwx + off + 40);
+            sg->FileSize = rd64(hwx + off + 48);
+            uint32_t nsects = rd32(hwx + off + 64);
+            for (uint32_t s = 0; s < nsects; ++s) {
+                if (72u + (s + 1u) * 80u > cmdsz) break;
+                const uint8_t *sec = hwx + off + 72u + s * 80u;
+                uint64_t ssz = rd64(sec + 40);
+                uint32_t sfo = rd32(sec + 48);
+                if (s == 0u) sg->FirstSectSize = ssz;
+                if (str_eq16(sg->Name, "__TEXT")) {
+                    if (str_eq16((const char *)sec, "__text")) {
+                        textFo = sfo;
+                        textSz = ssz;
+                    } else if (str_eq16((const char *)sec, "__const")) {
+                        constFo = sfo;
+                        constSz = ssz;
+                    }
+                }
+            }
+        } else if (cmd == 0x40u && cmdsz >= 25u && symCount < 32u) {
+            syms[symCount].Vm = rd64(hwx + off + 16);
+            copy_cstr(syms[symCount].Name, sizeof(syms[symCount].Name),
+                      hwx + off + 24, cmdsz - 24u);
+            symCount++;
+        } else if (cmd == 0x4u && cmdsz >= 24u) {
+            uint32_t kind = rd32(hwx + off + 8);
+            if (kind == 1u && cmdsz >= 16u + 32u * 8u) {
+                for (uint32_t b = 0; b < 32u; ++b)
+                    barVm[b] = rd64(hwx + off + 16u + b * 8u);
+                hasBars = 1;
+            } else if (kind == 3u && cmdsz >= 40u && dirCount < 32u) {
+                uint32_t dir = rd32(hwx + off + 8u + 12u);
+                uint32_t nameOff = rd32(hwx + off + 8u + 24u);
+                if (nameOff < cmdsz) {
+                    dirs[dirCount].Dir = dir;
+                    copy_cstr(dirs[dirCount].Name, sizeof(dirs[dirCount].Name),
+                              hwx + off + nameOff, cmdsz - nameOff);
+                    dirCount++;
+                }
+            }
+        }
+        off += cmdsz;
+    }
+
+    if (!hasBars || textSz == 0u || textSz > 0x400u ||
+        textFo + textSz > (uint64_t)hwx_sz ||
+        (constSz > 0u && constFo + constSz > (uint64_t)hwx_sz)) {
+        out_str("ERR: Invalid H13 HWX layout (bars="); out_u64((uint64_t)hasBars);
+        out_str(" text_sz=0x"); out_hex(textSz, 1); out_str(")\r\n");
+        HeapFree(heap, 0, ctx);
+        HeapFree(heap, 0, hwx);
+        return 1;
+    }
+
+    uint32_t totalPayload = (uint32_t)textSz + (uint32_t)constSz;
+    for (uint32_t b = 3u; b < 32u; ++b) {
+        if (barVm[b] == 0ULL) continue;
+        for (uint32_t si = 0; si < segCount; ++si) {
+            const H13_SEG_INFO *sg = &segs[si];
+            if (barVm[b] == sg->Vm && !str_eq16(sg->Name, "__FVMLIB") &&
+                sg->FileSize > 0ULL && sg->FileOff + sg->FileSize <= (uint64_t)hwx_sz) {
+                totalPayload += (uint32_t)sg->FileSize;
+                break;
+            }
+        }
+    }
+
+    uint32_t reqBytes = (uint32_t)sizeof(ANE_LOAD_PROGRAM_IN) + totalPayload;
+    uint8_t *reqBuf = (uint8_t *)HeapAlloc(heap, HEAP_ZERO_MEMORY, reqBytes);
+    if (!reqBuf) {
+        HeapFree(heap, 0, ctx);
+        HeapFree(heap, 0, hwx);
+        return 1;
+    }
+    ANE_LOAD_PROGRAM_IN *hdr = (ANE_LOAD_PROGRAM_IN *)reqBuf;
+    uint8_t *payload = reqBuf + sizeof(ANE_LOAD_PROGRAM_IN);
+    uint32_t pOff = 0u;
+
+    /* Region 0: __TEXT/__text (TD, copied to offset 0 for 16 KiB BAR0 alignment) */
+    hdr->Regions[0].Kind = ANE_REGION_TEXT;
+    hdr->Regions[0].Writable = 0u;
+    hdr->Regions[0].Size = align_up_16k(textSz);
+    hdr->Regions[0].FileOffset = pOff;
+    hdr->Regions[0].FileSize = textSz;
+    mem_copy(payload + pOff, hwx + textFo, (size_t)textSz);
+    pOff += (uint32_t)textSz;
+
+    /* Region 1: __TEXT/__const (copied to offset 0 for 16 KiB BAR1 alignment) */
+    uint64_t constAlloc = constSz > 0ULL ? align_up_16k(constSz) : 0x4000ULL;
+    hdr->Regions[1].Kind = ANE_REGION_KERNEL;
+    hdr->Regions[1].Writable = 0u;
+    hdr->Regions[1].Size = constAlloc;
+    hdr->Regions[1].FileOffset = pOff;
+    hdr->Regions[1].FileSize = constSz;
+    if (constSz > 0ULL) {
+        mem_copy(payload + pOff, hwx + constFo, (size_t)constSz);
+        pOff += (uint32_t)constSz;
+    }
+
+    hdr->RegionCount = 2u;
+    hdr->TextRegionIdx = 0u;
+    hdr->KernelRegionIdx = 1u;
+    hdr->TextSecOffset = 0u;
+    hdr->TextSecSize = textSz;
+    hdr->KernelSecOffset = 0u;
+    hdr->KernelSecSize = constSz > 0ULL ? constSz : constAlloc;
+    hdr->CustomBarReserved = (1u << 16) | (uint32_t)textSz; /* td_count=1, td_size=textSz */
+
+    uint32_t inputBytes = 0u, outputBytes = 0u;
+    for (uint32_t b = 3u; b < 32u; ++b) {
+        if (barVm[b] == 0ULL) continue;
+        if (hdr->RegionCount >= ANE_MAX_REGIONS || hdr->SurfaceCount >= ANE_MAX_SURFACES) {
+            HeapFree(heap, 0, reqBuf);
+            HeapFree(heap, 0, ctx);
+            HeapFree(heap, 0, hwx);
+            return 1;
+        }
+        const H13_SEG_INFO *match = NULL;
+        for (uint32_t si = 0; si < segCount; ++si) {
+            if (barVm[b] == segs[si].Vm) {
+                match = &segs[si];
+                break;
+            }
+        }
+        if (!match) {
+            out_str("ERR: No segment matches BAR["); out_u64(b);
+            out_str("]=0x"); out_hex(barVm[b], 8); out_str("\r\n");
+            HeapFree(heap, 0, reqBuf);
+            HeapFree(heap, 0, ctx);
+            HeapFree(heap, 0, hwx);
+            return 1;
+        }
+
+        uint32_t ri = hdr->RegionCount++;
+        ANE_REGION_DESC *r = &hdr->Regions[ri];
+        ANE_SURFACE_DESC *sd = &hdr->Surfaces[hdr->SurfaceCount++];
+        r->VmAddr = match->Vm;
+        r->Size = align_up_16k(match->VmSize ? match->VmSize : 0x4000ULL);
+        sd->RegionIndex = ri;
+        sd->BufferIndex = b;
+
+        if (str_eq16(match->Name, "__FVMLIB")) {
+            const char *symName = NULL;
+            for (uint32_t sy = 0; sy < symCount; ++sy) {
+                if (syms[sy].Vm == barVm[b]) { symName = syms[sy].Name; break; }
+            }
+            uint32_t dir = 1u;
+            for (uint32_t di = 0; di < dirCount; ++di) {
+                if (symName && str_eq_sym_name(dirs[di].Name, symName)) {
+                    dir = dirs[di].Dir;
+                    break;
+                }
+            }
+            uint64_t logicalSz = match->FirstSectSize ? match->FirstSectSize : r->Size;
+            r->Kind = ANE_REGION_SURFACE;
+            r->Writable = 1u;
+            sd->Direction = (dir == 2u) ? ANE_DIR_OUTPUT : ANE_DIR_INPUT;
+            sd->Size = logicalSz;
+            sd->WireSize = logicalSz;
+            if (sd->Direction == ANE_DIR_OUTPUT) outputBytes += (uint32_t)logicalSz;
+            else inputBytes += (uint32_t)logicalSz;
+        } else {
+            r->Kind = ANE_REGION_SURFACE;
+            r->Writable = 0u;
+            if (match->FileSize > 0ULL && match->FileOff + match->FileSize <= (uint64_t)hwx_sz) {
+                r->FileOffset = pOff;
+                r->FileSize = match->FileSize;
+                mem_copy(payload + pOff, hwx + match->FileOff, (size_t)match->FileSize);
+                pOff += (uint32_t)match->FileSize;
+            }
+            sd->Direction = ANE_DIR_SCRATCH;
+            sd->Size = r->Size;
+            sd->WireSize = r->Size;
+        }
+    }
+    hdr->PayloadBytes = pOff;
+
+    ANE_LOAD_PROGRAM_OUT loadOut;
+    mem_zero(&loadOut, sizeof(loadOut));
+    DWORD br = 0;
+    BOOL ok = ane_ioctl(ch, IOCTL_ANE_LOAD_PROGRAM, reqBuf, reqBytes,
+                        &loadOut, sizeof(loadOut), &br);
+    out_str("H13_HWX_LOAD: ok="); out_u64(ok ? 1 : 0);
+    out_str(" handle="); out_u64(loadOut.ProgramHandle);
+    out_str(" nid="); out_u64(loadOut.FwProgramId);
+    out_str(" qid="); out_u64(loadOut.FwProcessId);
+    out_str(" td_size=0x"); out_hex(textSz, 1);
+    out_str(" regions="); out_u64(hdr->RegionCount);
+    out_str(" surfs="); out_u64(hdr->SurfaceCount);
+    out_str(" in_bytes="); out_u64(inputBytes);
+    out_str(" out_bytes="); out_u64(outputBytes);
+    out_str(" load_us="); out_u64(loadOut.LoadElapsedUs);
+    out_str(" fail_step="); out_u64(loadOut.FailStep);
+    out_str(" err=0x"); out_hex(loadOut.LastError, 8);
+    out_str("\r\n");
+
+    HeapFree(heap, 0, reqBuf);
+    HeapFree(heap, 0, ctx);
+    HeapFree(heap, 0, hwx);
+    if (!ok || loadOut.ProgramHandle == 0u) return 2;
+    *outHandle = loadOut.ProgramHandle;
+    *outInBytes = inputBytes;
+    *outOutBytes = outputBytes;
+    return 0;
+}
+
+static int run_h13_hwx_suite(ANE_CHANNEL *ch, const char *fixtureDir,
+                             uint32_t runs, uint32_t *out_crc)
+{
+    uint32_t progHandle = 0, input_bytes = 0, output_bytes = 0;
+    int lrc = load_h13_hwx_program(ch, fixtureDir, &progHandle, &input_bytes, &output_bytes);
+    if (lrc != 0) return lrc;
+
+    HANDLE heap = GetProcessHeap();
+    uint32_t exec_in_sz = (uint32_t)sizeof(ANE_EXECUTE_IN) + input_bytes;
+    uint32_t exec_out_sz = (uint32_t)sizeof(ANE_EXECUTE_OUT) + output_bytes;
+    uint8_t *exec_in_buf = (uint8_t *)HeapAlloc(heap, HEAP_ZERO_MEMORY, exec_in_sz);
+    uint8_t *exec_out_buf = (uint8_t *)HeapAlloc(heap, HEAP_ZERO_MEMORY, exec_out_sz);
+    if (!exec_in_buf || !exec_out_buf) {
+        if (exec_in_buf) HeapFree(heap, 0, exec_in_buf);
+        if (exec_out_buf) HeapFree(heap, 0, exec_out_buf);
+        return 3;
+    }
+
+    ANE_EXECUTE_IN *ein = (ANE_EXECUTE_IN *)exec_in_buf;
+    ein->ProgramHandle = progHandle;
+    ein->ProcedureId = 4u;
+    ein->PoisonOutput = 1u;
+    ein->InputBytes = input_bytes;
+
+    char p_in[512], p_exp[512];
+    join_path(fixtureDir, "input.bin", p_in, sizeof(p_in));
+    join_path(fixtureDir, "expected_out.bin", p_exp, sizeof(p_exp));
+    uint32_t in_file_sz = 0, exp_file_sz = 0;
+    uint8_t *in_file = read_file_alloc(p_in, &in_file_sz);
+    uint8_t *exp_file = read_file_alloc(p_exp, &exp_file_sz);
+
+    uint8_t *in_dst = (uint8_t *)(ein + 1);
+    if (in_file && in_file_sz > 0u) {
+        uint32_t copy_n = in_file_sz < input_bytes ? in_file_sz : input_bytes;
+        mem_copy(in_dst, in_file, copy_n);
+    } else {
+        uint16_t *in16 = (uint16_t *)in_dst;
+        for (uint32_t k = 0; k < input_bytes / 2u; ++k)
+            in16[k] = 0x3c00u;
+    }
+
+    uint32_t first_crc = 0;
+    int rc = 0;
+    for (uint32_t r = 0; r < runs; ++r) {
+        mem_zero(exec_out_buf, exec_out_sz);
+        DWORD br = 0;
+        BOOL ok = ane_ioctl(ch, IOCTL_ANE_EXECUTE, exec_in_buf, exec_in_sz,
+                            exec_out_buf, exec_out_sz, &br);
+        ANE_EXECUTE_OUT *eout = (ANE_EXECUTE_OUT *)exec_out_buf;
+        const uint8_t *out_bytes = (const uint8_t *)(eout + 1);
+        uint32_t crc = crc32_buf(out_bytes, eout->OutputBytes);
+        uint32_t mismatches = 0;
+        if (exp_file && exp_file_sz == eout->OutputBytes) {
+            for (uint32_t k = 0; k < eout->OutputBytes; ++k) {
+                if (out_bytes[k] != exp_file[k]) mismatches++;
+            }
+        }
+        out_str("  H13_EXEC["); out_u64(r + 1); out_str("]: ok="); out_u64(ok ? 1 : 0);
+        out_str(" state="); out_u64(eout->EventState);
+        out_str(" fail_step="); out_u64(eout->FailStep);
+        out_str(" err=0x"); out_hex(eout->LastError, 8);
+        out_str(" host_us="); out_u64(eout->HostElapsedUs);
+        out_str(" hw_ts=0x"); out_hex(eout->HwTimestamp, 8);
+        out_str(" commit=0x"); out_hex(eout->Reserved, 8);
+        out_str(" out_bytes="); out_u64(eout->OutputBytes);
+        out_str(" crc32=0x"); out_hex(crc, 8);
+        if (exp_file && exp_file_sz == eout->OutputBytes) {
+            out_str(" oracle_mismatch="); out_u64(mismatches);
+        }
+        out_str(" dart_err=[0x"); out_hex(eout->DartErr[0], 1);
+        out_str(",0x"); out_hex(eout->DartErr[1], 1);
+        out_str(",0x"); out_hex(eout->DartErr[2], 1);
+        out_str("]\r\n");
+
+        if (!ok || eout->EventState != 1u || mismatches != 0u ||
+            (eout->DartErr[0] | eout->DartErr[1] | eout->DartErr[2]) != 0u) {
+            if ((eout->DartErr[0] | eout->DartErr[1] | eout->DartErr[2]) != 0u) {
+                ANE_CAPS_OUT dc;
+                mem_zero(&dc, sizeof(dc));
+                DWORD dbr = 0;
+                if (ane_ioctl(ch, IOCTL_ANE_GET_CAPS, NULL, 0, &dc, sizeof(dc), &dbr)) {
+                    out_str("  DART_ERR_ADDR=[0x"); out_hex(dc.DartErrAddr[0], 1);
+                    out_str(",0x"); out_hex(dc.DartErrAddr[1], 1);
+                    out_str(",0x"); out_hex(dc.DartErrAddr[2], 1);
+                    out_str("]\r\n");
+                }
+            }
+            rc = 4;
+            break;
+        }
+        if (r == 0u) first_crc = crc;
+        else if (crc != first_crc) { rc = 5; break; }
+    }
+
+    if (out_crc) *out_crc = first_crc;
+    ANE_UNLOAD_PROGRAM_IN uin = { progHandle };
+    DWORD br = 0;
+    BOOL uok = ane_ioctl(ch, IOCTL_ANE_UNLOAD_PROGRAM, &uin, sizeof(uin), NULL, 0, &br);
+    out_str("H13_HWX_UNLOAD: ok="); out_u64(uok ? 1 : 0); out_str("\r\n");
+    if (!uok && rc == 0) rc = 6;
+
+    if (in_file)  HeapFree(heap, 0, in_file);
+    if (exp_file) HeapFree(heap, 0, exp_file);
+    HeapFree(heap, 0, exec_in_buf);
+    HeapFree(heap, 0, exec_out_buf);
+    return rc;
+}
+
 static int run_h13_selftest(ANE_CHANNEL *ch, int doExec)
 {
     HANDLE heap = GetProcessHeap();
@@ -1342,6 +1771,8 @@ void mainCRTStartup(void)
     uint32_t burnMs = parse_u32_after(cmd, "--burn");
     char fixtureDir[512];
     int hasFixture = parse_str_after(cmd, "--fixture-dir", fixtureDir, sizeof(fixtureDir));
+    char h13HwxDir[512];
+    int hasH13Hwx = parse_str_after(cmd, "--h13-hwx", h13HwxDir, sizeof(h13HwxDir));
 
     LUID npuLuid;
     mem_zero(&npuLuid, sizeof(npuLuid));
@@ -1391,6 +1822,40 @@ void mainCRTStartup(void)
         int rc = run_h13_selftest(&ch, h13ExecTest);
         ane_channel_close(&ch);
         ExitProcess((UINT)rc);
+    }
+
+    if (hasH13Hwx) {
+        out_str("=== H13 PHASE 1: User-supplied HWX (5x deterministic exec) ===\r\n");
+        uint32_t crc1 = 0;
+        int rc = run_h13_hwx_suite(&ch, h13HwxDir, 5u, &crc1);
+        if (rc != 0) {
+            ane_channel_close(&ch);
+            ExitProcess((UINT)(10 + rc));
+        }
+
+        out_str("=== H13 PHASE 2: Clean Cold Power Cycle + Re-boot ===\r\n");
+        mem_zero(&caps, sizeof(caps));
+        br = 0;
+        if (!ane_ioctl(&ch, IOCTL_ANE_POWER_CYCLE, NULL, 0, &caps, sizeof(caps), &br)) {
+            out_str("ERR: IOCTL_ANE_POWER_CYCLE failed\r\n");
+            ane_channel_close(&ch);
+            ExitProcess(20);
+        }
+        print_caps(&caps);
+
+        out_str("=== H13 PHASE 3: Post-Cycle HWX (2x deterministic exec) ===\r\n");
+        uint32_t crc2 = 0;
+        rc = run_h13_hwx_suite(&ch, h13HwxDir, 2u, &crc2);
+        if (rc != 0 || crc1 != crc2) {
+            ane_channel_close(&ch);
+            ExitProcess((UINT)(30 + rc));
+        }
+
+        out_str("PASS: Apple H"); out_u64(caps.ChipFamily);
+        out_str(" ANE HWX verified (7/7 deterministic execs, CRC32=0x"); out_hex(crc1, 8);
+        out_str(", clean cold power cycle, 0 DART faults)\r\n");
+        ane_channel_close(&ch);
+        ExitProcess(0);
     }
 
     if (!hasFixture) {

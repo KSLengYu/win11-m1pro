@@ -60,6 +60,7 @@ Source, scripts, and docs only. No prebuilt `.sys`, `.exe`, `.fd`, `.wim`, signi
 - External DisplayPort (`AppleDisplayExt` **0.1.30.0**, `AppleDisplayExtIdd` **0.1.25.0**, `AppleTypeC` **0.4.0.6**, `AppleDcp` service parser): drivers load `OK` and the monitor backlight powers on, but scanout image does not display yet.
 - USB4 / Thunderbolt (`AppleUsb4` **1.1.4.4**): loads `OK` on `ROOT\SYSTEM\0003`; no physical USB4/Thunderbolt device has been tested.
 - [tools/j316s-installer/](tools/j316s-installer/): manifest updated (`AppleAne` `0.2.10.0`, `AppleIsp`, `SenseUseRxb`, `stage2_flags`, `expected_versions`, optional calibration checks) with `14/14` unit tests passing and live `audit-windows --ssh` passing against `mbp-win` (`14` expected drivers checked); end-to-end fresh disk install path is not yet tested.
+- `AppleCpuFreqPep` multi-P-cluster LPM update (`AppleCpuFreqComputeLpmCeilings` capping both `PCPU0` and `PCPU1` at `2676 MHz` on T6000, symmetric `AppleCpuFreqLpmBudgetStep`, pure-integer `AppleCpuFreqSmcFloatBitsToMw`, `LowPowerTargetMwOverride`, `LowPowerCappedDomainMask`): host-tested and ARM64 WDK cross-built (`cpufreq-pep-safety.py` 5/5 stages passed, `sha256` `73c88202...`), pending reboot deployment on `mbp-win`.
 
 ## Build switches, safety defaults, and host tests
 

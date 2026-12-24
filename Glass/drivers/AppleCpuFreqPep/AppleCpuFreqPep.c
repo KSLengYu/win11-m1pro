@@ -1205,11 +1205,11 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
 /* -- Passive-level SMC thermal protection thread --------------------------- */
 
 static BOOLEAN
-SmcReadTempDeciC(
+SmcReadKeyBits(
     PFILE_OBJECT FileObj,
     PDEVICE_OBJECT DevObj,
     const char Key[4],
-    int32_t *OutDeciC)
+    uint32_t *OutBits)
 {
     APPLE_SMCGPIO_DIAG_IN inBuf;
     APPLE_SMCGPIO_DIAG_OUT outBuf;
@@ -1217,7 +1217,6 @@ SmcReadTempDeciC(
     IO_STATUS_BLOCK iosb;
     PIRP irp;
     NTSTATUS status;
-    uint32_t bits;
 
     RtlZeroMemory(&inBuf, sizeof(inBuf));
     RtlZeroMemory(&outBuf, sizeof(outBuf));
@@ -1243,14 +1242,28 @@ SmcReadTempDeciC(
     if (!NT_SUCCESS(status) || outBuf.Size < 4u)
         return FALSE;
 
-    bits = (uint32_t)outBuf.Data[0] |
-           ((uint32_t)outBuf.Data[1] << 8) |
-           ((uint32_t)outBuf.Data[2] << 16) |
-           ((uint32_t)outBuf.Data[3] << 24);
+    *OutBits = (uint32_t)outBuf.Data[0] |
+               ((uint32_t)outBuf.Data[1] << 8) |
+               ((uint32_t)outBuf.Data[2] << 16) |
+               ((uint32_t)outBuf.Data[3] << 24);
+    return TRUE;
+}
+
+static BOOLEAN
+SmcReadTempDeciC(
+    PFILE_OBJECT FileObj,
+    PDEVICE_OBJECT DevObj,
+    const char Key[4],
+    int32_t *OutDeciC)
+{
+    uint32_t bits = 0u;
+
+    if (!SmcReadKeyBits(FileObj, DevObj, Key, &bits))
+        return FALSE;
     return AppleCpuFreqSmcFloatBitsToDeciC(bits, OutDeciC) ? TRUE : FALSE;
 }
 
-/* Read an IEEE-754 float Watt SMC key (e.g. PSTR/PPSM) as integer milliwatts. */
+/* Read an IEEE-754 float Watt SMC key (e.g. PPSM/PCPC/PHPC/PSTR) as integer milliwatts. */
 static BOOLEAN
 SmcReadPowerMw(
     PFILE_OBJECT FileObj,
@@ -1258,13 +1271,14 @@ SmcReadPowerMw(
     const char Key[4],
     ULONG *OutMw)
 {
-    int32_t deciWatts = 0;
+    uint32_t bits = 0u;
+    uint32_t mw = 0u;
 
-    if (!SmcReadTempDeciC(FileObj, DevObj, Key, &deciWatts))
+    if (!SmcReadKeyBits(FileObj, DevObj, Key, &bits))
         return FALSE;
-    if (deciWatts < 0)
-        deciWatts = 0;
-    *OutMw = (ULONG)deciWatts * 100u;
+    if (!AppleCpuFreqSmcFloatBitsToMw(bits, &mw))
+        return FALSE;
+    *OutMw = (ULONG)mw;
     return TRUE;
 }
 
@@ -1376,6 +1390,8 @@ ThermalMonitorThread(PVOID Context)
                     ULONG pkgMw = 0u;
                     BOOLEAN lpmOn = (InterlockedCompareExchange(&gLowPowerActive, 0, 0) != 0);
                     if (SmcReadPowerMw(smcFile, smcDev, "PPSM", &pkgMw) ||
+                        SmcReadPowerMw(smcFile, smcDev, "PCPC", &pkgMw) ||
+                        SmcReadPowerMw(smcFile, smcDev, "PHPC", &pkgMw) ||
                         SmcReadPowerMw(smcFile, smcDev, "PSTR", &pkgMw)) {
                         InterlockedExchange(&gLowPowerPkgMw, (LONG)pkgMw);
                     }
@@ -1533,13 +1549,20 @@ LowPowerTrace(BOOLEAN Force)
     RtlInitUnicodeString(&name, L"LowPowerToggles");
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
     v = 0u;
-    for (i = 0; i < gProfile->DomainCount; i++) {
-        ULONG cap = DomainCapState(i);
-        if (gDomains[i].LpmMaxState < gDomains[i].MaxState)
-            v = AppleCpuFreqStateMhz(gProfile, i, cap);
+    {
+        ULONG cappedMask = 0u;
+        for (i = 0; i < gProfile->DomainCount; i++) {
+            ULONG cap = DomainCapState(i);
+            if (gDomains[i].LpmMaxState < gDomains[i].MaxState) {
+                cappedMask |= (1u << i);
+                v = AppleCpuFreqStateMhz(gProfile, i, cap);
+            }
+        }
+        RtlInitUnicodeString(&name, L"LowPowerCapMhz");   /* the capped cluster's ceiling in force now */
+        (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+        RtlInitUnicodeString(&name, L"LowPowerCappedDomainMask");
+        (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &cappedMask, sizeof(cappedMask));
     }
-    RtlInitUnicodeString(&name, L"LowPowerCapMhz");   /* the capped cluster's ceiling in force now */
-    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
     v = gLowPowerTargetMw;
     RtlInitUnicodeString(&name, L"LowPowerTargetMw");
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
@@ -1588,7 +1611,7 @@ EnergySaverCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID C
     InterlockedIncrement(&gLowPowerToggles);
     for (i = 0; i < gProfile->DomainCount; i++)
         ReapplyDomainCap(i, prevCap[i]);
-    LowPowerTrace(FALSE);
+    LowPowerTrace(TRUE);
     return STATUS_SUCCESS;
 }
 
@@ -1689,31 +1712,31 @@ RegisterStandbyWake(PDEVICE_OBJECT DevObj, ULONGLONG Caps)
     StandbyTrace(TRUE);
 }
 
-/* Fastest cluster gets the ceiling: highest usable state at or below it. */
+/* Every cluster above the ceiling gets capped at the highest usable state at or below it. */
 static VOID
 SetupLowPowerCeiling(VOID)
 {
-    ULONG fastest = 0u, fastestMhz = 0u;
-    ULONG i, s;
+    uint32_t lpmMax[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+    ULONG i;
 
-    for (i = 0; i < gProfile->DomainCount; i++) {
-        ULONG top = AppleCpuFreqStateMhz(gProfile, i, gDomains[i].MaxState);
-        gDomains[i].LpmMaxState = gDomains[i].MaxState;
-        if (top > fastestMhz) {
-            fastestMhz = top;
-            fastest = i;
+    ReadLowPowerParamsFromAdt(&gLowPowerCeilingMhz, &gLowPowerTargetMw);
+    if (gLowPowerTargetMw == 0u && gLpmKey != NULL) {
+        UNICODE_STRING name;
+        UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+        PKEY_VALUE_PARTIAL_INFORMATION kv = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+        ULONG got = 0;
+
+        RtlInitUnicodeString(&name, L"LowPowerTargetMwOverride");
+        if (NT_SUCCESS(ZwQueryValueKey(gLpmKey, &name, KeyValuePartialInformation, kv, sizeof(buf), &got)) &&
+            kv->Type == REG_DWORD && kv->DataLength == sizeof(ULONG)) {
+            ULONG ov = *(const ULONG *)kv->Data;
+            if (ov >= 1000u && ov <= 100000u)
+                gLowPowerTargetMw = ov;
         }
     }
-    ReadLowPowerParamsFromAdt(&gLowPowerCeilingMhz, &gLowPowerTargetMw);
-    if (gLowPowerCeilingMhz == 0u || gLowPowerCeilingMhz >= fastestMhz)
-        return;
-    for (s = gDomains[fastest].MaxState; s > gDomains[fastest].MinState; s--) {
-        if ((gProfile->Domains[fastest].SkipStateMask & (1u << s)) != 0u)
-            continue;
-        if (AppleCpuFreqStateMhz(gProfile, fastest, s) <= gLowPowerCeilingMhz)
-            break;
-    }
-    gDomains[fastest].LpmMaxState = s;
+    AppleCpuFreqComputeLpmCeilings(gProfile, gLowPowerCeilingMhz, lpmMax);
+    for (i = 0; i < gProfile->DomainCount; i++)
+        gDomains[i].LpmMaxState = lpmMax[i];
 }
 
 static VOID

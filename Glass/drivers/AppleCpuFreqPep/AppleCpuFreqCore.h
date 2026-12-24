@@ -188,13 +188,24 @@ bool AppleCpuFreqThermalUpdate(
     int32_t SkinDeciC);
 
 /*
+ * Compute per-domain static Energy Saver / Low Power Mode ceilings from
+ * CeilingMhz. Every domain whose top state exceeds CeilingMhz is capped at the
+ * highest non-skipped state at or below CeilingMhz (clamping all P-clusters on
+ * multi-P SoCs such as T6000). A zero ceiling leaves every domain uncapped.
+ */
+void AppleCpuFreqComputeLpmCeilings(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t CeilingMhz,
+    uint32_t *OutLpmMaxState);
+
+/*
  * One step of the Low Power Mode package power limiter. Caps[d] is domain d's
  * current power-budget cap and LpmMaxState[d] its Energy Saver ceiling.
- * Above TargetMw the last (fastest) domain gives up one usable state; an
- * earlier domain steps down only once every later one is at MinState. Below
- * 90% of TargetMw the first domain recovers first, each up to its ceiling.
- * Dominated states in SkipStateMask are stepped over. Returns false when no
- * cap should move.
+ * Above TargetMw the highest-frequency tier gives up one usable state (stepping
+ * the highest-capped domain first, tie-breaking to the higher index); below 90%
+ * of TargetMw the lowest tier recovers first (lowest-capped domain first,
+ * tie-breaking to the lower index), each up to its ceiling. Dominated states
+ * in SkipStateMask are stepped over. Returns false when no cap should move.
  */
 bool AppleCpuFreqLpmBudgetStep(
     const APPLE_CPUFREQ_SOC_PROFILE *Profile,
@@ -207,6 +218,9 @@ bool AppleCpuFreqLpmBudgetStep(
 
 /* Pure-integer IEEE-754 binary32 -> deci-Celsius conversion (no kernel FPU). */
 bool AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC);
+
+/* Pure-integer IEEE-754 binary32 Watts -> milliwatts conversion (0..500000 mW, no FPU). */
+bool AppleCpuFreqSmcFloatBitsToMw(uint32_t Bits, uint32_t *OutMw);
 
 /* Generic-timer ticks at FrequencyHz -> 100 ns units, without overflow for any tick count
  * (saturates at UINT64_MAX). A zero frequency yields 0. */

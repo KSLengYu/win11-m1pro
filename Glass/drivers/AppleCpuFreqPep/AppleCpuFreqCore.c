@@ -1993,6 +1993,34 @@ LpmStateSkipped(const APPLE_CPUFREQ_DOMAIN_DESC *Desc, uint32_t State)
     return State < 32u && (Desc->SkipStateMask & (1u << State)) != 0u;
 }
 
+void
+AppleCpuFreqComputeLpmCeilings(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t CeilingMhz,
+    uint32_t *OutLpmMaxState)
+{
+    uint32_t i;
+
+    if (Profile == NULL || OutLpmMaxState == NULL)
+        return;
+    for (i = 0; i < Profile->DomainCount && i < APPLE_CPUFREQ_CORE_MAX_DOMAINS; i++) {
+        const APPLE_CPUFREQ_DOMAIN_DESC *d = &Profile->Domains[i];
+        uint32_t topMhz = AppleCpuFreqStateMhz(Profile, i, d->MaxState);
+        uint32_t s;
+
+        OutLpmMaxState[i] = d->MaxState;
+        if (CeilingMhz == 0u || topMhz <= CeilingMhz)
+            continue;
+        for (s = d->MaxState; s > d->MinState; s--) {
+            if (LpmStateSkipped(d, s))
+                continue;
+            if (AppleCpuFreqStateMhz(Profile, i, s) <= CeilingMhz)
+                break;
+        }
+        OutLpmMaxState[i] = s;
+    }
+}
+
 bool
 AppleCpuFreqLpmBudgetStep(
     const APPLE_CPUFREQ_SOC_PROFILE *Profile,
@@ -2014,36 +2042,73 @@ AppleCpuFreqLpmBudgetStep(
         return false;
 
     if (PkgMw > TargetMw) {
-        for (i = count; i-- > 0u;) {
+        uint32_t bestTopMhz = 0u;
+        uint32_t bestCap = 0u;
+        uint32_t bestDom = count;
+
+        for (i = 0; i < count; i++) {
             const APPLE_CPUFREQ_DOMAIN_DESC *d = &Profile->Domains[i];
-            uint32_t next;
+            uint32_t topMhz;
 
             if (Caps[i] <= d->MinState)
                 continue;
-            next = (Caps[i] > d->MaxState) ? d->MaxState : Caps[i] - 1u;
+            topMhz = AppleCpuFreqStateMhz(Profile, i, d->MaxState);
+            if (bestDom == count || topMhz > bestTopMhz ||
+                (topMhz == bestTopMhz && Caps[i] >= bestCap)) {
+                bestTopMhz = topMhz;
+                bestCap = Caps[i];
+                bestDom = i;
+            }
+        }
+        if (bestDom == count)
+            return false;
+        {
+            const APPLE_CPUFREQ_DOMAIN_DESC *d = &Profile->Domains[bestDom];
+            uint32_t next = (Caps[bestDom] > d->MaxState) ? d->MaxState : Caps[bestDom] - 1u;
+
             while (next > d->MinState && LpmStateSkipped(d, next))
                 next--;
-            *OutDomain = i;
+            *OutDomain = bestDom;
             *OutCap = next;
             return true;
         }
-        return false;
     }
 
     if (PkgMw < (uint32_t)(((uint64_t)TargetMw * 90u) / 100u)) {
+        uint32_t bestTopMhz = 0u;
+        uint32_t bestCap = 0u;
+        uint32_t bestDom = count;
+
         for (i = 0; i < count; i++) {
             const APPLE_CPUFREQ_DOMAIN_DESC *d = &Profile->Domains[i];
             uint32_t ceiling = LpmMaxState[i];
-            uint32_t next;
+            uint32_t topMhz;
 
             if (ceiling > d->MaxState)
                 ceiling = d->MaxState;
             if (Caps[i] >= ceiling)
                 continue;
-            next = (Caps[i] < d->MinState) ? d->MinState : Caps[i] + 1u;
+            topMhz = AppleCpuFreqStateMhz(Profile, i, d->MaxState);
+            if (bestDom == count || topMhz < bestTopMhz ||
+                (topMhz == bestTopMhz && Caps[i] < bestCap)) {
+                bestTopMhz = topMhz;
+                bestCap = Caps[i];
+                bestDom = i;
+            }
+        }
+        if (bestDom == count)
+            return false;
+        {
+            const APPLE_CPUFREQ_DOMAIN_DESC *d = &Profile->Domains[bestDom];
+            uint32_t ceiling = LpmMaxState[bestDom];
+            uint32_t next;
+
+            if (ceiling > d->MaxState)
+                ceiling = d->MaxState;
+            next = (Caps[bestDom] < d->MinState) ? d->MinState : Caps[bestDom] + 1u;
             while (next < ceiling && LpmStateSkipped(d, next))
                 next++;
-            *OutDomain = i;
+            *OutDomain = bestDom;
             *OutCap = next;
             return true;
         }
@@ -2074,6 +2139,42 @@ AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC)
         return false;
 
     *OutDeciC = (int32_t)deci;
+    return true;
+}
+
+bool
+AppleCpuFreqSmcFloatBitsToMw(uint32_t Bits, uint32_t *OutMw)
+{
+    uint32_t sign = (Bits >> 31) & 1u;
+    uint32_t expRaw = (Bits >> 23) & 0xFFu;
+    uint32_t frac = Bits & 0x7FFFFFu;
+    int32_t exp;
+    uint64_t sig;
+    uint64_t mw;
+    unsigned int shift;
+
+    if (OutMw == NULL || sign != 0u || expRaw == 0xFFu)
+        return false;
+    if (expRaw == 0u) {
+        *OutMw = 0u;
+        return true;
+    }
+
+    exp = (int32_t)expRaw - 127;
+    if (exp < -10) {
+        *OutMw = 0u;
+        return true;
+    }
+    if (exp > 9)
+        return false;
+
+    sig = (UINT64_C(1) << 23) | (uint64_t)frac;
+    shift = (unsigned int)(23 - exp);
+    mw = ((sig * UINT64_C(1000)) + (UINT64_C(1) << (shift - 1u))) >> shift;
+    if (mw > UINT64_C(500000))
+        return false;
+
+    *OutMw = (uint32_t)mw;
     return true;
 }
 

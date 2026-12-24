@@ -479,6 +479,58 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* T6000 dual-P-cluster LPM ceilings, symmetric power budget stepping, and SMC mW decoder */
+    {
+        const APPLE_CPUFREQ_SOC_PROFILE *t6000 = AppleCpuFreqProfileForChipId(0x6000u);
+        uint32_t lpm[APPLE_CPUFREQ_CORE_MAX_DOMAINS] = {0};
+        uint32_t caps[3];
+        uint32_t dom = 99u, cap = 99u;
+        uint32_t mw = 0u;
+
+        CHECK(t6000 != NULL && t6000->DomainCount == 3u, "T6000 profile has 3 domains");
+        AppleCpuFreqComputeLpmCeilings(t6000, 2676u, lpm);
+        CHECK(lpm[0] == 5u && lpm[1] == 10u && lpm[2] == 10u,
+              "T6000 2676 MHz ceiling caps both P0 and P1 to P10, leaves E at P5");
+        AppleCpuFreqComputeLpmCeilings(t6000, 0u, lpm);
+        CHECK(lpm[0] == 5u && lpm[1] == 15u && lpm[2] == 15u,
+              "T6000 zero ceiling leaves all domains uncapped");
+
+        AppleCpuFreqComputeLpmCeilings(t6000, 2676u, lpm);
+        caps[0] = 5u; caps[1] = 10u; caps[2] = 10u;
+        CHECK(AppleCpuFreqLpmBudgetStep(t6000, caps, lpm, 11000u, 9408u, &dom, &cap) &&
+              dom == 2u && cap == 9u, "T6000 over budget steps P1 10->9 first");
+        caps[2] = 9u;
+        CHECK(AppleCpuFreqLpmBudgetStep(t6000, caps, lpm, 11000u, 9408u, &dom, &cap) &&
+              dom == 1u && cap == 9u, "T6000 over budget steps P0 10->9 next");
+        caps[1] = 9u;
+        CHECK(AppleCpuFreqLpmBudgetStep(t6000, caps, lpm, 11000u, 9408u, &dom, &cap) &&
+              dom == 2u && cap == 8u, "T6000 over budget steps P1 9->8 symmetrically");
+        caps[2] = 8u;
+        CHECK(AppleCpuFreqLpmBudgetStep(t6000, caps, lpm, 11000u, 9408u, &dom, &cap) &&
+              dom == 1u && cap == 8u, "T6000 over budget steps P0 9->8 symmetrically");
+
+        caps[0] = 4u; caps[1] = 8u; caps[2] = 8u;
+        CHECK(AppleCpuFreqLpmBudgetStep(t6000, caps, lpm, 7000u, 9408u, &dom, &cap) &&
+              dom == 0u && cap == 5u, "T6000 under budget recovers E first");
+        caps[0] = 5u;
+        CHECK(AppleCpuFreqLpmBudgetStep(t6000, caps, lpm, 7000u, 9408u, &dom, &cap) &&
+              dom == 1u && cap == 9u, "T6000 under budget recovers P0 8->9");
+        caps[1] = 9u;
+        CHECK(AppleCpuFreqLpmBudgetStep(t6000, caps, lpm, 7000u, 9408u, &dom, &cap) &&
+              dom == 2u && cap == 9u, "T6000 under budget recovers P1 8->9");
+
+        CHECK(AppleCpuFreqSmcFloatBitsToMw(0x00000000u, &mw) && mw == 0u, "SMC float 0.0 W -> 0 mW");
+        CHECK(AppleCpuFreqSmcFloatBitsToMw(0x3ec3126fu, &mw) && mw == 381u, "SMC float 0.381 W -> 381 mW");
+        CHECK(AppleCpuFreqSmcFloatBitsToMw(0x40466666u, &mw) && mw == 3100u, "SMC float 3.1 W -> 3100 mW");
+        CHECK(AppleCpuFreqSmcFloatBitsToMw(0x4116872bu, &mw) && mw == 9408u, "SMC float 9.408 W -> 9408 mW");
+        CHECK(AppleCpuFreqSmcFloatBitsToMw(0x415a20c5u, &mw) && mw == 13633u, "SMC float 13.633 W -> 13633 mW");
+        CHECK(AppleCpuFreqSmcFloatBitsToMw(0x43f9c000u, &mw) && mw == 499500u, "SMC float 499.5 W -> 499500 mW");
+        CHECK(!AppleCpuFreqSmcFloatBitsToMw(0xbf800000u, &mw), "SMC float rejects negative watts");
+        CHECK(!AppleCpuFreqSmcFloatBitsToMw(0x7fc00000u, &mw), "SMC float rejects NaN");
+        CHECK(!AppleCpuFreqSmcFloatBitsToMw(0x7f800000u, &mw), "SMC float rejects Inf");
+        CHECK(!AppleCpuFreqSmcFloatBitsToMw(0x44000000u, &mw), "SMC float rejects 512 W > 500 W");
+    }
+
     printf("CHECKS=%d FAILURES=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
@@ -542,6 +594,8 @@ def main() -> int:
             and "HV_AURA_CAP_SOC_SLEEP" in pep_src
             and "AppleCpuFreqSleepTestIdle(" in pep_src
         ),
+        "LPM ceilings computed across all domains": "AppleCpuFreqComputeLpmCeilings(" in pep_src,
+        "SMC power uses pure-integer mW decoder": "AppleCpuFreqSmcFloatBitsToMw(" in pep_src,
     }
     failed = [k for k, ok in platform_rules.items() if not ok]
     report["stages"].append({"name": "platform-idle-source", "rc": 1 if failed else 0, "failed": failed})

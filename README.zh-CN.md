@@ -60,6 +60,7 @@
 - 外接 DisplayPort（`AppleDisplayExt` **0.1.30.0**、`AppleDisplayExtIdd` **0.1.25.0**、`AppleTypeC` **0.4.0.6**、`AppleDcp` 服务解析）：驱动状态 `OK`，外屏仅拉起背光，无画面输出。
 - USB4 / 雷电（`AppleUsb4` **1.1.4.4**）：在 `ROOT\SYSTEM\0003` 加载为 `OK`，尚未接实体 USB4/雷电设备测试。
 - [tools/j316s-installer/](tools/j316s-installer/)：已同步 `AppleAne` `0.2.10.0`、`AppleIsp`、`SenseUseRxb`、`stage2_flags`、`expected_versions` 与可选标定文件检查，`14/14` 单测通过，并对 `mbp-win` 跑通 `audit-windows --ssh`（`14` 个预期驱动全部通过）；全新分区安装流程尚未实测。
+- `AppleCpuFreqPep` 双 P 簇低电量模式更新（`AppleCpuFreqComputeLpmCeilings` 在 T6000 上同时把 `PCPU0` 和 `PCPU1` 封顶到 `2676 MHz`，对称 `AppleCpuFreqLpmBudgetStep`，纯整数 `AppleCpuFreqSmcFloatBitsToMw`，`LowPowerTargetMwOverride` 与 `LowPowerCappedDomainMask`）：已完成宿主机单测与 ARM64 WDK 交叉编译（`cpufreq-pep-safety.py` 5/5 阶段通过，`sha256` `73c88202...`），待重启部署到 `mbp-win`。
 
 ## 编译开关、安全默认值与宿主机测试
 

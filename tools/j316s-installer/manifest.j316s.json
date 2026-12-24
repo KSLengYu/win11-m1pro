@@ -1,0 +1,112 @@
+{
+  "schema": "aurora.installer.j316s.v1",
+  "target": {
+    "model": "MacBookPro18,1",
+    "board": "J316s",
+    "soc": "T6000",
+    "board_id": "0x0a",
+    "marketing_name": "MacBook Pro 16-inch (M1 Pro, Late 2021)"
+  },
+  "disk": {
+    "min_windows_gib": 32,
+    "default_windows_total_mb": 49592,
+    "esp_mib": 512,
+    "src_mib": 9216,
+    "apfs_safety_margin_gib": 8,
+    "forbidden_content_types": [
+      "Apple_APFS_ISC",
+      "Apple_APFS_Recovery"
+    ]
+  },
+  "tiers": [
+    {
+      "name": "boot-critical",
+      "drivers": [
+        "HalExtAppleInterruptController",
+        "AppleNvme",
+        "AppleSerial",
+        "AppleDart",
+        "AppleSpi3Diag",
+        "AppleSmcGpio",
+        "AppleSmcBattery",
+        "AppleSmcButtons",
+        "AppleSmcSensors",
+        "AppleKbdBacklight",
+        "AppleTso",
+        "AppleCpuFreqPep",
+        "ApplePmp",
+        "AppleSepAttest",
+        "AppleAgxWddm"
+      ]
+    },
+    {
+      "name": "peripherals",
+      "drivers": [
+        "AppleBcmCommon",
+        "AppleBcmWifi",
+        "AppleBcmBluetooth",
+        "AppleSdHost",
+        "AppleMcaAudio",
+        "AppleAopAudio",
+        "AppleAopMicApo",
+        "AppleAopSensors",
+        "AppleTypeC",
+        "AppleUsb4",
+        "AppleDisplayExt",
+        "AppleDisplayExtIdd"
+      ]
+    },
+    {
+      "name": "optional",
+      "optional": true,
+      "drivers": [
+        "AppleMesaBio"
+      ]
+    }
+  ],
+  "registry_settings": [
+    {
+      "path": "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\AppleSdHost\\Parameters",
+      "name": "NtasiSdHostDartMode",
+      "type": "DWord",
+      "value": 2,
+      "reason": "GL9755 SDXC 50 MHz PIO mode (T6000 41-bit RAM vs 36-bit dart-apcie1)"
+    },
+    {
+      "path": "HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\NTAS0081\\0\\Device Parameters",
+      "name": "MicGainShift",
+      "type": "DWord",
+      "value": 5,
+      "reason": "+30.1 dB digital preamp gain for 3-mic PDM array"
+    },
+    {
+      "path": "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\AppleKbdBacklight\\Parameters",
+      "name": "DefaultBrightness",
+      "type": "DWord",
+      "value": 160,
+      "reason": "Default keyboard backlight brightness"
+    },
+    {
+      "path": "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\AppleKbdBacklight\\Parameters",
+      "name": "IdleOffSeconds",
+      "type": "DWord",
+      "value": 0,
+      "reason": "Disable keyboard backlight idle timeout"
+    },
+    {
+      "path": "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000\\Parameters",
+      "name": "EnableBrightnessV1",
+      "type": "DWord",
+      "value": 1,
+      "reason": "Enable DXGK_BRIGHTNESS_INTERFACE v1/v2/v3 on internal panel"
+    }
+  ],
+  "optional_tools": [
+    "SpeakerGuardJ316s",
+    "NotchGuard",
+    "fix-fonts.ps1",
+    "smc-fan-ctl.exe",
+    "mic-dsp-ctl.exe",
+    "j316s-brightness-ctl.ps1"
+  ]
+}

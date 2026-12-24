@@ -82,6 +82,64 @@ static void test_usb3_lane_config(void)
     assert(sw);
 }
 
+static void test_lane_config_and_dp_rates(void)
+{
+    uint32_t lm = 0u, xb = 0u;
+    bool dp0 = false, dp1 = false, sw = false;
+
+    /* Invalid modes rejected */
+    assert(!ntasi_t6000_lane_config(0u, false, &lm, &xb, &dp0, &dp1, &sw));
+    assert(!ntasi_t6000_lane_config(1u, false, &lm, &xb, &dp0, &dp1, &sw));
+    assert(!ntasi_t6000_lane_config(2u, false, &lm, &xb, &dp0, &dp1, &sw));
+    assert(!ntasi_t6000_lane_config(6u, false, &lm, &xb, &dp0, &dp1, &sw));
+
+    /* Mode 3 (USB3 + 2-lane DP) */
+    assert(ntasi_t6000_lane_config(3u, false, &lm, &xb, &dp0, &dp1, &sw));
+    assert(lm == 0x489u && xb == 0x110u && !dp0 && dp1 && !sw);
+    assert(ntasi_t6000_lane_config(3u, true, &lm, &xb, &dp0, &dp1, &sw));
+    assert(lm == 0x252u && xb == 0x111u && dp0 && !dp1 && sw);
+
+    /* Mode 4 (USB4 / TBT) */
+    assert(ntasi_t6000_lane_config(4u, false, &lm, &xb, &dp0, &dp1, &sw));
+    assert(lm == 0u && xb == 0x00u && !dp0 && !dp1 && !sw);
+    assert(ntasi_t6000_lane_config(4u, true, &lm, &xb, &dp0, &dp1, &sw));
+    assert(lm == 0u && xb == 0x01u && !dp0 && !dp1 && !sw);
+
+    /* Mode 5 (4-lane DP) */
+    assert(ntasi_t6000_lane_config(5u, false, &lm, &xb, &dp0, &dp1, &sw));
+    assert(lm == 0x492u && xb == (0x14u | (0x100u << 5) | (1u << 17)) && dp0 && dp1 && !sw);
+    assert(ntasi_t6000_lane_config(5u, true, &lm, &xb, &dp0, &dp1, &sw));
+    assert(lm == 0x492u && xb == (0x14u | (0x008u << 5)) && dp0 && dp1 && !sw);
+
+    /* CIO lane tunable table matches T6000 ADT names/offsets */
+    assert(ntasi_t6000_cio_lane_tunables[0][0].reg_offset == 0x0C000u &&
+           ntasi_t6000_cio_lane_tunables[0][0].reg_span == 0x1000u);
+    assert(ntasi_t6000_cio_lane_tunables[1][3].reg_offset == 0x11000u &&
+           ntasi_t6000_cio_lane_tunables[1][3].reg_span == 0x1000u);
+
+    /* DP link rate table lookup */
+    const struct ntasi_t6000_dp_lr_cfg *r;
+    r = ntasi_t6000_dp_rate_lookup(1620u);
+    assert(r && r->mhz == 1620u && r->freq_target == 0x21Cu && r->frac_den == 0u &&
+           r->pclk_div == 0x13u && r->txa_div2 && r->ldoclk_bypass && r->vreg_bypass);
+    r = ntasi_t6000_dp_rate_lookup(2700u);
+    assert(r && r->mhz == 2700u && r->freq_target == 0x1C2u && r->frac_num == 0x1FFFu &&
+           r->pclk_div == 0x09u && !r->txa_div2 && r->ldoclk_bypass && r->vreg_bypass);
+    r = ntasi_t6000_dp_rate_lookup(5400u);
+    assert(r && r->mhz == 5400u && r->freq_target == 0x1C2u && r->vclk_op_div == 0u &&
+           r->pclk_div == 0x04u && !r->txa_div2 && r->ldoclk_bypass && r->vreg_bypass);
+    r = ntasi_t6000_dp_rate_lookup(8100u);
+    assert(r && r->mhz == 8100u && r->freq_target == 0x2A3u && r->frac_num == 0x2FFDu &&
+           r->lfclk_ctrl == 0x6u && !r->txa_div2 && !r->ldoclk_bypass && !r->vreg_bypass);
+    assert(ntasi_t6000_dp_rate_lookup(0u) == NULL);
+    assert(ntasi_t6000_dp_rate_lookup(4000u) == NULL);
+
+    /* DPXBAR state routing */
+    assert(ntasi_t6000_dpxbar_state_for_port(0u) == 0u);
+    assert(ntasi_t6000_dpxbar_state_for_port(1u) == 2u);
+    assert(ntasi_t6000_dpxbar_state_for_port(2u) == 0u);
+}
+
 static void test_classify_mode(void)
 {
     bool plug = true, flipped = true;
@@ -106,17 +164,19 @@ static void test_classify_mode(void)
     assert(ntasi_t6000_classify_mode(1u | (1u << 4) | (1u << 6), (1u << 5), &plug, &flipped) == 3u);
     assert(plug && flipped);
 
-    /* Plugged SRC/DFP USB3+DP dock */
+    /* Plugged SRC/DFP USB3+DP dock stays USB3 (2-lane USB3 + 2-lane DP) */
     assert(ntasi_t6000_classify_mode(1u | (1u << 6), (1u << 4) | (1u << 5) | (1u << 8), &plug, &flipped) == 3u);
     assert(plug && !flipped);
 
-    /* Plugged SRC/DFP USB4+USB3 fallback */
-    assert(ntasi_t6000_classify_mode(1u | (1u << 6), (1u << 5) | (1u << 23), &plug, &flipped) == 3u);
+    /* Plugged SRC/DFP USB4 and TBT select mode 4 (APPLE_TYPEC_MODE_USB4) */
+    assert(ntasi_t6000_classify_mode(1u | (1u << 6), (1u << 5) | (1u << 23), &plug, &flipped) == 4u);
+    assert(ntasi_t6000_classify_mode(1u | (1u << 6), (1u << 23), &plug, &flipped) == 4u);
+    assert(ntasi_t6000_classify_mode(1u | (1u << 6), (1u << 16), &plug, &flipped) == 4u);
     assert(plug && !flipped);
 
-    /* Plugged SRC/DFP DP-only or USB4-only without USB3 falls back to USB2 */
-    assert(ntasi_t6000_classify_mode(1u | (1u << 6), (1u << 8), &plug, &flipped) == 2u);
-    assert(ntasi_t6000_classify_mode(1u | (1u << 6), (1u << 23), &plug, &flipped) == 2u);
+    /* Plugged SRC/DFP DP-only (without USB3) selects mode 5 (APPLE_TYPEC_MODE_DP) */
+    assert(ntasi_t6000_classify_mode(1u | (1u << 6), (1u << 8), &plug, &flipped) == 5u);
+    assert(ntasi_t6000_classify_mode(1u | (1u << 6), (1u << 4) | (1u << 8), &plug, &flipped) == 5u);
     assert(plug && !flipped);
 }
 
@@ -141,6 +201,7 @@ int main(void)
     test_fuse_extract();
     test_decode_compact_tunable();
     test_usb3_lane_config();
+    test_lane_config_and_dp_rates();
     test_classify_mode();
     test_should_cycle_usb2();
     puts("apple-typec-t6000-core: ok");

@@ -56,6 +56,7 @@ sources=(
     "$driver/AppleUsb4RouterCore.c"
     "$driver/AppleUsb4TunnelCore.c"
     "$driver/AppleUsb4PcieCore.c"
+    "$driver/AppleUsb4T6000Core.c"
 )
 objects=()
 for source in $sources; do
@@ -120,6 +121,10 @@ GetStdHandle
 WriteFile
 GetCommandLineA
 ExitProcess
+LoadLibraryA
+GetProcAddress
+FreeLibrary
+MultiByteToWideChar
 DEF
 
 cat > "$out/ntdll.def" <<'DEF'

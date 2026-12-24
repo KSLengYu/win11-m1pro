@@ -192,10 +192,40 @@ static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT8152 = {
     .HasAcioV1Layout     = FALSE,
 };
 
+static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT6000 = {
+    .ChipId              = 0x6000u,
+    .Name                = "T6000 (Apple M1 Pro)",
+    .PmgrPortStride      = 0x10u,
+    .PmgrCioSubOff       = 0x00u,
+    .PmgrPcieSubOff      = 0x08u,
+    .PmgrCioUsbSubOff    = 0x08u,
+    .PmgrPortSlot        = { 0u, 1u, 2u, 0u },
+    .CioResetReg         = NTASI_USB4_T6000_CIO_RESET_OFF,
+    .CioReqStride        = 1u,
+    .CioBusyBaseBit      = 16u,
+    .CioBusyStride       = 1u,
+    .CioPreBusyMask      = 0u,
+    .HasAopGpioInCrs     = FALSE,
+    .FallbackAopGpioPa   = NTASI_USB4_T6000_AOP_GPIO_PA,
+    .FallbackAopGpioSize = NTASI_USB4_T6000_AOP_GPIO_LEN,
+    .LstxPins            = { NTASI_USB4_T6000_LSTX_PIN_0,
+                             NTASI_USB4_T6000_LSTX_PIN_1,
+                             NTASI_USB4_T6000_LSTX_PIN_2,
+                             NTASI_USB4_T6000_LSTX_PIN_0 },
+    .LstxBeforeRtkit     = TRUE,
+    .HoldLstxOnStop      = FALSE,
+    .StrictFwReadyCheck  = TRUE,
+    .HasAcioV1Layout     = TRUE,
+    .UseM3MailboxV2      = TRUE,
+    .UseDartT6000        = TRUE,
+};
+
 static const APPLE_USB4_SOC_PROFILE *
 AppleUsb4SelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
 {
     switch (ChipId) {
+    case 0x6000u:
+        return &kUsb4ProfileT6000;
     case 0x8142u:
     case 0x6050u:
         return &kUsb4ProfileT8142;
@@ -806,7 +836,9 @@ static NTSTATUS AcioPowerUp(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STA
     if (!PmgrSetState(Ctx->PmgrCioSubBase, cioUsbOff, PMGR_PS_ACTIVE)) {
         return STATUS_IO_TIMEOUT;
     }
-    (void)PmgrSetState(Ctx->PmgrCioBase, pcieOff, PMGR_PS_ACTIVE);
+    if (!Ctx->T6000DirectAdt) {
+        (void)PmgrSetState(Ctx->PmgrCioBase, pcieOff, PMGR_PS_ACTIVE);
+    }
     Port->Powered = TRUE;
     return STATUS_SUCCESS;
 }
@@ -861,21 +893,29 @@ static NTSTATUS AcioCioResetDeassert(PAPPLE_USB4_DEVICE_CONTEXT Ctx, uint32_t Po
 
 static BOOLEAN AscSend(PAPPLE_USB4_PORT_STATE Port, uint64_t Msg0, uint32_t Ep)
 {
-    if (!PollReg32(Port->Mbox, ASC_MBOX_A2I_CONTROL, ASC_MBOX_CTRL_FULL, 0, 200000)) {
+    ULONG a2iCtrl  = Port->UseM3MailboxV2 ? NTASI_M3_MBOX_A2I_CONTROL : ASC_MBOX_A2I_CONTROL;
+    ULONG a2iSend0 = Port->UseM3MailboxV2 ? NTASI_M3_MBOX_A2I_SEND0   : ASC_MBOX_A2I_SEND0;
+    ULONG a2iSend1 = Port->UseM3MailboxV2 ? NTASI_M3_MBOX_A2I_SEND1   : ASC_MBOX_A2I_SEND1;
+    uint32_t full  = Port->UseM3MailboxV2 ? NTASI_M3_MBOX_CTRL_FULL   : ASC_MBOX_CTRL_FULL;
+    if (!PollReg32(Port->Mbox, a2iCtrl, full, 0, 200000)) {
         return FALSE;
     }
-    RegWrite64(Port->Mbox, ASC_MBOX_A2I_SEND0, Msg0);
-    RegWrite64(Port->Mbox, ASC_MBOX_A2I_SEND1, (uint64_t)Ep);
+    RegWrite64(Port->Mbox, a2iSend0, Msg0);
+    RegWrite64(Port->Mbox, a2iSend1, (uint64_t)Ep);
     return TRUE;
 }
 
 static BOOLEAN AscRecvNow(PAPPLE_USB4_PORT_STATE Port, uint64_t *OutMsg0, uint32_t *OutEp)
 {
-    if ((RegRead32(Port->Mbox, ASC_MBOX_I2A_CONTROL) & ASC_MBOX_CTRL_EMPTY) != 0) {
+    ULONG i2aCtrl  = Port->UseM3MailboxV2 ? NTASI_M3_MBOX_I2A_CONTROL : ASC_MBOX_I2A_CONTROL;
+    ULONG i2aRecv0 = Port->UseM3MailboxV2 ? NTASI_M3_MBOX_I2A_RECV0   : ASC_MBOX_I2A_RECV0;
+    ULONG i2aRecv1 = Port->UseM3MailboxV2 ? NTASI_M3_MBOX_I2A_RECV1   : ASC_MBOX_I2A_RECV1;
+    uint32_t empty = Port->UseM3MailboxV2 ? NTASI_M3_MBOX_CTRL_EMPTY  : ASC_MBOX_CTRL_EMPTY;
+    if ((RegRead32(Port->Mbox, i2aCtrl) & empty) != 0) {
         return FALSE;
     }
-    *OutMsg0 = RegRead64(Port->Mbox, ASC_MBOX_I2A_RECV0);
-    *OutEp = (uint32_t)(RegRead64(Port->Mbox, ASC_MBOX_I2A_RECV1) & 0xFFu);
+    *OutMsg0 = RegRead64(Port->Mbox, i2aRecv0);
+    *OutEp = (uint32_t)(RegRead64(Port->Mbox, i2aRecv1) & 0xFFu);
     return TRUE;
 }
 
@@ -896,6 +936,48 @@ static BOOLEAN AscRecvTimeout(PAPPLE_USB4_PORT_STATE Port, uint64_t *OutMsg0, ui
 static void RtkitHandleSystemMessage(PAPPLE_USB4_PORT_STATE Port, uint32_t Ep, uint64_t Msg0)
 {
     uint32_t mtype = RTKIT_MGMT_TYPE(Msg0);
+
+    if (Port->UseM3MailboxV2) {
+        /* Match upstream drivers/soc/apple/rtkit.c: when firmware supplies an SRAM IOVA
+         * (is_mapped = true), do NOT reply to BUF_REQ; do NOT reply to SYSLOG_INIT;
+         * echo both 0x8 and 0xc on IOREPORT. */
+        if (Ep == RTKIT_EP_SYSLOG) {
+            if (mtype == RTKIT_BUF_REQ) {
+                uint64_t iova = Msg0 & 0x3FFFFFFFFFFULL;
+                if (iova == 0ULL) {
+                    (void)AscSend(Port, Msg0, Ep);
+                } else if (iova < ACIO_SRAM_IOVA_BASE || iova >= ACIO_SRAM_IOVA_BASE + Port->SramLen) {
+                    USB4_LOG(DPFLTR_WARNING_LEVEL, "port%u: syslog buf req outside SRAM iova=0x%llx\n",
+                             Port->PortIndex, iova);
+                }
+            } else if (mtype == RTKIT_SYSLOG_LOG) {
+                (void)AscSend(Port, Msg0, Ep);
+            }
+        } else if (Ep == RTKIT_EP_CRASHLOG) {
+            if (mtype == RTKIT_BUF_REQ && (Msg0 & 0x3FFFFFFFFFFULL) == 0ULL) {
+                (void)AscSend(Port, Msg0, Ep);
+            }
+        } else if (Ep == RTKIT_EP_IOREPORT) {
+            if (mtype == RTKIT_BUF_REQ) {
+                if ((Msg0 & 0x3FFFFFFFFFFULL) == 0ULL) {
+                    (void)AscSend(Port, Msg0, Ep);
+                }
+            } else if (mtype == 0x8u || mtype == 0xCu) {
+                (void)AscSend(Port, Msg0, Ep);
+            }
+        } else if (Ep == RTKIT_EP_OSLOG) {
+            uint32_t osType = (uint32_t)((Msg0 >> 56) & 0xFFu);
+            if (osType == 1u) { /* OSLOG_TYPE_BUFFER_REQUEST */
+                if ((Msg0 & 0xFFFFFFFFFULL) == 0ULL) {
+                    (void)AscSend(Port, Msg0, Ep);
+                }
+            } else if (mtype == RTKIT_OSLOG_INIT) {
+                uint64_t ack = (Msg0 & ~(0xFFULL << 52)) | RTKIT_MGMT_PREP(RTKIT_OSLOG_ACK);
+                (void)AscSend(Port, ack, Ep);
+            }
+        }
+        return;
+    }
 
     if (Ep == RTKIT_EP_SYSLOG) {
         if (mtype == RTKIT_BUF_REQ) {
@@ -942,14 +1024,22 @@ static void RtkitDrainMailbox(PAPPLE_USB4_PORT_STATE Port)
 
 static NTSTATUS AcioRtkitBoot(PAPPLE_USB4_PORT_STATE Port)
 {
-    uint32_t ctrl = RegRead32(Port->Mbox, ASC_MBOX_I2A_CONTROL);
-    RegWrite32(Port->Mbox, ASC_MBOX_I2A_CONTROL, ctrl | ASC_MBOX_CTRL_ENABLE);
-    ctrl = RegRead32(Port->Mbox, ASC_MBOX_A2I_CONTROL);
-    RegWrite32(Port->Mbox, ASC_MBOX_A2I_CONTROL, ctrl | ASC_MBOX_CTRL_ENABLE);
+    if (Port->UseM3MailboxV2) {
+        /* Polled mode on M3 mailbox v2: mask and acknowledge all IRQ bits.
+         * Cold ACIO start wakes M3 via APPLE_CIO_M3_CTRL_START; wait directly for HELLO
+         * without sending RTKIT_PWR_INIT (0x220). */
+        RegWrite32(Port->Mbox, NTASI_M3_MBOX_IRQ_ENABLE, 0u);
+        RegWrite32(Port->Mbox, NTASI_M3_MBOX_IRQ_ACK, 0xFu);
+    } else {
+        uint32_t ctrl = RegRead32(Port->Mbox, ASC_MBOX_I2A_CONTROL);
+        RegWrite32(Port->Mbox, ASC_MBOX_I2A_CONTROL, ctrl | ASC_MBOX_CTRL_ENABLE);
+        ctrl = RegRead32(Port->Mbox, ASC_MBOX_A2I_CONTROL);
+        RegWrite32(Port->Mbox, ASC_MBOX_A2I_CONTROL, ctrl | ASC_MBOX_CTRL_ENABLE);
 
-    /* Kick IOP with RTKIT_PWR_INIT (0x220) */
-    if (!AscSend(Port, RTKIT_MGMT_PREP(RTKIT_MSG_IOP_PWR_STATE) | RTKIT_PWR_INIT, RTKIT_EP_MGMT)) {
-        return STATUS_IO_TIMEOUT;
+        /* Kick IOP with RTKIT_PWR_INIT (0x220) */
+        if (!AscSend(Port, RTKIT_MGMT_PREP(RTKIT_MSG_IOP_PWR_STATE) | RTKIT_PWR_INIT, RTKIT_EP_MGMT)) {
+            return STATUS_IO_TIMEOUT;
+        }
     }
 
     /* Wait for HELLO */
@@ -1077,6 +1167,41 @@ static void AcioRtkitShutdown(PAPPLE_USB4_PORT_STATE Port)
     if (!Port->RtkitActive || !Port->Mbox) {
         return;
     }
+    if (Port->UseM3MailboxV2) {
+        uint64_t m0 = 0;
+        uint32_t ep = 0;
+        uint64_t deadline;
+
+        (void)AscSend(Port, RTKIT_MGMT_PREP(RTKIT_MSG_AP_PWR_STATE) | RTKIT_PWR_OFF, RTKIT_EP_MGMT);
+        deadline = NowUs() + 50000ULL;
+        while (NowUs() < deadline) {
+            if (!AscRecvTimeout(Port, &m0, &ep, 10000)) {
+                break;
+            }
+            if (ep == RTKIT_EP_MGMT && RTKIT_MGMT_TYPE(m0) == RTKIT_MSG_AP_PWR_STATE) {
+                break;
+            }
+            if (ep != RTKIT_EP_MGMT) {
+                RtkitHandleSystemMessage(Port, ep, m0);
+            }
+        }
+
+        (void)AscSend(Port, RTKIT_MGMT_PREP(RTKIT_MSG_IOP_PWR_STATE) | RTKIT_PWR_OFF, RTKIT_EP_MGMT);
+        deadline = NowUs() + 50000ULL;
+        while (NowUs() < deadline) {
+            if (!AscRecvTimeout(Port, &m0, &ep, 10000)) {
+                break;
+            }
+            if (ep == RTKIT_EP_MGMT && RTKIT_MGMT_TYPE(m0) == RTKIT_MSG_IOP_PWR_ACK) {
+                break;
+            }
+            if (ep != RTKIT_EP_MGMT) {
+                RtkitHandleSystemMessage(Port, ep, m0);
+            }
+        }
+        Port->RtkitActive = FALSE;
+        return;
+    }
     (void)AscSend(Port, RTKIT_MGMT_PREP(RTKIT_MSG_IOP_PWR_STATE) | RTKIT_PWR_OFF, RTKIT_EP_MGMT);
     DelayUs(5000);
     Port->RtkitActive = FALSE;
@@ -1134,23 +1259,24 @@ static NTSTATUS AcioDartAllocate(PAPPLE_USB4_PORT_STATE Port)
      *   +0x14000: Ring 1 TX data buffers (256 * 4096B = 1 MiB)
      *   +0x114000: Ring 1 RX data buffers (256 * 4096B = 1 MiB)
      */
+    uint64_t dmaBase = Port->UseDartT6000 ? NTASI_USB4_T6000_DMA_IOVA_BASE : USB4_DMA_IOVA_BASE;
     Port->TxRing         = (USB4_NHI_DESC *)(Port->Dart.DmaPoolVirt + 0x0000u);
-    Port->TxRingIova     = USB4_DMA_IOVA_BASE + 0x0000ULL;
+    Port->TxRingIova     = dmaBase + 0x0000ULL;
     Port->RxRing         = (USB4_NHI_DESC *)(Port->Dart.DmaPoolVirt + 0x1000u);
-    Port->RxRingIova     = USB4_DMA_IOVA_BASE + 0x1000ULL;
+    Port->RxRingIova     = dmaBase + 0x1000ULL;
     Port->TxBufs         = Port->Dart.DmaPoolVirt + 0x4000u;
-    Port->TxBufsIova     = USB4_DMA_IOVA_BASE + 0x4000ULL;
+    Port->TxBufsIova     = dmaBase + 0x4000ULL;
     Port->RxBufs         = Port->Dart.DmaPoolVirt + 0x8000u;
-    Port->RxBufsIova     = USB4_DMA_IOVA_BASE + 0x8000ULL;
+    Port->RxBufsIova     = dmaBase + 0x8000ULL;
 
     Port->DataTxRing     = (USB4_NHI_DESC *)(Port->Dart.DmaPoolVirt + USB4_DATA_RING_OFF);
-    Port->DataTxRingIova = USB4_DMA_IOVA_BASE + (uint64_t)USB4_DATA_RING_OFF;
+    Port->DataTxRingIova = dmaBase + (uint64_t)USB4_DATA_RING_OFF;
     Port->DataRxRing     = (USB4_NHI_DESC *)(Port->Dart.DmaPoolVirt + USB4_DATA_RING_OFF + 0x2000u);
-    Port->DataRxRingIova = USB4_DMA_IOVA_BASE + (uint64_t)(USB4_DATA_RING_OFF + 0x2000u);
+    Port->DataRxRingIova = dmaBase + (uint64_t)(USB4_DATA_RING_OFF + 0x2000u);
     Port->DataTxBufs     = Port->Dart.DmaPoolVirt + USB4_DATA_TX_BUFS_OFF;
-    Port->DataTxBufsIova = USB4_DMA_IOVA_BASE + (uint64_t)USB4_DATA_TX_BUFS_OFF;
+    Port->DataTxBufsIova = dmaBase + (uint64_t)USB4_DATA_TX_BUFS_OFF;
     Port->DataRxBufs     = Port->Dart.DmaPoolVirt + USB4_DATA_RX_BUFS_OFF;
-    Port->DataRxBufsIova = USB4_DMA_IOVA_BASE + (uint64_t)USB4_DATA_RX_BUFS_OFF;
+    Port->DataRxBufsIova = dmaBase + (uint64_t)USB4_DATA_RX_BUFS_OFF;
 
     if (!Port->RxAsmBuf) {
         Port->RxAsmBuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, USB4_TBIP_MAX_ETH_FRAME, APPLE_USB4_TAG);
@@ -1313,6 +1439,10 @@ static void DartSlabPoolFreeAll(APPLE_USB4_DART_SLAB_POOL *Pool)
 
 static void AcioPcieBringUp(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
+    if (Port->UseDartT6000) {
+        /* AppleUsb4PcieCore targets dart,t8110; T6000 PCIe tunnel DART is not wired yet. */
+        return;
+    }
     if (Port->ApciecIntr2Axi != NULL) {
         /* T6031 PCIe-C requires pulsing Intr2AXI bridge open before accessing DART/ECAM */
         RegWrite32(Port->ApciecIntr2Axi, APCIEC_INTR2AXI_CTRL, APCIEC_INTR2AXI_ENABLE);
@@ -1460,11 +1590,126 @@ static void AcioDartFlushAll(volatile uint8_t *DartBase, uint32_t VerMaj, uint32
     }
 }
 
+static ULONG T6000Usb4ApplyTunables(
+    PAPPLE_USB4_DEVICE_CONTEXT Ctx,
+    uint8_t TargetKind,
+    uint32_t PortIndex,
+    volatile uint8_t *Target,
+    ULONG TargetLen
+)
+{
+    ULONG applied = 0u;
+    if (!Ctx->T6000DirectAdt || !Ctx->T6000Tunables || !Ctx->T6000TunableBlob ||
+        !Target || TargetLen < 4u) {
+        return 0u;
+    }
+    for (ULONG i = 0u; i < Ctx->T6000TunableCount; i++) {
+        const T6000_USB4_TUNABLE *e = &Ctx->T6000Tunables[i];
+        if (e->TargetKind != TargetKind || e->PortIndex != PortIndex) {
+            continue;
+        }
+        if (e->RegOffset >= TargetLen || (TargetLen - e->RegOffset) < 4u) {
+            continue;
+        }
+        const uint8_t *blob = Ctx->T6000TunableBlob + e->Offset;
+        for (uint32_t pos = 0u; pos + 24u <= e->Size; pos += 24u) {
+            uint32_t off = 0u, mask = 0u, val = 0u;
+            bool isEnd = false;
+            if (!ntasi_usb4_t6000_decode_acio_tunable(blob + pos, e->RegSpan,
+                                                      &off, &mask, &val, &isEnd)) {
+                if (isEnd) {
+                    break;
+                }
+                continue;
+            }
+            if (off > (TargetLen - e->RegOffset - 4u)) {
+                continue;
+            }
+            ULONG regOff = e->RegOffset + off;
+            uint32_t cur = RegRead32(Target, regOff);
+            uint32_t next = (cur & ~mask) | val;
+            if (next != cur) {
+                RegWrite32(Target, regOff, next);
+            }
+            applied++;
+        }
+    }
+    return applied;
+}
+
 static NTSTATUS AcioDartStart(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
     NTSTATUS st = AcioDartAllocate(Port);
     if (!NT_SUCCESS(st)) {
         return st;
+    }
+
+    if (Port->UseDartT6000) {
+        ULONG nDartTune = T6000Usb4ApplyTunables(Ctx, NTASI_USB4_T6000_TUNE_DART, Port->PortIndex,
+                                                 Port->DartAcio, Port->DartAcioLen);
+        RtlZeroMemory(Port->Dart.L1Virt, USB4_DART_PAGE_SIZE);
+        RtlZeroMemory(Port->Dart.L2Virt, USB4_DART_PAGE_SIZE);
+
+        uint32_t ti = 0u, l1Idx = 0u, l2Base = 0u;
+        uint64_t l1Pte = 0u;
+        uint32_t ttbrVal = 0u;
+        if (!ntasi_usb4_t6000_dart_iova_indices(NTASI_USB4_T6000_DMA_IOVA_BASE, &ti, &l1Idx, &l2Base) ||
+            ti != 0u || (l2Base + USB4_DMA_POOL_PAGES) > (USB4_DART_PAGE_SIZE / sizeof(uint64_t)) ||
+            !ntasi_usb4_t6000_dart_l1_pte((uint64_t)Port->Dart.L2Phys.QuadPart, &l1Pte) ||
+            !ntasi_usb4_t6000_dart_ttbr((uint64_t)Port->Dart.L1Phys.QuadPart, &ttbrVal)) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        Port->Dart.L1Virt[l1Idx] = l1Pte;
+        for (uint32_t pg = 0u; pg < USB4_DMA_POOL_PAGES; pg++) {
+            uint64_t pa = (uint64_t)Port->Dart.DmaPoolPhys.QuadPart + (uint64_t)pg * USB4_DART_PAGE_SIZE;
+            uint64_t l2Pte = 0u;
+            if (!ntasi_usb4_t6000_dart_l2_pte(pa, &l2Pte)) {
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            Port->Dart.L2Virt[l2Base + pg] = l2Pte;
+        }
+        KeMemoryBarrier();
+
+        Port->Dart.FourLevel = FALSE;
+        Port->DartIsV24 = FALSE;
+        RegWrite32(Port->DartAcio, NTASI_DART_T6000_ENABLED_STREAMS, 0u);
+        RegWrite32(Port->DartAcio, NTASI_DART_T6000_REMAP + 0x0u, 0x03020100u);
+        RegWrite32(Port->DartAcio, NTASI_DART_T6000_REMAP + 0x4u, 0x07060504u);
+        RegWrite32(Port->DartAcio, NTASI_DART_T6000_REMAP + 0x8u, 0x0B0A0908u);
+        RegWrite32(Port->DartAcio, NTASI_DART_T6000_REMAP + 0xCu, 0x0F0E0D0Cu);
+
+        uint32_t sidMask = 0u;
+        for (uint32_t sid = 0u; sid < NTASI_DART_T6000_MAX_SIDS; sid++) {
+            for (uint32_t idx = 0u; idx < 4u; idx++) {
+                RegWrite32(Port->DartAcio, NTASI_DART_T6000_TTBR(sid, idx), 0u);
+            }
+            if (sid == 15u) {
+                RegWrite32(Port->DartAcio, NTASI_DART_T6000_TCR(sid),
+                           NTASI_DART_T6000_TCR_BYPASS_DART | NTASI_DART_T6000_TCR_BYPASS_DAPF);
+                sidMask |= (1u << 15);
+            } else {
+                RegWrite32(Port->DartAcio, NTASI_DART_T6000_TTBR(sid, 0u), ttbrVal);
+                RegWrite32(Port->DartAcio, NTASI_DART_T6000_TCR(sid), NTASI_DART_T6000_TCR_TRANSLATE);
+                sidMask |= (1u << sid);
+            }
+        }
+        RegWrite32(Port->DartAcio, NTASI_DART_T6000_ENABLED_STREAMS, sidMask);
+        RegWrite32(Port->DartAcio, NTASI_DART_T6000_STREAM_SELECT, sidMask);
+        RegWrite32(Port->DartAcio, NTASI_DART_T6000_STREAM_CMD, NTASI_DART_T6000_CMD_INVALIDATE);
+        (void)PollReg32(Port->DartAcio, NTASI_DART_T6000_STREAM_CMD,
+                        NTASI_DART_T6000_CMD_BUSY, 0u, 50000);
+
+        uint32_t err0 = RegRead32(Port->DartAcio, NTASI_DART_T6000_ERROR);
+        if ((err0 & NTASI_DART_T6000_ERROR_FLAG) != 0u) {
+            RegWrite32(Port->DartAcio, NTASI_DART_T6000_ERROR, err0);
+        }
+        Port->LastDartP1 = RegRead32(Port->DartAcio, NTASI_DART_T6000_CONFIG);
+        Port->LastDartP2 = RegRead32(Port->DartAcio, NTASI_DART_T6000_ENABLED_STREAMS);
+        Port->LastDartP3 = RegRead32(Port->DartAcio, NTASI_DART_T6000_ERROR);
+        Port->DartActive = TRUE;
+        USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: dart,t6000 ready (tune=%lu mask=0x%08x ttbr=0x%08x iova=0x%llx)\n",
+                 Port->PortIndex, nDartTune, sidMask, ttbrVal, (unsigned long long)NTASI_USB4_T6000_DMA_IOVA_BASE);
+        return STATUS_SUCCESS;
     }
 
     (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_DART_ACIO, (uint16_t)Port->PortIndex,
@@ -1560,8 +1805,13 @@ static NTSTATUS AcioDartStart(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_S
 
 static NTSTATUS AcioNhiStart(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
-    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_ACIO_NHI, (uint16_t)Port->PortIndex,
-                              Port->Nhi, Port->NhiLen);
+    if (Ctx->T6000DirectAdt) {
+        (void)T6000Usb4ApplyTunables(Ctx, NTASI_USB4_T6000_TUNE_NHI, Port->PortIndex,
+                                     Port->Nhi, Port->NhiLen);
+    } else {
+        (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_ACIO_NHI, (uint16_t)Port->PortIndex,
+                                  Port->Nhi, Port->NhiLen);
+    }
 
     uint32_t hopCount = RegRead32(Port->Nhi, NHI_HOP_COUNT) & 0x3FFu;
     if (hopCount == 0 || hopCount > 16u) {
@@ -3310,7 +3560,8 @@ static void AcioStopPort(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE 
 static NTSTATUS AcioStartPort(
     PAPPLE_USB4_DEVICE_CONTEXT Ctx,
     PAPPLE_USB4_PORT_STATE Port,
-    uint32_t CableInfo
+    uint32_t CableInfo,
+    uint32_t StartFlags
 )
 {
     if (!Port->Present || CableInfo == 0) {
@@ -3386,6 +3637,7 @@ static NTSTATUS AcioStartPort(
         ULONG elapsed = 0;
         while (elapsed <= 500000u) {
             m3Stat = RegRead32(Port->Rc, ACIO_M3_STAT);
+            Port->LastM3Stat = m3Stat;
             if ((m3Stat & ACIO_M3_STAT_CODE_VALID) != 0) {
                 USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: M3 firmware assert code=0x%06x (M3_STAT=0x%08x)\n",
                          Port->PortIndex, m3Stat & ACIO_M3_STAT_CODE_MASK, m3Stat);
@@ -3393,7 +3645,9 @@ static NTSTATUS AcioStartPort(
                 Port->FailStage = 5;
                 goto fail;
             }
-            if ((m3Stat & ACIO_M3_STAT_STATE_MASK) == ACIO_M3_STAT_READY) {
+            if (Ctx->T6000DirectAdt
+                    ? ((m3Stat & ACIO_M3_STAT_STATE_MASK) != 0u)
+                    : ((m3Stat & ACIO_M3_STAT_STATE_MASK) == ACIO_M3_STAT_READY)) {
                 ready = TRUE;
                 break;
             }
@@ -3401,30 +3655,44 @@ static NTSTATUS AcioStartPort(
             elapsed += 100;
         }
         if (!ready) {
+            Port->LastM3Stat = RegRead32(Port->Rc, ACIO_M3_STAT);
             USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: M3_STAT ready timeout (0x%08x)\n",
-                     Port->PortIndex, RegRead32(Port->Rc, ACIO_M3_STAT));
+                     Port->PortIndex, Port->LastM3Stat);
             st = STATUS_IO_TIMEOUT;
             Port->FailStage = 5;
             goto fail;
         }
     } else if (!PollReg32(Port->Rc, ACIO_M3_STAT, ACIO_M3_STAT_STATE_MASK, ACIO_M3_STAT_READY, 500000)) {
+        Port->LastM3Stat = RegRead32(Port->Rc, ACIO_M3_STAT);
         USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: M3_STAT ready timeout (0x%08x)\n",
-                 Port->PortIndex, RegRead32(Port->Rc, ACIO_M3_STAT));
+                 Port->PortIndex, Port->LastM3Stat);
         st = STATUS_IO_TIMEOUT;
         Port->FailStage = 5;
         goto fail;
     }
 
-    /* 6. Apply live iBoot ADT tunables from 'AUCT' handoff */
-    ULONG nRc = ApplyHandoffSection(Ctx, AURA_USBC_SEC_ACIO_RC, (uint16_t)Port->PortIndex,
-                                    Port->Rc, Port->RcLen);
-    ULONG nPa = ApplyHandoffSection(Ctx, AURA_USBC_SEC_ACIO_PCIE_ADAPTER, (uint16_t)Port->PortIndex,
-                                    Port->PcieAdapter, Port->PcieAdapterLen);
-    ULONG nFw = ApplyHandoffSection(Ctx, AURA_USBC_SEC_ACIO_ROUTER_AP_FW, (uint16_t)Port->PortIndex,
-                                    Port->RouterApFw, Port->RouterApFwLen);
-    Port->DromLength = GetHandoffRawSectionSize(Ctx, AURA_USBC_SEC_ACIO_DROM, (uint16_t)Port->PortIndex);
+    /* 6. Apply live iBoot ADT tunables */
+    ULONG nRc = 0u, nPa = 0u, nFw = 0u;
+    if (Ctx->T6000DirectAdt) {
+        nRc = T6000Usb4ApplyTunables(Ctx, NTASI_USB4_T6000_TUNE_RC, Port->PortIndex,
+                                     Port->Rc, Port->RcLen);
+    } else {
+        nRc = ApplyHandoffSection(Ctx, AURA_USBC_SEC_ACIO_RC, (uint16_t)Port->PortIndex,
+                                  Port->Rc, Port->RcLen);
+        nPa = ApplyHandoffSection(Ctx, AURA_USBC_SEC_ACIO_PCIE_ADAPTER, (uint16_t)Port->PortIndex,
+                                  Port->PcieAdapter, Port->PcieAdapterLen);
+        nFw = ApplyHandoffSection(Ctx, AURA_USBC_SEC_ACIO_ROUTER_AP_FW, (uint16_t)Port->PortIndex,
+                                  Port->RouterApFw, Port->RouterApFwLen);
+        Port->DromLength = GetHandoffRawSectionSize(Ctx, AURA_USBC_SEC_ACIO_DROM, (uint16_t)Port->PortIndex);
+    }
     USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: applied ACIO tunables (rc=%lu pcie_adp=%lu ap_fw=%lu drom=%uB)\n",
              Port->PortIndex, nRc, nPa, nFw, Port->DromLength);
+
+    if ((StartFlags & APPLE_USB4_START_FLAG_STOP_AT_RTKIT) != 0u) {
+        USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: staged start stopped at RTKIT_UP (M3_STAT=0x%08x)\n",
+                 Port->PortIndex, Port->LastM3Stat);
+        return STATUS_SUCCESS;
+    }
 
     /* 7. Start dart-acio IOMMU */
     st = AcioDartStart(Ctx, Port);
@@ -3440,6 +3708,12 @@ static NTSTATUS AcioStartPort(
         goto fail;
     }
     Port->State = APPLE_USB4_STATE_NHI_UP;
+
+    if ((StartFlags & APPLE_USB4_START_FLAG_STOP_AT_NHI) != 0u) {
+        USB4_LOG(DPFLTR_INFO_LEVEL, "port%u: staged start stopped at NHI_UP (hops=%u)\n",
+                 Port->PortIndex, Port->HopCount);
+        return STATUS_SUCCESS;
+    }
 
     /* 9. Read host router config space (route 0), unlock ports, find Apple VSE & write cable_info */
     uint32_t hostCs[7];
@@ -3517,6 +3791,14 @@ static NTSTATUS AcioStartPort(
         }
     }
 
+    if ((StartFlags & APPLE_USB4_START_FLAG_SKIP_CABLE_WRITE) != 0u) {
+        USB4_LOG(DPFLTR_INFO_LEVEL,
+                 "port%u: staged start skipped cable_info write (host=%04x:%04x v0x%02x maxPort=%u vse=0x%x lane=%u)\n",
+                 Port->PortIndex, Port->HostVendorId, Port->HostDeviceId,
+                 Port->HostUsb4Version, Port->HostMaxPort, vseApple, Port->HostLanePort);
+        return STATUS_SUCCESS;
+    }
+
     /* Write Apple VSE cable_info to initiate USB4/TBT link training! */
     st = Usb4CfgWrite32(Port, 0, NTASI_USB4_CFG_SWITCH, 0,
                         (uint16_t)(vseApple + NTASI_USB4_APPLE_VSE_CABLE_INFO), CableInfo);
@@ -3547,8 +3829,11 @@ fail:
     if (Port->RtkitActive && Port->Rc) {
         Port->LastM3Stat = RegRead32(Port->Rc, ACIO_M3_STAT);
     }
-    if (Port->DartActive && Port->DartAcio) {
-        if (Port->DartIsV24) {
+    if (Port->DartActive && Port->DartAcio && Port->Powered && Port->CioResetDone) {
+        if (Port->UseDartT6000) {
+            uint32_t derr = RegRead32(Port->DartAcio, NTASI_DART_T6000_ERROR);
+            if ((derr & NTASI_DART_T6000_ERROR_FLAG) != 0u) Port->DartFaultCount++;
+        } else if (Port->DartIsV24) {
             uint32_t derr = RegRead32(Port->DartAcio, DART_V24_ERR_IRQ_STATUS);
             if (derr != 0) Port->DartFaultCount++;
         } else {
@@ -3611,7 +3896,7 @@ static void PollAllPorts(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
             }
 
             if (wantCable != 0 && port->State == APPLE_USB4_STATE_OFF) {
-                (void)AcioStartPort(Ctx, port, wantCable);
+                (void)AcioStartPort(Ctx, port, wantCable, 0u);
             } else if (wantCable == 0 && port->State != APPLE_USB4_STATE_OFF &&
                        port->State != APPLE_USB4_STATE_ERROR) {
                 AcioStopPort(Ctx, port);
@@ -3680,8 +3965,15 @@ BOOLEAN AppleUsb4EvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
                 InterlockedIncrement(&port->IrqCount);
             }
         }
-        if (port->DartActive && port->DartAcio) {
-            if (port->DartIsV24) {
+        if (port->DartActive && port->DartAcio && port->Powered && port->CioResetDone) {
+            if (port->UseDartT6000) {
+                uint32_t derr = RegRead32(port->DartAcio, NTASI_DART_T6000_ERROR);
+                if ((derr & NTASI_DART_T6000_ERROR_FLAG) != 0u) {
+                    RegWrite32(port->DartAcio, NTASI_DART_T6000_ERROR, derr);
+                    port->DartFaultCount++;
+                    InterlockedIncrement(&port->IrqCount);
+                }
+            } else if (port->DartIsV24) {
                 uint32_t derr = RegRead32(port->DartAcio, DART_V24_ERR_IRQ_STATUS);
                 if (derr != 0) {
                     RegWrite32(port->DartAcio, DART_V24_ERR_IRQ_STATUS, derr);
@@ -3750,10 +4042,16 @@ static void FillStatusResponse(PAPPLE_USB4_DEVICE_CONTEXT Ctx, APPLE_USB4_STATUS
         } else {
             dst->M3Stat = src->LastM3Stat;
         }
-        if (!Ctx->Stopping && src->DartActive && src->DartAcio) {
-            dst->DartParams1 = RegRead32(src->DartAcio, DART_PARAMS1);
-            dst->DartParams2 = RegRead32(src->DartAcio, DART_PARAMS2);
-            dst->DartParams3 = RegRead32(src->DartAcio, DART_PARAMS3);
+        if (!Ctx->Stopping && src->DartActive && src->DartAcio && src->Powered && src->CioResetDone) {
+            if (src->UseDartT6000) {
+                dst->DartParams1 = RegRead32(src->DartAcio, NTASI_DART_T6000_CONFIG);
+                dst->DartParams2 = RegRead32(src->DartAcio, NTASI_DART_T6000_ENABLED_STREAMS);
+                dst->DartParams3 = RegRead32(src->DartAcio, NTASI_DART_T6000_ERROR);
+            } else {
+                dst->DartParams1 = RegRead32(src->DartAcio, DART_PARAMS1);
+                dst->DartParams2 = RegRead32(src->DartAcio, DART_PARAMS2);
+                dst->DartParams3 = RegRead32(src->DartAcio, DART_PARAMS3);
+            }
         } else {
             dst->DartParams1 = src->LastDartP1;
             dst->DartParams2 = src->LastDartP2;
@@ -3863,24 +4161,39 @@ VOID AppleUsb4EvtIoDeviceControl(
             if (req->PortIndex >= APPLE_USB4_MAX_PORTS || !ctx->Ports[req->PortIndex].Present) {
                 st = STATUS_INVALID_PARAMETER;
             } else {
-                uint32_t cable = req->CableInfoOverride;
-                if (cable == 0) {
-                    APPLE_TYPEC_STATUS_RESPONSE tc;
-                    if (NT_SUCCESS(QueryTypecStatus(&tc))) {
-                        cable = BuildCableInfoFromTypec(&tc.Ports[req->PortIndex]);
-                    }
-                    if (cable == 0) {
-                        cable = APPLE_CABLE_PRESENT | APPLE_CABLE_20_GBPS;
-                    }
-                }
-                WdfWaitLockAcquire(ctx->Lock, NULL);
-                if (ctx->Stopping) {
-                    st = STATUS_DEVICE_NOT_READY; /* README U5 */
+                APPLE_TYPEC_STATUS_RESPONSE tc;
+                NTSTATUS tcSt = QueryTypecStatus(&tc);
+                if (ctx->T6000DirectAdt &&
+                    (!NT_SUCCESS(tcSt) ||
+                     tc.Ports[req->PortIndex].ActivePhyMode != APPLE_TYPEC_MODE_USB4)) {
+                    USB4_LOG(DPFLTR_ERROR_LEVEL,
+                             "port%u: refusing T6000 ACIO start while ATCPHY is not in USB4 mode (tcSt=0x%08x mode=%u)\n",
+                             req->PortIndex, (uint32_t)tcSt,
+                             NT_SUCCESS(tcSt) ? tc.Ports[req->PortIndex].ActivePhyMode : 0xFFu);
+                    WdfWaitLockAcquire(ctx->Lock, NULL);
+                    ctx->Ports[req->PortIndex].FailStage = 0u;
+                    ctx->Ports[req->PortIndex].LastError = (uint32_t)STATUS_DEVICE_NOT_READY;
+                    WdfWaitLockRelease(ctx->Lock);
+                    st = STATUS_DEVICE_NOT_READY;
                 } else {
-                    ctx->Ports[req->PortIndex].ManualOverride = TRUE;
-                    st = AcioStartPort(ctx, &ctx->Ports[req->PortIndex], cable);
+                    uint32_t cable = req->CableInfoOverride;
+                    if (cable == 0) {
+                        if (NT_SUCCESS(tcSt)) {
+                            cable = BuildCableInfoFromTypec(&tc.Ports[req->PortIndex]);
+                        }
+                        if (cable == 0) {
+                            cable = APPLE_CABLE_PRESENT | APPLE_CABLE_20_GBPS;
+                        }
+                    }
+                    WdfWaitLockAcquire(ctx->Lock, NULL);
+                    if (ctx->Stopping) {
+                        st = STATUS_DEVICE_NOT_READY; /* README U5 */
+                    } else {
+                        ctx->Ports[req->PortIndex].ManualOverride = TRUE;
+                        st = AcioStartPort(ctx, &ctx->Ports[req->PortIndex], cable, req->Flags);
+                    }
+                    WdfWaitLockRelease(ctx->Lock);
                 }
-                WdfWaitLockRelease(ctx->Lock);
             }
         }
         break;
@@ -4088,6 +4401,285 @@ static void UnmapWindow(volatile uint8_t **Ptr, ULONG *Len)
     }
 }
 
+typedef struct _T6000_USB4_ADT_SCAN {
+    PAPPLE_USB4_DEVICE_CONTEXT Ctx;
+    APPLE_ADT_ARMIO_RANGE Ranges[16];
+    uint32_t RangeCount;
+    uint32_t BoardId;
+    uint64_t AopGpioBus;
+    uint64_t AopGpioSize;
+    uint64_t NhiBus[NTASI_USB4_T6000_NUM_PORTS];
+    uint64_t PdfBus[NTASI_USB4_T6000_NUM_PORTS];
+    uint64_t RcBus[NTASI_USB4_T6000_NUM_PORTS];
+    uint64_t MboxBus[NTASI_USB4_T6000_NUM_PORTS];
+    uint64_t CpuBus[NTASI_USB4_T6000_NUM_PORTS];
+    uint64_t DartBus[NTASI_USB4_T6000_NUM_PORTS];
+    uint32_t DromLen[NTASI_USB4_T6000_NUM_PORTS];
+    uint32_t TunablePropsFound;
+} T6000_USB4_ADT_SCAN;
+
+static void T6000Usb4CacheTunable(
+    PAPPLE_USB4_DEVICE_CONTEXT Ctx,
+    uint8_t TargetKind,
+    uint32_t PortIndex,
+    uint32_t RegOffset,
+    uint32_t RegSpan,
+    const char *PropName,
+    const uint8_t *PropVal,
+    uint32_t PropSize
+)
+{
+    if (!Ctx || !Ctx->T6000Tunables || !Ctx->T6000TunableBlob) {
+        return;
+    }
+    if (PropSize < 24u || (PropSize % 24u) != 0u) {
+        return;
+    }
+    if (Ctx->T6000TunableCount >= T6000_USB4_MAX_TUNABLES ||
+        PropSize > Ctx->T6000TunableBlobCap - Ctx->T6000TunableBlobLen) {
+        return;
+    }
+    T6000_USB4_TUNABLE *e = &Ctx->T6000Tunables[Ctx->T6000TunableCount++];
+    e->TargetKind = TargetKind;
+    e->PortIndex  = (uint8_t)PortIndex;
+    e->Reserved   = 0u;
+    e->RegOffset  = RegOffset;
+    e->RegSpan    = RegSpan;
+    size_t n = 0u;
+    while (n < (sizeof(e->Name) - 1u) && PropName[n] != '\0') {
+        e->Name[n] = PropName[n];
+        n++;
+    }
+    e->Name[n] = '\0';
+    e->Offset = Ctx->T6000TunableBlobLen;
+    e->Size   = PropSize;
+    RtlCopyMemory(Ctx->T6000TunableBlob + e->Offset, PropVal, PropSize);
+    Ctx->T6000TunableBlobLen += PropSize;
+}
+
+static int T6000Usb4AdtScanCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx
+)
+{
+    T6000_USB4_ADT_SCAN *s = (T6000_USB4_ADT_SCAN *)userCtx;
+    uint32_t idx = 0u;
+    UNREFERENCED_PARAMETER(propRawSize);
+
+    if (depth == 1u &&
+        AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
+        AppleAdtStrEq(propName, 32u, "board-id") &&
+        propSize >= 4u) {
+        s->BoardId = AppleAdtRd32(propVal);
+        return 1;
+    }
+    if (depth == 1u &&
+        AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+        AppleAdtStrEq(propName, 32u, "ranges")) {
+        s->RangeCount = AppleAdtParseArmIoRanges(propVal, propSize, s->Ranges, ARRAYSIZE(s->Ranges));
+        return 1;
+    }
+    if (depth == 2u && AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
+        if (AppleAdtMatchIndexedNode(path[2], pathLen[2], "acio", NTASI_USB4_T6000_NUM_PORTS, &idx)) {
+            if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 48u) {
+                s->NhiBus[idx] = AppleAdtRd64(propVal + 0u * 16u);
+                s->PdfBus[idx] = AppleAdtRd64(propVal + 1u * 16u);
+                s->RcBus[idx]  = AppleAdtRd64(propVal + 2u * 16u);
+            } else if (AppleAdtStrEq(propName, 32u, "drom") ||
+                       AppleAdtStrEq(propName, 32u, "thunderbolt-drom")) {
+                s->DromLen[idx] = propSize;
+            } else {
+                uint8_t targetKind = 0u;
+                uint32_t regOff = 0u, regSpan = 0u;
+                if (ntasi_usb4_t6000_lookup_tunable(0u, propName, &targetKind, &regOff, &regSpan)) {
+                    s->TunablePropsFound++;
+                    T6000Usb4CacheTunable(s->Ctx, targetKind, idx, regOff, regSpan,
+                                          propName, propVal, propSize);
+                }
+            }
+        } else if (AppleAdtMatchIndexedNode(path[2], pathLen[2], "acio-cpu", NTASI_USB4_T6000_NUM_PORTS, &idx)) {
+            if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+                s->MboxBus[idx] = AppleAdtRd64(propVal + 0u);
+                if (propSize >= 32u) {
+                    s->CpuBus[idx] = AppleAdtRd64(propVal + 16u);
+                }
+            }
+        } else if (AppleAdtMatchIndexedNode(path[2], pathLen[2], "dart-acio", NTASI_USB4_T6000_NUM_PORTS, &idx)) {
+            if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+                s->DartBus[idx] = AppleAdtRd64(propVal + 0u);
+            } else {
+                uint8_t targetKind = 0u;
+                uint32_t regOff = 0u, regSpan = 0u;
+                if (ntasi_usb4_t6000_lookup_tunable(1u, propName, &targetKind, &regOff, &regSpan)) {
+                    s->TunablePropsFound++;
+                    T6000Usb4CacheTunable(s->Ctx, targetKind, idx, regOff, regSpan,
+                                          propName, propVal, propSize);
+                }
+            }
+        } else if ((AppleAdtStrEq(path[2], pathLen[2], "aop-gpio") ||
+                    AppleAdtStrEq(path[2], pathLen[2], "aop-gpio0")) &&
+                   AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+            s->AopGpioBus  = AppleAdtRd64(propVal + 0u);
+            s->AopGpioSize = AppleAdtRd64(propVal + 8u);
+        }
+    }
+    return 1;
+}
+
+static volatile uint8_t *MapPhysMmio(uint64_t PhysAddr, ULONG Len, ULONG *OutLen)
+{
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)PhysAddr;
+    PVOID va = MmMapIoSpaceEx(pa, Len, PAGE_READWRITE | PAGE_NOCACHE);
+    if (va && OutLen) {
+        *OutLen = Len;
+    }
+    return (volatile uint8_t *)va;
+}
+
+static NTSTATUS AppleUsb4PrepareT6000Hardware(PAPPLE_USB4_DEVICE_CONTEXT Ctx)
+{
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    uint8_t *probe;
+    uint8_t *full;
+    uint32_t chipId = 0u;
+    uint32_t mapBytes = 0u;
+    T6000_USB4_ADT_SCAN scan;
+
+    adtPhys.QuadPart = (LONGLONG)adtPa;
+    probe = (uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+    if (!probe) {
+        USB4_LOG(DPFLTR_ERROR_LEVEL, "T6000: failed to map ADT probe at 0x%llx\n", adtPa);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace(probe, APPLE_ADT_PROBE_BYTES);
+    if (chipId != 0x6000u) {
+        USB4_LOG(DPFLTR_ERROR_LEVEL, "T6000: unexpected ADT chip-id 0x%x\n", chipId);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    mapBytes = AppleAdtMapBytesForChip(chipId);
+    full = (uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+    if (!full) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Ctx->T6000Tunables = (T6000_USB4_TUNABLE *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, T6000_USB4_MAX_TUNABLES * sizeof(T6000_USB4_TUNABLE), APPLE_USB4_TAG);
+    Ctx->T6000TunableBlob = (uint8_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, T6000_USB4_TUNABLE_BLOB, APPLE_USB4_TAG);
+    if (!Ctx->T6000Tunables || !Ctx->T6000TunableBlob) {
+        MmUnmapIoSpace(full, mapBytes);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    Ctx->T6000TunableBlobCap = T6000_USB4_TUNABLE_BLOB;
+    Ctx->T6000TunableBlobLen = 0u;
+    Ctx->T6000TunableCount   = 0u;
+
+    RtlZeroMemory(&scan, sizeof(scan));
+    scan.Ctx = Ctx;
+    (void)AppleAdtWalkProps(full, mapBytes, T6000Usb4AdtScanCallback, &scan);
+    MmUnmapIoSpace(full, mapBytes);
+
+    if (scan.RangeCount == 0u) {
+        USB4_LOG(DPFLTR_ERROR_LEVEL, "T6000: ADT missing /arm-io ranges\n");
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    Ctx->RuntimeProfile = kUsb4ProfileT6000;
+    Ctx->Profile = &Ctx->RuntimeProfile;
+    Ctx->T6000DirectAdt = TRUE;
+
+    Ctx->T6000PmgrRawBase = MapPhysMmio(NTASI_USB4_T6000_PMGR_PA, NTASI_USB4_T6000_PMGR_LEN,
+                                        &Ctx->T6000PmgrRawLen);
+    if (!Ctx->T6000PmgrRawBase) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    /* Alias single PMGR map; ReleaseHardware unmaps T6000PmgrRawBase once. */
+    Ctx->CioResetBase   = Ctx->T6000PmgrRawBase;
+    Ctx->CioResetLen    = Ctx->T6000PmgrRawLen;
+    Ctx->PmgrCioBase    = Ctx->T6000PmgrRawBase + NTASI_USB4_T6000_PMGR_CIO_OFF;
+    Ctx->PmgrCioLen     = 0x100u;
+    Ctx->PmgrCioSubBase = Ctx->T6000PmgrRawBase + NTASI_USB4_T6000_PMGR_CIOSUB_OFF;
+    Ctx->PmgrCioSubLen  = 0x100u;
+
+    uint64_t aopPa = (scan.AopGpioBus != 0u)
+                         ? AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.AopGpioBus, 0x4000u)
+                         : NTASI_USB4_T6000_AOP_GPIO_PA;
+    ULONG aopLen = (scan.AopGpioSize >= 0x4000u && scan.AopGpioSize <= 0x10000u)
+                       ? (ULONG)scan.AopGpioSize
+                       : NTASI_USB4_T6000_AOP_GPIO_LEN;
+    Ctx->AopGpioBase = MapPhysMmio(aopPa, aopLen, &Ctx->AopGpioLen);
+
+    uint32_t presentMask = 0u;
+    for (uint32_t p = 0u; p < NTASI_USB4_T6000_NUM_PORTS; p++) {
+        PAPPLE_USB4_PORT_STATE port = &Ctx->Ports[p];
+        RtlZeroMemory(port, sizeof(*port));
+        port->PortIndex = p;
+        if (scan.NhiBus[p] == 0u || scan.PdfBus[p] == 0u || scan.RcBus[p] == 0u ||
+            scan.MboxBus[p] == 0u || scan.DartBus[p] == 0u) {
+            USB4_LOG(DPFLTR_WARNING_LEVEL,
+                     "T6000: port%u missing ADT regs (nhi=0x%llx pdf=0x%llx rc=0x%llx mbox=0x%llx dart=0x%llx)\n",
+                     p, scan.NhiBus[p], scan.PdfBus[p], scan.RcBus[p], scan.MboxBus[p], scan.DartBus[p]);
+            continue;
+        }
+        uint64_t nhiPa  = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.NhiBus[p], 0x100000u);
+        uint64_t pdfPa  = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.PdfBus[p], 0x30004u);
+        uint64_t rcPa   = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.RcBus[p], 0xC000u);
+        uint64_t mboxPa = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.MboxBus[p], 0x4000u);
+        uint64_t sramPa = (mboxPa >= 0x80000ULL) ? (mboxPa - 0x80000ULL) : 0ULL;
+        uint64_t dartPa = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.DartBus[p], 0x4000u);
+
+        port->Nhi      = MapPhysMmio(nhiPa,  0x100000u, &port->NhiLen);
+        port->Pdf      = MapPhysMmio(pdfPa,  0x30004u,  &port->PdfLen);
+        port->Rc       = MapPhysMmio(rcPa,   0xC000u,   &port->RcLen);
+        port->Mbox     = MapPhysMmio(mboxPa, 0x4000u,   &port->MboxLen);
+        port->Sram     = (sramPa != 0ULL) ? MapPhysMmio(sramPa, 0x20000u, &port->SramLen) : NULL;
+        port->DartAcio = MapPhysMmio(dartPa, 0x4000u,   &port->DartAcioLen);
+        if (!port->Nhi || !port->Pdf || !port->Rc || !port->Mbox || !port->Sram || !port->DartAcio) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        port->Present        = TRUE;
+        port->UseM3MailboxV2 = TRUE;
+        port->UseDartT6000   = TRUE;
+        port->State          = APPLE_USB4_STATE_OFF;
+        port->DromLength     = scan.DromLen[p];
+        port->LocalTxHop     = TBIP_LOCAL_TX_HOP;
+        port->LocalMac[0]    = (uint8_t)(((p + 1u) << 4) | 0x02u);
+        port->LocalMac[1]    = 0xA0u;
+        port->LocalMac[2]    = 0x60u;
+        port->LocalMac[3]    = 0x00u;
+        port->LocalMac[4]    = (uint8_t)(p + 1u);
+        port->LocalMac[5]    = 0x40u;
+        KeInitializeSpinLock(&port->DataTxLock);
+        KeInitializeSpinLock(&port->DataRxLock);
+        presentMask |= (1u << p);
+    }
+
+    if (presentMask == 0u) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Ctx->ChipId            = 0x6000u;
+    Ctx->BoardId           = scan.BoardId;
+    Ctx->GuestPortMask     = presentMask;
+    Ctx->ProxyUsb4PortMask = 0u;
+    Ctx->HandoffValid      = TRUE;
+    Ctx->HandoffSections   = scan.TunablePropsFound;
+
+    USB4_LOG(DPFLTR_INFO_LEVEL, "T6000 ready (direct ADT, zero MMIO): board=0x%x ports=0x%x tunables=%u aop=0x%llx\n",
+             Ctx->BoardId, Ctx->GuestPortMask, scan.TunablePropsFound, (unsigned long long)aopPa);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AppleUsb4EvtPrepareHardware(
     WDFDEVICE Device,
     WDFCMRESLIST ResourcesRaw,
@@ -4106,6 +4698,22 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
         if (d->Type == CmResourceTypeMemory && memCount < ARRAYSIZE(memList)) {
             memList[memCount++] = *d;
         }
+    }
+
+    if (memCount == 0u) {
+        NTSTATUS t6kSt = AppleUsb4PrepareT6000Hardware(ctx);
+        if (NT_SUCCESS(t6kSt) && ctx->DisplayStateHandle == NULL) {
+            NTSTATUS pwrSt = PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device),
+                &kUsb4GuidConsoleDisplayState,
+                AppleUsb4DisplayStateCallback,
+                ctx,
+                &ctx->DisplayStateHandle);
+            if (!NT_SUCCESS(pwrSt)) {
+                ctx->DisplayStateHandle = NULL;
+            }
+        }
+        return t6kSt;
     }
 
     if (memCount < 4u) {
@@ -4197,6 +4805,8 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
         }
         port->Present       = TRUE;
         port->ProxyUsb4Only = ((ctx->ProxyUsb4PortMask & (1u << p)) != 0) ? TRUE : FALSE;
+        port->UseM3MailboxV2 = prof->UseM3MailboxV2;
+        port->UseDartT6000   = prof->UseDartT6000;
         port->State         = APPLE_USB4_STATE_OFF;
         port->LocalTxHop    = TBIP_LOCAL_TX_HOP;
         port->LocalMac[0]   = (uint8_t)(((p + 1u) << 4) | 0x02u);
@@ -4263,9 +4873,29 @@ NTSTATUS AppleUsb4EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
         port->Present = FALSE;
     }
 
-    UnmapWindow(&ctx->CioResetBase, &ctx->CioResetLen);
-    UnmapWindow(&ctx->PmgrCioBase, &ctx->PmgrCioLen);
-    UnmapWindow(&ctx->PmgrCioSubBase, &ctx->PmgrCioSubLen);
+    if (ctx->T6000DirectAdt) {
+        /* Clear aliases before unmapping the single T6000 PMGR mapping once. */
+        ctx->CioResetBase   = NULL; ctx->CioResetLen   = 0u;
+        ctx->PmgrCioBase    = NULL; ctx->PmgrCioLen    = 0u;
+        ctx->PmgrCioSubBase = NULL; ctx->PmgrCioSubLen = 0u;
+        UnmapWindow(&ctx->T6000PmgrRawBase, &ctx->T6000PmgrRawLen);
+        if (ctx->T6000TunableBlob) {
+            ExFreePoolWithTag(ctx->T6000TunableBlob, APPLE_USB4_TAG);
+            ctx->T6000TunableBlob = NULL;
+            ctx->T6000TunableBlobLen = 0u;
+            ctx->T6000TunableBlobCap = 0u;
+        }
+        if (ctx->T6000Tunables) {
+            ExFreePoolWithTag(ctx->T6000Tunables, APPLE_USB4_TAG);
+            ctx->T6000Tunables = NULL;
+            ctx->T6000TunableCount = 0u;
+        }
+        ctx->T6000DirectAdt = FALSE;
+    } else {
+        UnmapWindow(&ctx->CioResetBase, &ctx->CioResetLen);
+        UnmapWindow(&ctx->PmgrCioBase, &ctx->PmgrCioLen);
+        UnmapWindow(&ctx->PmgrCioSubBase, &ctx->PmgrCioSubLen);
+    }
     UnmapWindow(&ctx->AopGpioBase, &ctx->AopGpioLen);
     DartSlabPoolFreeAll(&ctx->DartPool);
     ctx->SharedIdentityReady = FALSE;

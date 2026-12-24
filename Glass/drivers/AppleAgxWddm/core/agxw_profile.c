@@ -395,6 +395,8 @@ int agxw_profile_needs_uat_clean(const struct agxw_hardware_profile *profile)
     if (!agxw_profile_valid(profile))
         return 0;
     return agxw_profile_is_single_asc(profile) ||
+           profile->id == AGXW_PROFILE_T6000_G13 ||
+           profile->id == AGXW_PROFILE_G14 ||
            profile->id == AGXW_PROFILE_T6050_S ||
            profile->id == AGXW_PROFILE_T6050_C ||
            profile->id == AGXW_PROFILE_T6050_D;

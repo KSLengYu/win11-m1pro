@@ -8,6 +8,7 @@
 #define DCP_TYPE_ARRAY 2u
 #define DCP_TYPE_INT64 4u
 #define DCP_TYPE_STRING 9u
+#define DCP_TYPE_SYMBOL 8u
 #define DCP_TYPE_BLOB 10u
 #define DCP_TYPE_BOOL 11u
 
@@ -110,6 +111,7 @@ static int skip_value(struct parser *parser, unsigned int depth)
     case DCP_TYPE_INT64:
         return take(parser, 8) == NULL ? -1 : 0;
     case DCP_TYPE_STRING:
+    case DCP_TYPE_SYMBOL:
     case DCP_TYPE_BLOB:
         return take(parser, tag.size) == NULL ? -1 : 0;
     case DCP_TYPE_BOOL:
@@ -124,17 +126,57 @@ static int parse_string(struct parser *parser, char *output,
 {
     struct tag tag;
     const uint8_t *bytes;
+    size_t effective;
 
-    if (parse_tag(parser, &tag) != 0 || tag.type != DCP_TYPE_STRING ||
-        tag.size == 0 || tag.size >= output_size) {
+    if (parse_tag(parser, &tag) != 0 ||
+        (tag.type != DCP_TYPE_STRING && tag.type != DCP_TYPE_SYMBOL) ||
+        tag.size == 0) {
         return -1;
     }
     bytes = take(parser, tag.size);
-    if (bytes == NULL || memchr(bytes, 0, tag.size) != NULL) {
+    if (bytes == NULL) {
         return -1;
     }
-    memcpy(output, bytes, tag.size);
-    output[tag.size] = '\0';
+    effective = tag.size;
+    while (effective > 0u && bytes[effective - 1u] == 0u) {
+        effective--;
+    }
+    if (effective == 0u || effective >= output_size ||
+        memchr(bytes, 0, effective) != NULL) {
+        return -1;
+    }
+    memcpy(output, bytes, effective);
+    output[effective] = '\0';
+    return 0;
+}
+
+static int parse_key_or_skip(struct parser *parser, char *output,
+                             size_t output_size)
+{
+    struct tag tag;
+    const uint8_t *bytes;
+    size_t effective;
+
+    if (parse_tag(parser, &tag) != 0 ||
+        (tag.type != DCP_TYPE_STRING && tag.type != DCP_TYPE_SYMBOL) ||
+        tag.size == 0) {
+        return -1;
+    }
+    bytes = take(parser, tag.size);
+    if (bytes == NULL) {
+        return -1;
+    }
+    effective = tag.size;
+    while (effective > 0u && bytes[effective - 1u] == 0u) {
+        effective--;
+    }
+    if (effective > 0u && effective < output_size &&
+        memchr(bytes, 0, effective) == NULL) {
+        memcpy(output, bytes, effective);
+        output[effective] = '\0';
+    } else if (output_size > 0u) {
+        output[0] = '\0';
+    }
     return 0;
 }
 
@@ -178,7 +220,7 @@ static int parse_properties(
     for (index = 0; index < dictionary.size; index++) {
         char key[ASI_DCP_SERVICE_NAME_SIZE];
 
-        if (parse_string(&parser, key, sizeof(key)) != 0) {
+        if (parse_key_or_skip(&parser, key, sizeof(key)) != 0) {
             return -1;
         }
         if (strcmp(key, "EPICName") == 0) {
@@ -226,6 +268,8 @@ int asi_dcp_service_announcement_parse(
     struct asi_dcp_service_announcement *announcement)
 {
     uint32_t sub_length;
+    size_t avail;
+    size_t eff_length;
     uint8_t category;
     uint16_t subtype;
     const uint8_t *announce;
@@ -237,9 +281,7 @@ int asi_dcp_service_announcement_parse(
     if (payload_size < NTASI_EPIC_HDR_SIZE + NTASI_EPIC_SUB_HDR_SIZE + 32u) {
         return ASI_DCP_SERVICE_ERR_RANGE;
     }
-    if (payload[offsetof(struct ntasi_epic_hdr, version)] != 2u ||
-        payload[NTASI_EPIC_HDR_SIZE +
-                offsetof(struct ntasi_epic_sub_hdr, version)] != 4u) {
+    if (payload[offsetof(struct ntasi_epic_hdr, version)] != 2u) {
         return ASI_DCP_SERVICE_ERR_WIRE;
     }
     sub_length = get_u32le(
@@ -250,10 +292,11 @@ int asi_dcp_service_announcement_parse(
     subtype = get_u16le(
         payload + NTASI_EPIC_HDR_SIZE +
         offsetof(struct ntasi_epic_sub_hdr, type));
+    avail = payload_size - NTASI_EPIC_HDR_SIZE - NTASI_EPIC_SUB_HDR_SIZE;
+    eff_length = (sub_length == 0u) ? avail : (size_t)sub_length;
     if (category != NTASI_EPIC_CAT_REPORT ||
-        subtype != ASI_DCP_EPIC_SUBTYPE_ANNOUNCE || sub_length < 32u ||
-        sub_length > payload_size - NTASI_EPIC_HDR_SIZE -
-                         NTASI_EPIC_SUB_HDR_SIZE) {
+        subtype != ASI_DCP_EPIC_SUBTYPE_ANNOUNCE || eff_length < 32u ||
+        eff_length > avail) {
         return ASI_DCP_SERVICE_ERR_WIRE;
     }
     memset(announcement, 0, sizeof(*announcement));
@@ -261,7 +304,7 @@ int asi_dcp_service_announcement_parse(
         payload + NTASI_EPIC_HDR_SIZE +
         offsetof(struct ntasi_epic_sub_hdr, seq));
     announce = payload + NTASI_EPIC_HDR_SIZE + NTASI_EPIC_SUB_HDR_SIZE;
-    properties_size = sub_length - 32u;
+    properties_size = eff_length - 32u;
     if (properties_size <= 36u) {
         if (copy_legacy_name(announce, announcement->name) != 0) {
             return ASI_DCP_SERVICE_ERR_PROPERTIES;

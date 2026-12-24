@@ -24,6 +24,8 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     ULONG             CoreLen;
     volatile uint8_t *DpXbar;     /* Separate 0x4000 map at CorePa + DpXbarOffset when CoreLen < 0x4d000 */
     ULONG             DpXbarLen;
+    volatile uint8_t *Lpdptx;     /* T8103/T6000 LPDPTX AUX block (0x8000 at reg[20] / CorePa+0x50000) */
+    ULONG             LpdptxLen;
     volatile uint8_t *Axi2af;     /* 0x400000000 + p*0x8000000 (0x8000) */
     ULONG             Axi2afLen;
     volatile uint8_t *Lioa;       /* 0x400020000 + p*0x8000000 (0x4000) */
@@ -65,6 +67,7 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
 
     /* DisplayPort Alt Mode state */
     BOOLEAN         DpAuxOn;
+    BOOLEAN         DpXbarInited;
     BOOLEAN         DpXbarRouted;
     BOOLEAN         DpXbarLinkUp;
     uint8_t         DpActivePairs;
@@ -81,6 +84,7 @@ typedef enum _APPLE_TYPEC_DPXBAR_KIND {
     AppleTypeCDpXbarNone  = 0,
     AppleTypeCDpXbarT6030 = 1, /* T602X compact register map + T6030 flow (T6030, T6031/T6034, T8132) */
     AppleTypeCDpXbarT8142 = 2, /* T8142/T6050 display crossbar register map */
+    AppleTypeCDpXbarT6000 = 3, /* T8103/T6000 display crossbar register map (atc{0,1,2}-dpxbar) */
 } APPLE_TYPEC_DPXBAR_KIND;
 
 typedef struct _APPLE_TYPEC_SOC_PROFILE {

@@ -50,6 +50,10 @@
 #define APPLE_USB4_STATE_XDOMAIN        6u
 #define APPLE_USB4_STATE_ERROR          7u
 
+#define APPLE_USB4_START_FLAG_STOP_AT_RTKIT     (1u << 0)
+#define APPLE_USB4_START_FLAG_STOP_AT_NHI       (1u << 1)
+#define APPLE_USB4_START_FLAG_SKIP_CABLE_WRITE  (1u << 2)
+
 #define APPLE_USB4_IOMMU_IDENTITY       0u
 #define APPLE_USB4_IOMMU_STRICT         1u
 #define APPLE_USB4_IOMMU_BYPASS         2u

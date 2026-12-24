@@ -54,8 +54,14 @@
 #define NTASI_ISP_AIC_IRQ     569u
 /* apple,dart-vm-size */
 #define NTASI_ISP_DART_VM_SIZE 0xa0000000ull
-/* apple,platform-id -- J414/J416 override, NOT the J314 value of 3 */
+/* apple,platform-id values from Asahi DT:
+ *   J314/J316 (T6000/T6001, t600x-j314-j316.dtsi): 3
+ *   J414/J416 (T6020/T6021, t602x-j414-j416.dtsi): 7 */
+#define NTASI_ISP_J316S_PLATFORM_ID 3u
 #define NTASI_ISP_J414S_PLATFORM_ID 7u
+
+/* True for known supported platform IDs (J316s=3, J414s=7). */
+bool ntasi_isp_platform_id_is_supported(uint32_t platform_id);
 
 /*
  * The T6020 hardware descriptor's PMU base (isp-drv.c:515) is

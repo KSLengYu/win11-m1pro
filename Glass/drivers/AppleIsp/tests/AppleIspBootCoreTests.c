@@ -285,8 +285,20 @@ static void test_bootargs_build(void)
     for (i = 0xc0; i < 0x17c; i++)
         check(block[i] == 0);
 
-    /* The J314 platform id must be refused, not encoded. */
-    in.platform_id = 3;
+    /* J316s / T6000 platform id (3) is now accepted alongside J414s (7). */
+    in.platform_id = NTASI_ISP_J316S_PLATFORM_ID;
+    memset(block, 0xa5, sizeof(block));
+    check(ntasi_isp_bootargs_build(block, sizeof(block), &in) ==
+          NTASI_ISP_BOOTARGS_SIZE);
+    check(ntasi_isp_bootargs_get32(block, sizeof(block),
+                                   NTASI_ISP_BOOTARGS_PLATFORM_ID_OFFSET) == 3u);
+
+    /* Unknown platform ids must still be refused, not encoded. */
+    in.platform_id = 0u;
+    memset(block, 0xa5, sizeof(block));
+    check(ntasi_isp_bootargs_build(block, sizeof(block), &in) == 0u);
+    check(block[0] == 0xa5);
+    in.platform_id = 99u;
     memset(block, 0xa5, sizeof(block));
     check(ntasi_isp_bootargs_build(block, sizeof(block), &in) == 0u);
     check(block[0] == 0xa5);

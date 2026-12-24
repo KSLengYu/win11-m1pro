@@ -36,6 +36,14 @@ static void test_config_index_is_pinned_to_zero(void)
     for (i = 1; i < 16; i++)
         check(!ntasi_isp_config_index_is_permitted(i));
     check(!ntasi_isp_config_index_is_permitted(0xffffffffu));
+
+    /* Supported platform IDs: J316s (3) and J414s (7); unknown rejected. */
+    check(NTASI_ISP_J316S_PLATFORM_ID == 3u);
+    check(NTASI_ISP_J414S_PLATFORM_ID == 7u);
+    check(ntasi_isp_platform_id_is_supported(NTASI_ISP_J316S_PLATFORM_ID));
+    check(ntasi_isp_platform_id_is_supported(NTASI_ISP_J414S_PLATFORM_ID));
+    check(!ntasi_isp_platform_id_is_supported(0u));
+    check(!ntasi_isp_platform_id_is_supported(99u));
 }
 
 static void test_mode_table_matches_the_dtsi(void)

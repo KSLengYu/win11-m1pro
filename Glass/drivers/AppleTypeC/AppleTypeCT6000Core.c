@@ -76,6 +76,39 @@ const struct ntasi_t6000_tunable_spec ntasi_t6000_dp_lane_tx_tunable[2] = {
     { "tunable_DP_LN1_AUSPMA_TX_TOP", 0x13000u, 0x1000u },
 };
 
+const struct ntasi_t6000_tunable_spec ntasi_t6000_cio_lane_tunables[2][4] = {
+    {
+        { "tunable_CIO_LN0_AUSPMA_TX_TOP", 0x0C000u, 0x1000u },
+        { "tunable_CIO_LN0_AUSPMA_RX_TOP", 0x09000u, 0x1000u },
+        { "tunable_CIO_LN0_AUSPMA_RX_SHM", 0x0B000u, 0x1000u },
+        { "tunable_CIO_LN0_AUSPMA_RX_EQ",  0x0A000u, 0x1000u },
+    },
+    {
+        { "tunable_CIO_LN1_AUSPMA_TX_TOP", 0x13000u, 0x1000u },
+        { "tunable_CIO_LN1_AUSPMA_RX_TOP", 0x10000u, 0x1000u },
+        { "tunable_CIO_LN1_AUSPMA_RX_SHM", 0x12000u, 0x1000u },
+        { "tunable_CIO_LN1_AUSPMA_RX_EQ",  0x11000u, 0x1000u },
+    },
+};
+
+/* T8103/T6000 DisplayPort link-rate table (aura/src/dcp/atc_phy_t8103.c:189-194). */
+static const struct ntasi_t6000_dp_lr_cfg kT6000DpLrTable[4] = {
+    { 1620u, 0x21Cu, 0x0000u, 0x0000u, 0x13u, 0x5u, 0x2u, true,  true,  true  },
+    { 2700u, 0x1C2u, 0x3FFEu, 0x1FFFu, 0x09u, 0x5u, 0x2u, true,  true,  false },
+    { 5400u, 0x1C2u, 0x3FFEu, 0x1FFFu, 0x04u, 0x5u, 0x0u, true,  true,  false },
+    { 8100u, 0x2A3u, 0x3FFCu, 0x2FFDu, 0x04u, 0x6u, 0x0u, false, false, false },
+};
+
+const struct ntasi_t6000_dp_lr_cfg *ntasi_t6000_dp_rate_lookup(uint32_t link_rate_mbps)
+{
+    for (size_t i = 0u; i < 4u; i++) {
+        if ((uint32_t)kT6000DpLrTable[i].mhz == link_rate_mbps) {
+            return &kT6000DpLrTable[i];
+        }
+    }
+    return NULL;
+}
+
 static uint32_t rd_le32(const uint8_t *p)
 {
     return (uint32_t)p[0] |
@@ -132,18 +165,67 @@ bool ntasi_t6000_decode_compact_tunable(const uint8_t raw[12], uint32_t span,
     return true;
 }
 
+bool ntasi_t6000_lane_config(uint32_t mode, bool flipped,
+                             uint32_t *out_lane_mode, uint32_t *out_crossbar,
+                             bool *out_dp_lane0, bool *out_dp_lane1,
+                             bool *out_lane_swap)
+{
+    uint32_t lm = 0u;
+    uint32_t xb = 0u;
+    bool dp0 = false;
+    bool dp1 = false;
+    bool swap = false;
+
+    if (mode == 3u) { /* APPLE_TYPEC_MODE_USB3: 2-lane USB3 + 2-lane DP */
+        if (!flipped) {
+            lm   = (1u << 0) | (1u << 3) | (2u << 6) | (2u << 9);
+            xb   = 0x10u | (0x008u << 5);
+            dp0  = false;
+            dp1  = true;
+            swap = false;
+        } else {
+            lm   = (2u << 0) | (2u << 3) | (1u << 6) | (1u << 9);
+            xb   = 0x11u | (0x008u << 5);
+            dp0  = true;
+            dp1  = false;
+            swap = true;
+        }
+    } else if (mode == 4u) { /* APPLE_TYPEC_MODE_USB4 / TBT */
+        lm   = 0u;
+        xb   = flipped ? 0x01u : 0x00u;
+        dp0  = false;
+        dp1  = false;
+        swap = false;
+    } else if (mode == 5u) { /* APPLE_TYPEC_MODE_DP: 4-lane DP */
+        lm   = (2u << 0) | (2u << 3) | (2u << 6) | (2u << 9);
+        xb   = !flipped ? (0x14u | (0x100u << 5) | (1u << 17))
+                        : (0x14u | (0x008u << 5));
+        dp0  = true;
+        dp1  = true;
+        swap = false;
+    } else {
+        return false;
+    }
+
+    if (out_lane_mode) *out_lane_mode = lm;
+    if (out_crossbar)  *out_crossbar  = xb;
+    if (out_dp_lane0)  *out_dp_lane0  = dp0;
+    if (out_dp_lane1)  *out_dp_lane1  = dp1;
+    if (out_lane_swap) *out_lane_swap = swap;
+    return true;
+}
+
 void ntasi_t6000_usb3_lane_config(bool flipped, uint32_t *out_lane_mode,
                                   uint32_t *out_crossbar, bool *out_lane_swap)
 {
-    if (!flipped) {
-        if (out_lane_mode) *out_lane_mode = (1u << 0) | (1u << 3) | (2u << 6) | (2u << 9);
-        if (out_crossbar)  *out_crossbar  = 0x10u | (0x008u << 5);
-        if (out_lane_swap) *out_lane_swap = false;
-    } else {
-        if (out_lane_mode) *out_lane_mode = (2u << 0) | (2u << 3) | (1u << 6) | (1u << 9);
-        if (out_crossbar)  *out_crossbar  = 0x11u | (0x008u << 5);
-        if (out_lane_swap) *out_lane_swap = true;
-    }
+    (void)ntasi_t6000_lane_config(3u, flipped, out_lane_mode, out_crossbar,
+                                  NULL, NULL, out_lane_swap);
+}
+
+uint8_t ntasi_t6000_dpxbar_state_for_port(uint32_t port)
+{
+    /* Port 0 -> dcpext0 (0), Port 1 -> dcpext1 (2), Port 2 -> dcpext0 (0). */
+    return (port == 1u) ? 2u : 0u;
 }
 
 uint32_t ntasi_t6000_classify_mode(uint32_t status, uint32_t data_status,
@@ -158,10 +240,16 @@ uint32_t ntasi_t6000_classify_mode(uint32_t status, uint32_t data_status,
     if (!plug || !is_dfp) {
         return 1u; /* APPLE_TYPEC_MODE_OFF */
     }
-    if ((data_status & (1u << 5)) != 0u) {
-        return 3u; /* APPLE_TYPEC_MODE_USB3 */
+    if ((data_status & ((1u << 23) | (1u << 16))) != 0u) {
+        return 4u; /* APPLE_TYPEC_MODE_USB4 / TBT */
     }
-    if ((data_status & ((1u << 4) | (1u << 8) | (1u << 16) | (1u << 23))) != 0u) {
+    if ((data_status & (1u << 5)) != 0u) {
+        return 3u; /* APPLE_TYPEC_MODE_USB3 (takes precedence over DP bit 8 for USB3+DP docks) */
+    }
+    if ((data_status & (1u << 8)) != 0u) {
+        return 5u; /* APPLE_TYPEC_MODE_DP (4-lane DP without USB3) */
+    }
+    if ((data_status & (1u << 4)) != 0u) {
         return 2u; /* APPLE_TYPEC_MODE_USB2 */
     }
     return 1u; /* APPLE_TYPEC_MODE_OFF (charge-only / no data bits) */

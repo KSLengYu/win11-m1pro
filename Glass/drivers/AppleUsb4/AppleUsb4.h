@@ -10,6 +10,7 @@
 #include "AppleUsb4RouterCore.h"
 #include "AppleUsb4TunnelCore.h"
 #include "AppleUsb4PcieCore.h"
+#include "AppleUsb4T6000Core.h"
 
 #define APPLE_USB4_TAG '4BsU'
 
@@ -94,6 +95,8 @@ typedef struct _APPLE_USB4_PORT_STATE {
     /* DART & NHI ring 0 + ring 1 DMA */
     APPLE_USB4_DART_TABLES Dart;
     BOOLEAN         DartIsV24;
+    BOOLEAN         UseM3MailboxV2;
+    BOOLEAN         UseDartT6000;
     USB4_NHI_DESC  *TxRing;
     uint64_t        TxRingIova;
     USB4_NHI_DESC  *RxRing;
@@ -268,7 +271,24 @@ typedef struct _APPLE_USB4_SOC_PROFILE {
     BOOLEAN     StrictFwReadyCheck;   /* TRUE = abort immediately on M3_STAT BIT(31) assert */
     /* Per-port ACPI _CRS MMIO layout */
     BOOLEAN     HasAcioV1Layout;      /* TRUE = 16 mem/port (Pdf, Debug, Intr2Axi); FALSE = 14 mem/port */
+    /* T6000 (M1 Pro/Max) hardware protocol variants */
+    BOOLEAN     UseM3MailboxV2;       /* TRUE = Apple M3 mailbox v2 (0x50/0x60/0x80/0xA0) */
+    BOOLEAN     UseDartT6000;         /* TRUE = dart,t6000 (0x20/0x34/0x40/0x60/0xFC/0x100/0x200) */
 } APPLE_USB4_SOC_PROFILE, *PAPPLE_USB4_SOC_PROFILE;
+
+#define T6000_USB4_MAX_TUNABLES 128u
+#define T6000_USB4_TUNABLE_BLOB 65536u
+
+typedef struct _T6000_USB4_TUNABLE {
+    uint8_t  TargetKind; /* NTASI_USB4_T6000_TUNE_{RC,NHI,DART} */
+    uint8_t  PortIndex;
+    uint16_t Reserved;
+    uint32_t RegOffset;
+    uint32_t RegSpan;
+    uint32_t Offset;
+    uint32_t Size;
+    char     Name[48];
+} T6000_USB4_TUNABLE;
 
 typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     WDFDEVICE       Device;
@@ -285,6 +305,16 @@ typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     volatile uint8_t *PmgrCioSubBase;  ULONG PmgrCioSubLen;
     uint8_t          *HandoffBase;     ULONG HandoffLen;
     volatile uint8_t *AopGpioBase;     ULONG AopGpioLen;      /* Optional AOP GPIO from _CRS */
+
+    /* T6000 direct Aura EL2 ADT backend (single PMGR map aliased into Cio/Pmgr pointers) */
+    BOOLEAN               T6000DirectAdt;
+    volatile uint8_t     *T6000PmgrRawBase;
+    ULONG                 T6000PmgrRawLen;
+    uint8_t              *T6000TunableBlob;
+    ULONG                 T6000TunableBlobLen;
+    ULONG                 T6000TunableBlobCap;
+    T6000_USB4_TUNABLE   *T6000Tunables;
+    ULONG                 T6000TunableCount;
 
     BOOLEAN           HandoffValid;
     APPLE_USB4_SOC_PROFILE        RuntimeProfile;

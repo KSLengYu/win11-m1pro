@@ -1659,6 +1659,31 @@ static VOID AgxwCopyMarksApplyToRebuildLocked(
     Transaction->CopyVa = (uint64_t)Update->FirstPteVirtualAddress;
 }
 
+static VOID AgxwLegacyTlbiProcessLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    uint64_t process_cookie = (uint64_t)(ULONG_PTR)Process;
+    ULONG index;
+
+    if (Adapter == NULL || AgxwUsesAgx3Backend(Adapter) ||
+        !Adapter->FirmwareBooted || !Adapter->HardwarePrepared ||
+        Adapter->UserUat.ops.tlbi_asid == NULL ||
+        Adapter->UserUat.live_count == 0u) {
+        return;
+    }
+    for (index = 0u; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
+        const struct agxw_vm_slot *slot = &Adapter->VmTable.slots[index];
+
+        if (slot->state != AGXW_VM_SLOT_LIVE)
+            continue;
+        if (Process != NULL &&
+            slot->description.process_cookie != process_cookie)
+            continue;
+        Adapter->UserUat.ops.tlbi_asid(
+            Adapter->UserUat.ops.context, index + 1u);
+    }
+}
+
 static NTSTATUS AgxwUpdatePageTable(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update)
@@ -2565,6 +2590,10 @@ static NTSTATUS AgxwUpdatePageTable(
                 AgxwG17RenderNoteFlushTlb(Adapter);
         }
     }
+    if (!AgxwUsesAgx3Backend(Adapter) && deferred_shadows == NULL &&
+        (changed_valid != 0u || mirror_rebuild || new_valid != 0u)) {
+        AgxwLegacyTlbiProcessLocked(Adapter, Update->hProcess);
+    }
     if (deferred_shadows != NULL) {
         if (!AgxwUsesAgx3Backend(Adapter) &&
             Adapter->UserUat.ops.tlbi_asid != NULL) {
@@ -2830,6 +2859,10 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
                 Adapter, Update->hProcess, AGXW_WALKED_CHANGE_DROP,
                 changed_valid != 0u ? changed_valid : 1u,
                 (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, level, va);
+        if (!AgxwUsesAgx3Backend(Adapter) && drop_deferred_shadows == NULL &&
+            (changed_valid != 0u || mirror_rebuild)) {
+            AgxwLegacyTlbiProcessLocked(Adapter, Update->hProcess);
+        }
         if (drop_deferred_shadows != NULL) {
             if (!AgxwUsesAgx3Backend(Adapter) &&
                 Adapter->UserUat.ops.tlbi_asid != NULL) {
@@ -4118,6 +4151,10 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                     else
                         AgxwG17RenderNoteFlushTlb(Adapter);
                 }
+            }
+            if (!AgxwUsesAgx3Backend(Adapter) && copy_deferred_shadows == NULL &&
+                (changed_valid != 0u || new_valid != 0u)) {
+                AgxwLegacyTlbiProcessLocked(Adapter, destination->OwnerProcess);
             }
             if (copy_deferred_shadows != NULL) {
                 if (!AgxwUsesAgx3Backend(Adapter) &&

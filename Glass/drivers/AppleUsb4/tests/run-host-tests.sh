@@ -26,6 +26,8 @@ build_and_run "$compiler" router-tunnel AppleUsb4RouterTunnelCoreTests.c \
     "$root/AppleUsb4RouterCore.c" "$root/AppleUsb4TunnelCore.c"
 build_and_run "$compiler" pcie-iommu-rebar AppleUsb4PcieCoreTests.c \
     "$root/AppleUsb4PcieCore.c"
+build_and_run "$compiler" t6000 AppleUsb4T6000CoreTests.c \
+    "$root/AppleUsb4T6000Core.c"
 
 # The sanitizers are the point of a pure core, not a bonus: this driver
 # programs DMA descriptors from parsed hardware fields, and the failure mode
@@ -40,5 +42,8 @@ if command -v clang >/dev/null 2>&1; then
         -fsanitize=address,undefined
     build_and_run clang pcie-iommu-rebar-sanitize AppleUsb4PcieCoreTests.c \
         "$root/AppleUsb4PcieCore.c" \
+        -fsanitize=address,undefined
+    build_and_run clang t6000-sanitize AppleUsb4T6000CoreTests.c \
+        "$root/AppleUsb4T6000Core.c" \
         -fsanitize=address,undefined
 fi

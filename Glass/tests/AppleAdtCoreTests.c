@@ -163,5 +163,11 @@ int main(void)
     assert(detect("arm-io", "name-extra", list, sizeof(list), 0, 0, 0) == 0);
     assert(detect("other", "compatible", list, sizeof(list), 0, 0, 0) == 0);
     puts("ADT chip detection: 10/10 cases passed");
+    assert(AppleAdtMapBytesForChip(0x6000u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6001u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6020u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x8103u) == APPLE_ADT_MAP_BYTES_M1);
+    assert(AppleAdtMapBytesForChip(0x6050u) == APPLE_ADT_MAP_BYTES_T6050);
+    puts("ADT map size selection: 5/5 cases passed");
     verify_magsafe_hpm5_discovery();
 }

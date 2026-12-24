@@ -146,12 +146,11 @@ size_t ntasi_isp_bootargs_build(uint8_t *buf, size_t len,
         return 0u;
 
     /*
-     * The J414s platform id.  Sending 3 -- the value the include chain would
-     * give you if you stopped reading at t600x-j314-j316.dtsi -- selects a
-     * different sensor configuration set inside the firmware.  Refuse rather
-     * than encode it.
+     * Only accept supported platform IDs (J316s=3 from t600x-j314-j316.dtsi,
+     * J414s=7 from t602x-j414-j416.dtsi).  Refuse unknown IDs rather than
+     * selecting an unintended sensor configuration set inside the firmware.
      */
-    if (in->platform_id != NTASI_ISP_J414S_PLATFORM_ID)
+    if (!ntasi_isp_platform_id_is_supported(in->platform_id))
         return 0u;
 
     shared_base = in->heap_top & 0xffffffffu;

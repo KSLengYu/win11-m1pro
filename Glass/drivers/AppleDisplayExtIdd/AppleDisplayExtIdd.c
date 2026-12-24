@@ -112,6 +112,8 @@ typedef struct _IDD_ADAPTER_CTX {
     HANDLE        HotplugStopEvent;
     HANDLE        HotplugThread;
     BYTE          DynamicEdid[128];
+    UINT32        RealEdidLen;
+    BYTE          RealEdid[APPLE_DISPEXT_MAX_EDID_SIZE];
 } IDD_ADAPTER_CTX, *PIDD_ADAPTER_CTX;
 
 typedef struct _IDD_MONITOR_CTX {
@@ -458,6 +460,18 @@ static VOID WriteEdidDtd(_Out_writes_(18) BYTE *Dtd, UINT32 W, UINT32 H, UINT32 
     Dtd[17] = 0x1Eu; /* Non-interlaced, digital separate sync, +H +V */
 }
 
+static BOOL HasRealNonSyntheticModes(const APPLE_DISPEXT_TIMING_MODE *Modes, UINT32 Count)
+{
+    UINT32 i;
+    for (i = 0u; i < Count && i < APPLE_DISPEXT_MAX_MODES; i++) {
+        if (Modes[i].Valid && Modes[i].Width >= 640u && Modes[i].Height >= 480u &&
+            (Modes[i].Reserved[0] & APPLE_DISPEXT_TIMING_FLAG_SYNTHETIC) == 0u) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static VOID BuildDynamicEdid(_In_ const IDD_ADAPTER_CTX *ACtx, _Out_writes_(128) BYTE *Edid)
 {
     UINT32 PrefW = (ACtx->ActiveWidth >= 640u) ? ACtx->ActiveWidth : 1920u;
@@ -468,12 +482,14 @@ static VOID BuildDynamicEdid(_In_ const IDD_ADAPTER_CTX *ACtx, _Out_writes_(128)
     UINT32 i;
     UINT16 WidthMm = 527u, HeightMm = 296u; /* 24" 16:9 default */
     BYTE Sum = 0;
+    BOOL FilterSynth = HasRealNonSyntheticModes(ACtx->HwModes, ACtx->HwModeCount);
 
     for (i = 0; i < ACtx->HwModeCount && i < APPLE_DISPEXT_MAX_MODES; i++) {
         UINT32 W = ACtx->HwModes[i].Width;
         UINT32 H = ACtx->HwModes[i].Height;
         UINT32 Hz = (UINT32)ACtx->HwModes[i].FpsInt + ((ACtx->HwModes[i].FpsFrac >= 32768u) ? 1u : 0u);
         if (!ACtx->HwModes[i].Valid || W < 640u || H < 480u) continue;
+        if (FilterSynth && (ACtx->HwModes[i].Reserved[0] & APPLE_DISPEXT_TIMING_FLAG_SYNTHETIC) != 0u) continue;
         if (Hz >= 24u && Hz < MinHz) MinHz = Hz;
         if (Hz <= 240u && Hz > MaxHz) MaxHz = Hz;
         if ((UINT64)W * (UINT64)H > (UINT64)MaxW * (UINT64)MaxH) {
@@ -549,8 +565,11 @@ static VOID QueryHardwareMode(_Inout_ PIDD_ADAPTER_CTX Ctx)
     Ctx->ActiveHeight = 1080u;
     Ctx->ActiveFps    = 60u;
     Ctx->HwModeCount  = 0u;
+    Ctx->RealEdidLen  = 0u;
     if (h != INVALID_HANDLE_VALUE) {
+        static const BYTE kEdidMagic[8] = { 0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u };
         APPLE_DISPEXT_STATUS st;
+        static APPLE_DISPEXT_EDID edid;
         DWORD br = 0;
         memset(&st, 0, sizeof(st));
         if (DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_STATUS, NULL, 0, &st, sizeof(st), &br, NULL)) {
@@ -565,6 +584,23 @@ static VOID QueryHardwareMode(_Inout_ PIDD_ADAPTER_CTX Ctx)
                 Ctx->HwModeCount = cnt;
                 memcpy(g_HwModes, st.Modes, sizeof(APPLE_DISPEXT_TIMING_MODE) * cnt);
                 g_HwModeCount = cnt;
+            }
+        }
+        memset(&edid, 0, sizeof(edid));
+        if (DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_EDID, NULL, 0, &edid, sizeof(edid), &br, NULL) &&
+            edid.Length >= 128u && edid.Length <= APPLE_DISPEXT_MAX_EDID_SIZE &&
+            (edid.Length % 128u) == 0u) {
+            BOOL MagicOk = TRUE;
+            UINT32 m;
+            for (m = 0u; m < 8u; m++) {
+                if (edid.Data[m] != kEdidMagic[m]) {
+                    MagicOk = FALSE;
+                    break;
+                }
+            }
+            if (MagicOk) {
+                memcpy(Ctx->RealEdid, edid.Data, edid.Length);
+                Ctx->RealEdidLen = edid.Length;
             }
         }
         CloseHandle(h);
@@ -1094,10 +1130,16 @@ static NTSTATUS CreateAndArriveMonitor(_Inout_ PIDD_ADAPTER_CTX ACtx)
     MonInfo.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL;
     MonInfo.ConnectorIndex = 0;
     MonInfo.MonitorDescription.Size = sizeof(MonInfo.MonitorDescription);
-    BuildDynamicEdid(ACtx, ACtx->DynamicEdid);
-    MonInfo.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
-    MonInfo.MonitorDescription.DataSize = sizeof(ACtx->DynamicEdid);
-    MonInfo.MonitorDescription.pData = (PVOID)ACtx->DynamicEdid;
+    if (ACtx->RealEdidLen >= 128u) {
+        MonInfo.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
+        MonInfo.MonitorDescription.DataSize = ACtx->RealEdidLen;
+        MonInfo.MonitorDescription.pData = (PVOID)ACtx->RealEdid;
+    } else {
+        BuildDynamicEdid(ACtx, ACtx->DynamicEdid);
+        MonInfo.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
+        MonInfo.MonitorDescription.DataSize = sizeof(ACtx->DynamicEdid);
+        MonInfo.MonitorDescription.pData = (PVOID)ACtx->DynamicEdid;
+    }
     /* Deterministic ContainerID so Windows remembers Win+P layout across reboots */
     static const GUID kMonitorContainerId = {
         0xA8181D00u, 0x5054u, 0x414Cu, { 0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 }
@@ -1307,12 +1349,14 @@ static NTSTATUS IddEvtParseMonitorDescription(
     Total++;
 
     /* Add every deduplicated real hardware resolution & refresh rate from dcpext */
+    BOOL FilterSynth = HasRealNonSyntheticModes(g_HwModes, g_HwModeCount);
     for (i = 0; i < g_HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < APPLE_DISPEXT_MAX_MODES + 1u; i++) {
         UINT32 W = g_HwModes[i].Width;
         UINT32 H = g_HwModes[i].Height;
         UINT32 Num = 60u, Den = 1u;
         BOOL Dup = FALSE;
         if (!g_HwModes[i].Valid || W < 640u || H < 480u) continue;
+        if (FilterSynth && (g_HwModes[i].Reserved[0] & APPLE_DISPEXT_TIMING_FLAG_SYNTHETIC) != 0u) continue;
         if ((UINT64)(((W * 4u) + 63u) & ~63u) * (UINT64)H > (36u * 1024u * 1024u)) continue;
         HwModeToRational(g_HwModes[i].FpsInt, g_HwModes[i].FpsFrac, &Num, &Den);
         for (j = 0; j < Total; j++) {
@@ -1413,12 +1457,14 @@ static NTSTATUS IddEvtMonitorQueryTargetModes(
     Total++;
 
     /* Add every real hardware resolution & refresh rate reported by dcpext0 */
+    BOOL FilterSynth = HasRealNonSyntheticModes(ACtx->HwModes, ACtx->HwModeCount);
     for (i = 0; i < ACtx->HwModeCount && i < APPLE_DISPEXT_MAX_MODES && Total < APPLE_DISPEXT_MAX_MODES + 1u; i++) {
         UINT32 W = ACtx->HwModes[i].Width;
         UINT32 H = ACtx->HwModes[i].Height;
         UINT32 Num = 60u, Den = 1u;
         BOOL Dup = FALSE;
         if (!ACtx->HwModes[i].Valid || W < 640u || H < 480u) continue;
+        if (FilterSynth && (ACtx->HwModes[i].Reserved[0] & APPLE_DISPEXT_TIMING_FLAG_SYNTHETIC) != 0u) continue;
         if ((UINT64)(((W * 4u) + 63u) & ~63u) * (UINT64)H > (36u * 1024u * 1024u)) continue;
         HwModeToRational(ACtx->HwModes[i].FpsInt, ACtx->HwModes[i].FpsFrac, &Num, &Den);
         for (j = 0; j < Total; j++) {

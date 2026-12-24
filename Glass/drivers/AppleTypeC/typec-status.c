@@ -75,6 +75,7 @@ static const char *ModeName(uint32_t m)
     case APPLE_TYPEC_MODE_USB2: return "USB2";
     case APPLE_TYPEC_MODE_USB3: return "USB3";
     case APPLE_TYPEC_MODE_USB4: return "USB4";
+    case APPLE_TYPEC_MODE_DP:   return "DP";
     default: return "?";
     }
 }
@@ -215,6 +216,7 @@ static int run_cli(int argc, char **argv)
         else if (str_eq(argv[3], "usb2")) req.Mode = APPLE_TYPEC_MODE_USB2;
         else if (str_eq(argv[3], "usb3")) req.Mode = APPLE_TYPEC_MODE_USB3;
         else if (str_eq(argv[3], "usb4")) req.Mode = APPLE_TYPEC_MODE_USB4;
+        else if (str_eq(argv[3], "dp")) req.Mode = APPLE_TYPEC_MODE_DP;
         else { print_fmt("unknown mode: %s\n", argv[3]); rc = 2; goto done; }
         if (argc >= 5) {
             req.ForceFlip = 1;
@@ -263,7 +265,7 @@ static int run_cli(int argc, char **argv)
             print_fmt("\n");
         }
     } else {
-        print_fmt("Usage: typec-status [status | poll | set-mode <port> <auto|off|usb2|usb3|usb4> [flip] | pipe <port> <dummy|usb3|usb4> | cmd <port> <4CC> [byte0]]\n");
+        print_fmt("Usage: typec-status [status | poll | set-mode <port> <auto|off|usb2|usb3|usb4|dp> [flip] | pipe <port> <dummy|usb3|usb4> | cmd <port> <4CC> [byte0]]\n");
     }
 
 done:

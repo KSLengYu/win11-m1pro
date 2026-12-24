@@ -185,6 +185,7 @@ static int32_t AgxwUatAllocateRoot(
     }
 
     RtlZeroMemory(virtual_address, NTASI_AGX_UAT_PAGE_SIZE);
+    AgxwCleanDcachePoc(virtual_address, NTASI_AGX_UAT_PAGE_SIZE);
     RtlZeroMemory(OutPage, sizeof(*OutPage));
     OutPage->physical_address = (uint64_t)physical.QuadPart;
     OutPage->cpu_cookie = (uint64_t)(ULONG_PTR)virtual_address;
@@ -890,8 +891,10 @@ static int32_t AgxwKernelUatWrite64(
         Offset > NTASI_AGX_UAT_PAGE_SIZE - sizeof(uint64_t)) {
         return (int32_t)STATUS_INVALID_PARAMETER;
     }
-    *(volatile uint64_t *)(
-        (PUCHAR)(ULONG_PTR)Page->cpu_cookie + Offset) = Value;
+    volatile uint64_t *slot = (volatile uint64_t *)(
+        (PUCHAR)(ULONG_PTR)Page->cpu_cookie + Offset);
+    *slot = Value;
+    AgxwCleanDcachePoc((const VOID *)slot, sizeof(*slot));
     return 0;
 }
 

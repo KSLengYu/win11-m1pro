@@ -96,6 +96,22 @@ extern const struct ntasi_t6000_atc_fuse
 extern const struct ntasi_t6000_tunable_spec ntasi_t6000_common_tunables[8];
 extern const struct ntasi_t6000_tunable_spec ntasi_t6000_usb_lane_tunables[2][4];
 extern const struct ntasi_t6000_tunable_spec ntasi_t6000_dp_lane_tx_tunable[2];
+extern const struct ntasi_t6000_tunable_spec ntasi_t6000_cio_lane_tunables[2][4];
+
+struct ntasi_t6000_dp_lr_cfg {
+    uint16_t mhz;
+    uint16_t freq_target;
+    uint16_t frac_den;
+    uint16_t frac_num;
+    uint8_t  pclk_div;
+    uint8_t  lfclk_ctrl;
+    uint8_t  vclk_op_div;
+    bool     vreg_bypass;
+    bool     ldoclk_bypass;
+    bool     txa_div2;
+};
+
+const struct ntasi_t6000_dp_lr_cfg *ntasi_t6000_dp_rate_lookup(uint32_t link_rate_mbps);
 
 uint32_t ntasi_t6000_fuse_extract(uint32_t word0, uint32_t word1,
                                   uint8_t bit, uint8_t len, uint32_t reg_mask);
@@ -104,8 +120,15 @@ bool ntasi_t6000_decode_compact_tunable(const uint8_t raw[12], uint32_t span,
                                         uint32_t *out_off, uint32_t *out_mask,
                                         uint32_t *out_val);
 
+bool ntasi_t6000_lane_config(uint32_t mode, bool flipped,
+                             uint32_t *out_lane_mode, uint32_t *out_crossbar,
+                             bool *out_dp_lane0, bool *out_dp_lane1,
+                             bool *out_lane_swap);
+
 void ntasi_t6000_usb3_lane_config(bool flipped, uint32_t *out_lane_mode,
                                   uint32_t *out_crossbar, bool *out_lane_swap);
+
+uint8_t ntasi_t6000_dpxbar_state_for_port(uint32_t port);
 
 uint32_t ntasi_t6000_classify_mode(uint32_t status, uint32_t data_status,
                                    bool *out_plug, bool *out_flipped);

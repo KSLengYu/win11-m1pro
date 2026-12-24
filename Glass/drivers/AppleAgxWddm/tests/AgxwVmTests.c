@@ -390,6 +390,10 @@ static void test_t6000_profile(void)
               !agxw_profile_user_range(
                   g13, AGXW_VM_KERNEL_CARVEOUT_BASE, 0x4000),
           "T6000 command admission keeps the G14 kernel carveout exclusion");
+    check(agxw_profile_needs_uat_clean(g13) != 0 &&
+              agxw_profile_needs_uat_clean(
+                  agxw_profile_lookup(AGXW_PROFILE_G14)) != 0,
+          "G13/G14 UAT table walkers require cache clean to PoC");
 }
 
 int main(void)

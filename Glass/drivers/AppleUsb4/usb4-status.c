@@ -191,8 +191,103 @@ static void PrintStatus(HANDLE h)
     }
 }
 
+static int ascii_to_wide(const char *s, WCHAR *out, int cap)
+{
+    return MultiByteToWideChar(CP_ACP, 0, s, -1, out, cap);
+}
+
+typedef PVOID HDEVINFO;
+typedef BOOL (WINAPI *PFN_SetupDiGetINFClassW)(LPCWSTR, LPGUID, PWSTR, DWORD, PDWORD);
+typedef HDEVINFO (WINAPI *PFN_SetupDiCreateDeviceInfoList)(const GUID *, HWND);
+typedef BOOL (WINAPI *PFN_SetupDiCreateDeviceInfoW)(HDEVINFO, LPCWSTR, const GUID *, LPCWSTR, HWND, DWORD, PBYTE);
+typedef BOOL (WINAPI *PFN_SetupDiSetDeviceRegistryPropertyW)(HDEVINFO, PBYTE, DWORD, const BYTE *, DWORD);
+typedef BOOL (WINAPI *PFN_SetupDiCallClassInstaller)(DWORD, HDEVINFO, PBYTE);
+typedef BOOL (WINAPI *PFN_SetupDiDestroyDeviceInfoList)(HDEVINFO);
+typedef BOOL (WINAPI *PFN_UpdateDriverForPlugAndPlayDevicesW)(HWND, LPCWSTR, LPCWSTR, DWORD, PBOOL);
+
+static int cmd_install_root(const char *inf_path, const char *hwid_arg)
+{
+    const char *hwid = hwid_arg ? hwid_arg : "ROOT\\AURA6009";
+    WCHAR wInf[512], wHwid[128], wClass[64];
+    if (ascii_to_wide(inf_path, wInf, 512) <= 0 || ascii_to_wide(hwid, wHwid, 128) <= 0) {
+        print_fmt("install-root: invalid path/hwid\n");
+        return 1;
+    }
+    int hwLen = 0;
+    while (wHwid[hwLen]) hwLen++;
+    WCHAR wMulti[130];
+    for (int i = 0; i < hwLen; i++) wMulti[i] = wHwid[i];
+    wMulti[hwLen] = 0;
+    wMulti[hwLen + 1] = 0;
+
+    HMODULE hSetup = LoadLibraryA("setupapi.dll");
+    HMODULE hNewdev = LoadLibraryA("newdev.dll");
+    if (!hSetup || !hNewdev) {
+        print_fmt("install-root: LoadLibrary failed err=%lu\n", GetLastError());
+        if (hSetup) FreeLibrary(hSetup);
+        if (hNewdev) FreeLibrary(hNewdev);
+        return 1;
+    }
+    PFN_SetupDiGetINFClassW pGetClass = (PFN_SetupDiGetINFClassW)(void *)GetProcAddress(hSetup, "SetupDiGetINFClassW");
+    PFN_SetupDiCreateDeviceInfoList pCreateList = (PFN_SetupDiCreateDeviceInfoList)(void *)GetProcAddress(hSetup, "SetupDiCreateDeviceInfoList");
+    PFN_SetupDiCreateDeviceInfoW pCreateInfo = (PFN_SetupDiCreateDeviceInfoW)(void *)GetProcAddress(hSetup, "SetupDiCreateDeviceInfoW");
+    PFN_SetupDiSetDeviceRegistryPropertyW pSetProp = (PFN_SetupDiSetDeviceRegistryPropertyW)(void *)GetProcAddress(hSetup, "SetupDiSetDeviceRegistryPropertyW");
+    PFN_SetupDiCallClassInstaller pCall = (PFN_SetupDiCallClassInstaller)(void *)GetProcAddress(hSetup, "SetupDiCallClassInstaller");
+    PFN_SetupDiDestroyDeviceInfoList pDestroy = (PFN_SetupDiDestroyDeviceInfoList)(void *)GetProcAddress(hSetup, "SetupDiDestroyDeviceInfoList");
+    PFN_UpdateDriverForPlugAndPlayDevicesW pUpdate = (PFN_UpdateDriverForPlugAndPlayDevicesW)(void *)GetProcAddress(hNewdev, "UpdateDriverForPlugAndPlayDevicesW");
+
+    int rc = 1;
+    GUID clsGuid;
+    mem_zero(&clsGuid, sizeof(clsGuid));
+    if (!pGetClass || !pCreateList || !pCreateInfo || !pSetProp || !pCall || !pDestroy || !pUpdate) {
+        print_fmt("install-root: missing API export\n");
+        goto done;
+    }
+    if (!pGetClass(wInf, &clsGuid, wClass, 64, NULL)) {
+        print_fmt("install-root: SetupDiGetINFClassW failed err=%lu\n", GetLastError());
+        goto done;
+    }
+    HDEVINFO hSet = pCreateList(&clsGuid, NULL);
+    if (hSet == INVALID_HANDLE_VALUE) {
+        print_fmt("install-root: SetupDiCreateDeviceInfoList failed err=%lu\n", GetLastError());
+        goto done;
+    }
+    BYTE devInfo[64];
+    mem_zero(devInfo, sizeof(devInfo));
+    *(DWORD *)(devInfo + 0) = 32; /* sizeof(SP_DEVINFO_DATA) on ARM64 */
+    if (!pCreateInfo(hSet, wClass, &clsGuid, NULL, NULL, 0x00000001u /*DICD_GENERATE_ID*/, devInfo)) {
+        print_fmt("install-root: SetupDiCreateDeviceInfoW failed err=%lu\n", GetLastError());
+        pDestroy(hSet);
+        goto done;
+    }
+    if (!pSetProp(hSet, devInfo, 0x00000001u /*SPDRP_HARDWAREID*/,
+                  (const BYTE *)wMulti, (DWORD)((hwLen + 2) * sizeof(WCHAR))) ||
+        !pCall(0x00000019u /*DIF_REGISTERDEVICE*/, hSet, devInfo)) {
+        print_fmt("install-root: register failed err=%lu\n", GetLastError());
+        pDestroy(hSet);
+        goto done;
+    }
+    pDestroy(hSet);
+
+    BOOL reboot = FALSE;
+    if (!pUpdate(NULL, wHwid, wInf, 0x00000001u /*INSTALLFLAG_FORCE*/, &reboot)) {
+        print_fmt("install-root: UpdateDriver failed err=%lu\n", GetLastError());
+        goto done;
+    }
+    print_fmt("install-root: OK hwid=%s reboot=%u\n", hwid, reboot ? 1u : 0u);
+    rc = 0;
+
+done:
+    FreeLibrary(hNewdev);
+    FreeLibrary(hSetup);
+    return rc;
+}
+
 static int run_cli(int argc, char **argv)
 {
+    if (argc >= 3 && str_eq(argv[1], "install-root")) {
+        return cmd_install_root(argv[2], (argc >= 4) ? argv[3] : NULL);
+    }
     HANDLE h = CreateFileA(APPLE_USB4_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
@@ -208,6 +303,7 @@ static int run_cli(int argc, char **argv)
         mem_zero(&req, sizeof(req));
         req.PortIndex = (uint32_t)parse_u64(argv[2]);
         if (argc >= 4) req.CableInfoOverride = (uint32_t)parse_u64(argv[3]);
+        if (argc >= 5) req.Flags = (uint32_t)parse_u64(argv[4]);
         DWORD ret = 0;
         if (!DeviceIoControl(h, IOCTL_APPLE_USB4_START, &req, sizeof(req), NULL, 0, &ret, NULL)) {
             print_fmt("START failed: err=%lu\n", GetLastError());
@@ -252,7 +348,7 @@ static int run_cli(int argc, char **argv)
             print_fmt("CFG_READ status=0x%08x value=0x%08x\n", resp.Status, resp.Value);
         }
     } else {
-        print_fmt("Usage: usb4-status [status | start <port> [cable_hex] | stop <port> | probe <port> | cfg-read <port> <route> <space> <adp> <off>]\n");
+        print_fmt("Usage: usb4-status [status | start <port> [cable_hex] [flags_hex] | stop <port> | probe <port> | cfg-read <port> <route> <space> <adp> <off>]\n");
     }
 
     CloseHandle(h);

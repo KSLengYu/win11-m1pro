@@ -93,6 +93,12 @@ bool ntasi_isp_config_index_is_permitted(uint32_t config_index)
     return config_index == 0u;
 }
 
+bool ntasi_isp_platform_id_is_supported(uint32_t platform_id)
+{
+    return platform_id == NTASI_ISP_J316S_PLATFORM_ID ||
+           platform_id == NTASI_ISP_J414S_PLATFORM_ID;
+}
+
 uint32_t ntasi_isp_landscape_mode_count(void)
 {
     uint32_t count = 0;

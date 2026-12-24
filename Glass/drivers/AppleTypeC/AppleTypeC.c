@@ -16,6 +16,7 @@
 #include "../../common/adt/AppleAdtCore.h"
 #include "../AppleI2c/AppleI2cCore.h"
 #include "AppleTypeCDpT8142.h"
+#include "AppleTypeCDpT8103.h"
 #include "../AppleUsb4/AppleUsb4Ioctl.h"
 
 #define TYPEC_LOG(_lvl, _fmt, ...) \
@@ -482,8 +483,10 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6000 = {
     .HasLioaAperture     = FALSE,
     .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
     .PowerOffUsb2WhenIdle = TRUE,
-    .SupportsDpAltMode   = FALSE,
-    .DpXbarKind          = AppleTypeCDpXbarNone,
+    .SupportsDpAltMode   = TRUE,
+    .DpXbarKind          = AppleTypeCDpXbarT6000,
+    .DpXbarOffset        = 0x4C000u,
+    .DpXbarState         = { 0u,    2u,    0u,    0u    },
     .IsT6000I2c          = TRUE,
     .IsT8103Phy          = TRUE,
     .HpmBus              = { 0u,    0u,    0u,    0u    },
@@ -628,23 +631,36 @@ PortDpxbarState(const APPLE_TYPEC_SOC_PROFILE *Prof, PAPPLE_TYPEC_PORT_STATE Por
 }
 
 static void
-TypecDpxbarRoute(APPLE_TYPEC_DPXBAR_KIND Kind, volatile uint8_t *Xbar, uint32_t State)
+TypecDpxbarRoute(APPLE_TYPEC_DPXBAR_KIND Kind, PAPPLE_TYPEC_PORT_STATE Port, volatile uint8_t *Xbar, uint32_t State)
 {
     if (Kind == AppleTypeCDpXbarT8142) {
         AtcT8142DpxbarRoute(Xbar, State);
     } else if (Kind == AppleTypeCDpXbarT6030) {
         AtcT6030DpxbarRoute(Xbar, State);
+    } else if (Kind == AppleTypeCDpXbarT6000) {
+        if (Port != NULL && !Port->DpXbarInited) {
+            AtcT6000DpxbarInit(Xbar);
+            Port->DpXbarInited = TRUE;
+        }
+        AtcT6000DpxbarRoute(Xbar, State);
     }
 }
 
 static BOOLEAN
-TypecDpxbarLinkUp(APPLE_TYPEC_DPXBAR_KIND Kind, volatile uint8_t *Xbar, uint32_t State)
+TypecDpxbarLinkUp(APPLE_TYPEC_DPXBAR_KIND Kind, PAPPLE_TYPEC_PORT_STATE Port, volatile uint8_t *Xbar, uint32_t State)
 {
     if (Kind == AppleTypeCDpXbarT8142) {
         return AtcT8142DpxbarLinkUp(Xbar, State, 1u, FALSE);
     }
     if (Kind == AppleTypeCDpXbarT6030) {
         return AtcT6030DpxbarLinkUp(Xbar, State);
+    }
+    if (Kind == AppleTypeCDpXbarT6000) {
+        if (Port != NULL && !Port->DpXbarInited) {
+            AtcT6000DpxbarInit(Xbar);
+            Port->DpXbarInited = TRUE;
+        }
+        return AtcT6000DpxbarLinkUp(Xbar, State);
     }
     return FALSE;
 }
@@ -657,6 +673,9 @@ TypecDpxbarLinkDown(APPLE_TYPEC_DPXBAR_KIND Kind, volatile uint8_t *Xbar, uint32
     }
     if (Kind == AppleTypeCDpXbarT6030) {
         return AtcT6030DpxbarLinkDown(Xbar, State);
+    }
+    if (Kind == AppleTypeCDpXbarT6000) {
+        return AtcT6000DpxbarLinkDown(Xbar, State);
     }
     return FALSE;
 }
@@ -1791,6 +1810,8 @@ typedef struct _T6000_ADT_SCAN {
     uint64_t AtcUsb2Bus[NTASI_T6000_NUM_PORTS];
     uint64_t AtcAxi2afBus[NTASI_T6000_NUM_PORTS];
     uint64_t AtcCoreBus[NTASI_T6000_NUM_PORTS];
+    uint64_t AtcLpdptxBus[NTASI_T6000_NUM_PORTS];
+    uint64_t AtcDpxbarBus[NTASI_T6000_NUM_PORTS];
     uint64_t DrdDwc3Bus[NTASI_T6000_NUM_PORTS];
     uint64_t DrdPipeBus[NTASI_T6000_NUM_PORTS];
     uint32_t TunablePropsFound;
@@ -1867,11 +1888,23 @@ static int T6000AdtScanCallback(
                 s->AtcUsb2Bus[idx]   = AppleAdtRd64(propVal + 0u * 16u);
                 s->AtcAxi2afBus[idx] = AppleAdtRd64(propVal + 1u * 16u);
                 s->AtcCoreBus[idx]   = AppleAdtRd64(propVal + 3u * 16u);
+                if (propSize >= 21u * 16u) {
+                    s->AtcLpdptxBus[idx] = AppleAdtRd64(propVal + 20u * 16u);
+                }
             } else if (propName[0] == 't' && propName[1] == 'u' && propName[2] == 'n' &&
                        propName[3] == 'a' && propName[4] == 'b' && propName[5] == 'l' &&
                        propName[6] == 'e' && propName[7] == '_') {
                 s->TunablePropsFound++;
                 T6000CacheTunable(s->Ctx, idx, propName, propVal, propSize);
+            }
+        } else if (pathLen[2] == 11u &&
+                   path[2][0] == 'a' && path[2][1] == 't' && path[2][2] == 'c' &&
+                   path[2][3] >= '0' && path[2][3] <= '2' &&
+                   path[2][4] == '-' && path[2][5] == 'd' && path[2][6] == 'p' &&
+                   path[2][7] == 'x' && path[2][8] == 'b' && path[2][9] == 'a' &&
+                   path[2][10] == 'r') {
+            if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+                s->AtcDpxbarBus[(uint32_t)(path[2][3] - '0')] = AppleAdtRd64(propVal + 0u);
             }
         } else if (AppleAdtMatchIndexedNode(path[2], pathLen[2], "usb-drd",
                                             NTASI_T6000_NUM_PORTS, &idx)) {
@@ -2082,11 +2115,25 @@ static NTSTATUS AtcPhyConfigureModeT6000(
     PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
     PAPPLE_TYPEC_PORT_STATE Port,
     uint32_t Mode,
-    BOOLEAN Flipped
+    BOOLEAN Flipped,
+    BOOLEAN EnableDpLane
     )
 {
     if (Port->PortIndex >= NTASI_T6000_NUM_PORTS) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (Port->DpXbarLinkUp && Port->DpXbar != NULL) {
+        (void)TypecDpxbarLinkDown(Ctx->Profile->DpXbarKind, Port->DpXbar, Port->DpXbarState);
+        Port->DpXbarLinkUp = FALSE;
+    }
+    if (Port->DpLinkRateMbps != 0u || Port->DpActivePairs != 0u) {
+        (void)AtcT8103DpLinkStop(Port->Core, Port->DpActivePairs);
+        Port->DpLinkRateMbps = 0u;
+        Port->DpActivePairs = 0u;
+    }
+    if (Port->DpAuxOn) {
+        AtcT8103DpAuxOff(Port->Lpdptx);
+        Port->DpAuxOn = FALSE;
     }
     if (Port->PipeState != APPLE_TYPEC_PIPE_DUMMY) {
         (void)PipeSwitchToDummy(Ctx, Port, TRUE);
@@ -2103,18 +2150,22 @@ static NTSTATUS AtcPhyConfigureModeT6000(
         return STATUS_SUCCESS;
     }
 
-    BOOLEAN usb2HostRunning = FALSE;
-    if (Port->Usb2Phy != NULL) {
-        uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
-        uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
-        uint32_t wantSig = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS;
-        usb2HostRunning = (usbctl == USB2PHY_USBCTL_RUN && (sig & wantSig) == wantSig) ? TRUE : FALSE;
+    if (Mode == APPLE_TYPEC_MODE_USB2 || Mode == APPLE_TYPEC_MODE_USB3) {
+        BOOLEAN usb2HostRunning = FALSE;
+        if (Port->Usb2Phy != NULL) {
+            uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
+            uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
+            uint32_t wantSig = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS;
+            usb2HostRunning = (usbctl == USB2PHY_USBCTL_RUN && (sig & wantSig) == wantSig) ? TRUE : FALSE;
+        }
+        BOOLEAN forceUsb2Cycle = ntasi_t6000_should_cycle_usb2(
+            Port->ActivePhyMode, Port->ReconfigCount, usb2HostRunning ? true : false) ? TRUE : FALSE;
+        T6000EnsureUsb2HostOn(Ctx, Port, forceUsb2Cycle);
     }
-    BOOLEAN forceUsb2Cycle = ntasi_t6000_should_cycle_usb2(
-        Port->ActivePhyMode, Port->ReconfigCount, usb2HostRunning ? true : false) ? TRUE : FALSE;
-    T6000EnsureUsb2HostOn(Ctx, Port, forceUsb2Cycle);
 
-    if (Mode != APPLE_TYPEC_MODE_USB3) {
+    if (Mode != APPLE_TYPEC_MODE_USB3 &&
+        Mode != APPLE_TYPEC_MODE_DP &&
+        Mode != APPLE_TYPEC_MODE_USB4) {
         (void)AtcPhyPowerOff(Port);
         PipeEnableDummyPhy(Ctx, Port);
         Port->ActivePhyMode = Mode;
@@ -2139,17 +2190,34 @@ static NTSTATUS AtcPhyConfigureModeT6000(
         const struct ntasi_t6000_tunable_spec *t = &ntasi_t6000_common_tunables[i];
         nCmn += T6000ApplyAdtTunable(Ctx, Port->PortIndex, t->adt_name, Port->Core + t->reg_offset, t->reg_span);
     }
-    int lnUsb = Flipped ? 1 : 0;
-    int lnDp  = Flipped ? 0 : 1;
     ULONG nLn = 0u;
-    for (size_t i = 0; i < 4; i++) {
-        const struct ntasi_t6000_tunable_spec *t = &ntasi_t6000_usb_lane_tunables[lnUsb][i];
-        nLn += T6000ApplyAdtTunable(Ctx, Port->PortIndex, t->adt_name, Port->Core + t->reg_offset, t->reg_span);
+    if (Mode == APPLE_TYPEC_MODE_USB3) {
+        int lnUsb = Flipped ? 1 : 0;
+        int lnDp  = Flipped ? 0 : 1;
+        for (size_t i = 0; i < 4; i++) {
+            const struct ntasi_t6000_tunable_spec *t = &ntasi_t6000_usb_lane_tunables[lnUsb][i];
+            nLn += T6000ApplyAdtTunable(Ctx, Port->PortIndex, t->adt_name, Port->Core + t->reg_offset, t->reg_span);
+        }
+        nLn += T6000ApplyAdtTunable(Ctx, Port->PortIndex,
+                                    ntasi_t6000_dp_lane_tx_tunable[lnDp].adt_name,
+                                    Port->Core + ntasi_t6000_dp_lane_tx_tunable[lnDp].reg_offset,
+                                    ntasi_t6000_dp_lane_tx_tunable[lnDp].reg_span);
+    } else if (Mode == APPLE_TYPEC_MODE_DP) {
+        for (size_t ln = 0; ln < 2; ln++) {
+            nLn += T6000ApplyAdtTunable(Ctx, Port->PortIndex,
+                                        ntasi_t6000_dp_lane_tx_tunable[ln].adt_name,
+                                        Port->Core + ntasi_t6000_dp_lane_tx_tunable[ln].reg_offset,
+                                        ntasi_t6000_dp_lane_tx_tunable[ln].reg_span);
+        }
+    } else {
+        for (size_t ln = 0; ln < 2; ln++) {
+            for (size_t i = 0; i < 4; i++) {
+                const struct ntasi_t6000_tunable_spec *t = &ntasi_t6000_cio_lane_tunables[ln][i];
+                nLn += T6000ApplyAdtTunable(Ctx, Port->PortIndex, t->adt_name,
+                                            Port->Core + t->reg_offset, t->reg_span);
+            }
+        }
     }
-    nLn += T6000ApplyAdtTunable(Ctx, Port->PortIndex,
-                                ntasi_t6000_dp_lane_tx_tunable[lnDp].adt_name,
-                                Port->Core + ntasi_t6000_dp_lane_tx_tunable[lnDp].reg_offset,
-                                ntasi_t6000_dp_lane_tx_tunable[lnDp].reg_span);
 
     /* Post-tunable T8103/T6000 wake sequence (aura/src/dcp/atc_phy_t8103.c:683-707). */
     RegSet32(Port->Core, NTASI_ATCPHY_T6000_AUSPLL_FSM_CTRL, 0x1FE000u);
@@ -2177,8 +2245,9 @@ static NTSTATUS AtcPhyConfigureModeT6000(
              NTASI_ATCPHY_T6000_CIO3PLL_CLK_PCLK_EN | NTASI_ATCPHY_T6000_CIO3PLL_CLK_REFCLK_EN);
 
     uint32_t laneMode = 0u, crossbar = 0u;
-    bool laneSwap = false;
-    ntasi_t6000_usb3_lane_config(Flipped ? true : false, &laneMode, &crossbar, &laneSwap);
+    bool dpLane0 = false, dpLane1 = false, laneSwap = false;
+    (void)ntasi_t6000_lane_config(Mode, Flipped ? true : false,
+                                  &laneMode, &crossbar, &dpLane0, &dpLane1, &laneSwap);
     RegMask32(Port->Core, NTASI_ATCPHY_T6000_LANE_MODE, 0xFFFu, laneMode);
     RegMask32(Port->Core, NTASI_ATCPHY_T6000_CROSSBAR, 0x3FFFFu, crossbar);
     if (laneSwap) {
@@ -2186,27 +2255,56 @@ static NTSTATUS AtcPhyConfigureModeT6000(
     } else {
         RegClear32(Port->Core, NTASI_ATCPHY_T6000_MISC, NTASI_ATCPHY_T6000_MISC_LANE_SWAP);
     }
-    RegClear32(Port->Core, NTASI_ATCPHY_T6000_LN0_RX_TOP_PMAFSM, NTASI_ATCPHY_T6000_PMAFSM_PCS_OV);
-    RegClear32(Port->Core, NTASI_ATCPHY_T6000_LN1_RX_TOP_PMAFSM, NTASI_ATCPHY_T6000_PMAFSM_PCS_OV);
-    DelayUs(10);
+    if (Mode == APPLE_TYPEC_MODE_DP || (Mode == APPLE_TYPEC_MODE_USB3 && EnableDpLane)) {
+        if (dpLane0) {
+            RegSet32(Port->Core, NTASI_ATCPHY_T6000_LN0_RX_TOP_PMAFSM, NTASI_ATCPHY_T6000_PMAFSM_PCS_OV);
+            DelayUs(10);
+            RegClear32(Port->Core, NTASI_ATCPHY_T6000_LN0_RX_TOP_PMAFSM, NTASI_ATCPHY_T6000_PMAFSM_PCS_REQ);
+        } else {
+            RegClear32(Port->Core, NTASI_ATCPHY_T6000_LN0_RX_TOP_PMAFSM, NTASI_ATCPHY_T6000_PMAFSM_PCS_OV);
+            DelayUs(10);
+        }
+        if (dpLane1) {
+            RegSet32(Port->Core, NTASI_ATCPHY_T6000_LN1_RX_TOP_PMAFSM, NTASI_ATCPHY_T6000_PMAFSM_PCS_OV);
+            DelayUs(10);
+            RegClear32(Port->Core, NTASI_ATCPHY_T6000_LN1_RX_TOP_PMAFSM, NTASI_ATCPHY_T6000_PMAFSM_PCS_REQ);
+        } else {
+            RegClear32(Port->Core, NTASI_ATCPHY_T6000_LN1_RX_TOP_PMAFSM, NTASI_ATCPHY_T6000_PMAFSM_PCS_OV);
+            DelayUs(10);
+        }
+    } else {
+        RegClear32(Port->Core, NTASI_ATCPHY_T6000_LN0_RX_TOP_PMAFSM, NTASI_ATCPHY_T6000_PMAFSM_PCS_OV);
+        RegClear32(Port->Core, NTASI_ATCPHY_T6000_LN1_RX_TOP_PMAFSM, NTASI_ATCPHY_T6000_PMAFSM_PCS_OV);
+        DelayUs(10);
+    }
     RegSet32(Port->Core, NTASI_ATCPHY_T6000_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
     DelayUs(50);
 
-    T6000Dwc3SetupCioAndSusphy(Ctx->Dwc3Base[Port->PortIndex]);
-    st = T6000HostBistAndSwitchUsb3(Ctx, Port);
-    if (!NT_SUCCESS(st)) {
-        (void)PipeSwitchToDummy(Ctx, Port, FALSE);
-        Port->LastError = (uint32_t)st;
-        return st;
+    if (Mode == APPLE_TYPEC_MODE_USB3) {
+        T6000Dwc3SetupCioAndSusphy(Ctx->Dwc3Base[Port->PortIndex]);
+        st = T6000HostBistAndSwitchUsb3(Ctx, Port);
+        if (!NT_SUCCESS(st)) {
+            (void)PipeSwitchToDummy(Ctx, Port, FALSE);
+            Port->LastError = (uint32_t)st;
+            return st;
+        }
+    } else if (Mode == APPLE_TYPEC_MODE_USB4) {
+        if ((Port->LastAceDataStatus & ACE3_DS_USB4_CONN) != 0u) {
+            (void)PipeSwitchToUsb4Routed(Ctx, Port);
+        } else {
+            PipeEnableDummyPhy(Ctx, Port);
+        }
+    } else {
+        PipeEnableDummyPhy(Ctx, Port);
     }
 
-    Port->ActivePhyMode = APPLE_TYPEC_MODE_USB3;
+    Port->ActivePhyMode = Mode;
     Port->ActiveFlipped = Flipped;
     Port->ReconfigCount++;
     Port->LastError = 0u;
     TYPEC_LOG(DPFLTR_INFO_LEVEL,
-              "T6000 port%u: USB3 active flip=%u tunables=(%lu,%lu,%lu) MUX=0x%x STAT=0x%x\n",
-              Port->PortIndex, Flipped ? 1u : 0u, nAxi, nCmn, nLn,
+              "T6000 port%u: mode=%u active flip=%u dp=%u tunables=(%lu,%lu,%lu) MUX=0x%x STAT=0x%x\n",
+              Port->PortIndex, Mode, Flipped ? 1u : 0u, EnableDpLane ? 1u : 0u, nAxi, nCmn, nLn,
               RegRead32(Port->Pipe, PIPE_MUX_CTRL),
               RegRead32(Port->Core, NTASI_ATCPHY_T6000_PHY_STAT));
     return STATUS_SUCCESS;
@@ -2577,7 +2675,8 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
             }
             WdfWaitLockAcquire(Ctx->DpLock, NULL);
             NTSTATUS cfgSt = Ctx->Profile->IsT8103Phy
-                                 ? AtcPhyConfigureModeT6000(Ctx, Port, desiredMode, flipped)
+                                 ? AtcPhyConfigureModeT6000(Ctx, Port, desiredMode, flipped,
+                                                            ((dataStatus & ACE3_DS_DP_CONN) != 0u) ? TRUE : FALSE)
                                  : AtcPhyConfigureMode(Ctx, Port, desiredMode, flipped);
             WdfWaitLockRelease(Ctx->DpLock);
             if (!NT_SUCCESS(cfgSt)) {
@@ -2602,10 +2701,12 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
             volatile uint8_t *xbar = PortDpxbarBase(Ctx->Profile, Port);
             WdfWaitLockAcquire(Ctx->DpLock, NULL);
             if (dpConn && !Port->DpAuxOn) {
-                Port->DpAuxOn = AtcT8122DpAuxOn(Port->Core);
+                Port->DpAuxOn = Ctx->Profile->IsT8103Phy
+                                    ? AtcT8103DpAuxOn(Port->Core, Port->Lpdptx)
+                                    : AtcT8122DpAuxOn(Port->Core);
                 Port->DpXbarState = PortDpxbarState(Ctx->Profile, Port);
                 if (xbar != NULL) {
-                    TypecDpxbarRoute(Ctx->Profile->DpXbarKind, xbar, Port->DpXbarState);
+                    TypecDpxbarRoute(Ctx->Profile->DpXbarKind, Port, xbar, Port->DpXbarState);
                     Port->DpXbarRouted = TRUE;
                 }
                 TYPEC_LOG(DPFLTR_INFO_LEVEL,
@@ -2618,18 +2719,32 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
                     Port->DpXbarLinkUp = FALSE;
                 }
                 if (Port->DpLinkRateMbps != 0u || Port->DpActivePairs != 0u) {
-                    (void)AtcT8122DpLinkStop(Port->Core, Port->DpActivePairs);
+                    if (Ctx->Profile->IsT8103Phy) {
+                        (void)AtcT8103DpLinkStop(Port->Core, Port->DpActivePairs);
+                    } else {
+                        (void)AtcT8122DpLinkStop(Port->Core, Port->DpActivePairs);
+                    }
                     Port->DpLinkRateMbps = 0u;
                     Port->DpActivePairs = 0u;
                 }
-                AtcT8122DpAuxOff(Port->Core);
+                if (Ctx->Profile->IsT8103Phy) {
+                    AtcT8103DpAuxOff(Port->Lpdptx);
+                } else {
+                    AtcT8122DpAuxOff(Port->Core);
+                }
                 Port->DpAuxOn = FALSE;
             }
             WdfWaitLockRelease(Ctx->DpLock);
         }
-        Port->DpRegPclkStatus = DpRegRd(Port->Core, ATC_T8122_DP_PCLK_STATUS);
-        Port->DpRegAuxPwr     = DpRegRd(Port->Core, ATC_T8122_AUX_PWR);
-        Port->DpRegAuxCtrl    = DpRegRd(Port->Core, ATC_T8122_AUX_CTRL);
+        if (Ctx->Profile->IsT8103Phy) {
+            Port->DpRegPclkStatus = DpRegRd(Port->Core, ATC_T8103_DP_PCLK_STAT);
+            Port->DpRegAuxPwr     = (Port->Lpdptx != NULL) ? DpRegRd(Port->Lpdptx, ATC_T8103_LPDPTX_AUX_CTRL) : 0u;
+            Port->DpRegAuxCtrl    = (Port->Lpdptx != NULL) ? DpRegRd(Port->Lpdptx, ATC_T8103_LPDPTX_AUX_CONTROL) : 0u;
+        } else {
+            Port->DpRegPclkStatus = DpRegRd(Port->Core, ATC_T8122_DP_PCLK_STATUS);
+            Port->DpRegAuxPwr     = DpRegRd(Port->Core, ATC_T8122_AUX_PWR);
+            Port->DpRegAuxCtrl    = DpRegRd(Port->Core, ATC_T8122_AUX_CTRL);
+        }
     }
 
     Port->LastAceStatus     = status;
@@ -2851,8 +2966,13 @@ VOID AppleTypeCEvtIoDeviceControl(
                         (void)TypecDpxbarLinkDown(ctx->Profile->DpXbarKind, xbar, port->DpXbarState);
                         port->DpXbarLinkUp = FALSE;
                     }
+                    BOOLEAN isT8103 = ctx->Profile->IsT8103Phy;
                     if (port->DpLinkRateMbps != 0u || port->DpActivePairs != 0u) {
-                        (void)AtcT8122DpLinkStop(port->Core, port->DpActivePairs);
+                        if (isT8103) {
+                            (void)AtcT8103DpLinkStop(port->Core, port->DpActivePairs);
+                        } else {
+                            (void)AtcT8122DpLinkStop(port->Core, port->DpActivePairs);
+                        }
                         port->DpLinkRateMbps = 0u;
                         port->DpActivePairs = 0u;
                     }
@@ -2860,26 +2980,41 @@ VOID AppleTypeCEvtIoDeviceControl(
                         status = STATUS_SUCCESS;
                     } else {
                         if (!port->DpAuxOn) {
-                            port->DpAuxOn = AtcT8122DpAuxOn(port->Core);
+                            port->DpAuxOn = isT8103
+                                                ? AtcT8103DpAuxOn(port->Core, port->Lpdptx)
+                                                : AtcT8122DpAuxOn(port->Core);
                         }
                         uint8_t pairs = (port->ActivePhyMode == APPLE_TYPEC_MODE_DP)
                                             ? 0x3u
                                             : (port->ActiveFlipped ? 0x1u : 0x2u);
-                        if (!AtcT8122DpLinkStart(port->Core, in->LinkRateMbps, pairs)) {
-                            (void)AtcT8122DpLinkStop(port->Core, pairs);
+                        BOOLEAN linkOk = isT8103
+                                             ? AtcT8103DpLinkStart(port->Core, in->LinkRateMbps, pairs)
+                                             : AtcT8122DpLinkStart(port->Core, in->LinkRateMbps, pairs);
+                        if (!linkOk) {
+                            if (isT8103) {
+                                (void)AtcT8103DpLinkStop(port->Core, pairs);
+                            } else {
+                                (void)AtcT8122DpLinkStop(port->Core, pairs);
+                            }
                             status = STATUS_IO_DEVICE_ERROR;
                         } else {
                             port->DpLinkRateMbps = in->LinkRateMbps;
                             port->DpActivePairs  = pairs;
                             if (in->BringXbarUp && xbar != NULL) {
                                 port->DpXbarState = PortDpxbarState(ctx->Profile, port);
-                                TypecDpxbarRoute(ctx->Profile->DpXbarKind, xbar, port->DpXbarState);
+                                TypecDpxbarRoute(ctx->Profile->DpXbarKind, port, xbar, port->DpXbarState);
                                 port->DpXbarRouted = TRUE;
-                                port->DpXbarLinkUp = TypecDpxbarLinkUp(ctx->Profile->DpXbarKind, xbar, port->DpXbarState);
+                                port->DpXbarLinkUp = TypecDpxbarLinkUp(ctx->Profile->DpXbarKind, port, xbar, port->DpXbarState);
                             }
-                            port->DpRegPclkStatus = DpRegRd(port->Core, ATC_T8122_DP_PCLK_STATUS);
-                            port->DpRegAuxPwr     = DpRegRd(port->Core, ATC_T8122_AUX_PWR);
-                            port->DpRegAuxCtrl    = DpRegRd(port->Core, ATC_T8122_AUX_CTRL);
+                            if (isT8103) {
+                                port->DpRegPclkStatus = DpRegRd(port->Core, ATC_T8103_DP_PCLK_STAT);
+                                port->DpRegAuxPwr     = (port->Lpdptx != NULL) ? DpRegRd(port->Lpdptx, ATC_T8103_LPDPTX_AUX_CTRL) : 0u;
+                                port->DpRegAuxCtrl    = (port->Lpdptx != NULL) ? DpRegRd(port->Lpdptx, ATC_T8103_LPDPTX_AUX_CONTROL) : 0u;
+                            } else {
+                                port->DpRegPclkStatus = DpRegRd(port->Core, ATC_T8122_DP_PCLK_STATUS);
+                                port->DpRegAuxPwr     = DpRegRd(port->Core, ATC_T8122_AUX_PWR);
+                                port->DpRegAuxCtrl    = DpRegRd(port->Core, ATC_T8122_AUX_CTRL);
+                            }
                             TYPEC_LOG(DPFLTR_INFO_LEVEL,
                                       "port%u: DP rate=%u Mbps pairs=0x%x PCLK_STAT=0x%x xbar_up=%u\n",
                                       port->PortIndex, port->DpLinkRateMbps, port->DpActivePairs,
@@ -2915,6 +3050,10 @@ VOID AppleTypeCEvtIoDeviceControl(
                             status = STATUS_INVALID_PARAMETER;
                             break;
                         }
+                        if (ctx->Profile->IsT8103Phy) {
+                            /* Never write T8122 EQ offsets on T8103/T6000 PHYs. */
+                            continue;
+                        }
                         uint32_t preset = kAtcT8122DpPresets[v][pre];
                         uint32_t n = lane / 2u;
                         uint32_t pair = (pairs == 2u || (pairs == 3u && n != 0u)) ? 1u : 0u;
@@ -2941,9 +3080,9 @@ VOID AppleTypeCEvtIoDeviceControl(
                         if (port->DpXbarLinkUp) {
                             status = STATUS_SUCCESS;
                         } else {
-                            TypecDpxbarRoute(ctx->Profile->DpXbarKind, xbar, port->DpXbarState);
+                            TypecDpxbarRoute(ctx->Profile->DpXbarKind, port, xbar, port->DpXbarState);
                             port->DpXbarRouted = TRUE;
-                            port->DpXbarLinkUp = TypecDpxbarLinkUp(ctx->Profile->DpXbarKind, xbar, port->DpXbarState);
+                            port->DpXbarLinkUp = TypecDpxbarLinkUp(ctx->Profile->DpXbarKind, port, xbar, port->DpXbarState);
                             if (!port->DpXbarLinkUp) {
                                 TYPEC_LOG(DPFLTR_WARNING_LEVEL,
                                           "port%u: dpxbar link up settle failed (804=0x%x 818=0x%x 82c=0x%x)\n",
@@ -2984,7 +3123,7 @@ VOID AppleTypeCEvtIoDeviceControl(
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
         if (NT_SUCCESS(status)) {
             if (in->PortIndex >= APPLE_TYPEC_MAX_PORTS || !ctx->Ports[in->PortIndex].Present ||
-                in->Mode > APPLE_TYPEC_MODE_USB4) {
+                in->Mode > APPLE_TYPEC_MODE_DP) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[in->PortIndex];
@@ -3268,6 +3407,12 @@ static NTSTATUS AppleTypeCPrepareT6000Hardware(
         port->HpmAwake  = TRUE;
 
         uint64_t corePa   = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.AtcCoreBus[p], 0x4C000u);
+        uint64_t dpxbarPa = (scan.AtcDpxbarBus[p] != 0u)
+                                ? AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.AtcDpxbarBus[p], 0x4000u)
+                                : (corePa + 0x4C000u);
+        uint64_t lpdptxPa = (scan.AtcLpdptxBus[p] != 0u)
+                                ? AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.AtcLpdptxBus[p], 0x8000u)
+                                : (corePa + 0x50000u);
         uint64_t axiPa    = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.AtcAxi2afBus[p], 0x4000u);
         uint64_t usb2Pa   = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.AtcUsb2Bus[p], 0x4000u);
         uint64_t pipePa   = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.DrdPipeBus[p], 0x4000u);
@@ -3275,6 +3420,10 @@ static NTSTATUS AppleTypeCPrepareT6000Hardware(
 
         pa.QuadPart = (LONGLONG)corePa; port->CorePa = pa;
         port->Core    = MapMmio(pa, 0x4C000u, FALSE); port->CoreLen    = 0x4C000u;
+        pa.QuadPart = (LONGLONG)dpxbarPa;
+        port->DpXbar  = MapMmio(pa, 0x4000u, FALSE);  port->DpXbarLen  = (port->DpXbar != NULL) ? 0x4000u : 0u;
+        pa.QuadPart = (LONGLONG)lpdptxPa;
+        port->Lpdptx  = MapMmio(pa, 0x8000u, FALSE);  port->LpdptxLen  = (port->Lpdptx != NULL) ? 0x8000u : 0u;
         if (axiPa == T6000_VGIC_DIST_PA) {
             /* Port 2 axi2af overlaps T6000 vGIC distributor IPA 0xF00000000. */
             port->Axi2af    = NULL;
@@ -3521,6 +3670,7 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
     }
 
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        UnmapIf(&ctx->Ports[p].Lpdptx,  &ctx->Ports[p].LpdptxLen);
         UnmapIf(&ctx->Ports[p].DpXbar,  &ctx->Ports[p].DpXbarLen);
         UnmapIf(&ctx->Ports[p].Core,    &ctx->Ports[p].CoreLen);
         UnmapIf(&ctx->Ports[p].Axi2af,  &ctx->Ports[p].Axi2afLen);

@@ -87,10 +87,75 @@ static int DoStatus(void)
            (uint32_t)(st.FbIova[1] >> 32), (uint32_t)st.FbIova[1]);
     printf("  TimingModes=%u ColorModes=%u\n", st.TimingModeCount, st.ColorModeCount);
     for (uint32_t i = 0; i < st.TimingModeCount && i < APPLE_DISPEXT_MAX_MODES; i++) {
-        printf("    [%2u] valid=%u %ux%u @ %u.%02u Hz\n",
+        printf("    [%2u] valid=%u %ux%u @ %u.%02u Hz [%s] pad=0x%08X\n",
                i, st.Modes[i].Valid, st.Modes[i].Width, st.Modes[i].Height,
-               st.Modes[i].FpsInt, (st.Modes[i].FpsFrac * 100u) / 65536u);
+               st.Modes[i].FpsInt, (st.Modes[i].FpsFrac * 100u) / 65536u,
+               (st.Modes[i].Reserved[0] & APPLE_DISPEXT_TIMING_FLAG_SYNTHETIC) ? "synth" : "edid",
+               st.Modes[i].Reserved[1]);
     }
+    return 0;
+}
+
+static int DoEdid(void)
+{
+    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("ERR: CreateFile(%s) failed: %lu\n", APPLE_DISPEXT_WIN32_DEVICE_NAME, GetLastError());
+        return 1;
+    }
+    static APPLE_DISPEXT_EDID edid;
+    DWORD br = 0;
+    memset(&edid, 0, sizeof(edid));
+    if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_EDID, NULL, 0, &edid, sizeof(edid), &br, NULL)) {
+        printf("ERR: IOCTL_GET_EDID failed: %lu\n", GetLastError());
+        CloseHandle(h);
+        return 1;
+    }
+    CloseHandle(h);
+    printf("EDID Length=%u\n", edid.Length);
+    if (edid.Length < 128u) {
+        uint32_t diag[8];
+        for (uint32_t d = 0u; d < 8u; d++) {
+            const uint8_t *p = edid.Data + d * 4u;
+            diag[d] = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        }
+        if (diag[0] == 0x47414944u) {
+            printf("  DIAG stage=%u epRet=0x%08X epLen=%u maxSz=%u respRet=0x%08X usedSz=%u word0=0x%08X\n",
+                   diag[1], diag[2], diag[3], diag[4], diag[5], diag[6], diag[7]);
+        }
+        return 0;
+    }
+    uint16_t mfgRaw = (uint16_t)(((uint16_t)edid.Data[8] << 8) | edid.Data[9]);
+    char mfg[4];
+    mfg[0] = (char)('@' + ((mfgRaw >> 10) & 0x1Fu));
+    mfg[1] = (char)('@' + ((mfgRaw >> 5) & 0x1Fu));
+    mfg[2] = (char)('@' + (mfgRaw & 0x1Fu));
+    mfg[3] = '\0';
+    uint16_t prod = (uint16_t)edid.Data[10] | ((uint16_t)edid.Data[11] << 8);
+    printf("  Mfg=%s Product=0x%04X Size=%ucm x %ucm Blocks=%u\n",
+           mfg, prod, (uint32_t)edid.Data[21], (uint32_t)edid.Data[22], (uint32_t)edid.Data[0x7E] + 1u);
+    for (uint32_t off = 54u; off <= 108u; off += 18u) {
+        if (edid.Data[off] == 0u && edid.Data[off + 1u] == 0u &&
+            edid.Data[off + 2u] == 0u && edid.Data[off + 3u] == 0xFCu) {
+            char name[14];
+            uint32_t n = 0u;
+            for (uint32_t j = 0u; j < 13u; j++) {
+                uint8_t ch = edid.Data[off + 5u + j];
+                if (ch == 0x0Au || ch == 0u) break;
+                name[n++] = (ch >= 0x20u && ch < 0x7Fu) ? (char)ch : '?';
+            }
+            while (n > 0u && name[n - 1u] == ' ') n--;
+            name[n] = '\0';
+            printf("  Name='%s'\n", name);
+            break;
+        }
+    }
+    printf("  Hdr:");
+    for (uint32_t i = 0u; i < 16u; i++) {
+        printf(" %02X", edid.Data[i]);
+    }
+    printf("\n");
     return 0;
 }
 
@@ -306,13 +371,16 @@ int main(int argc, char **argv)
         uint32_t useSurf = (argc >= 7) ? (uint32_t)atoi(argv[6]) : 0u;
         return DoSetColor(idx, fmt, cs, eotf, useSurf);
     }
+    if (strcmp(argv[1], "edid") == 0) {
+        return DoEdid();
+    }
     if (strcmp(argv[1], "typec") == 0) {
         return DoTypeC();
     }
     if (strcmp(argv[1], "install-root") == 0 && argc >= 4) {
         return DoInstallRoot(argv[2], argv[3]);
     }
-    printf("Usage: dispext_ctl.exe [status | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
+    printf("Usage: dispext_ctl.exe [status | edid | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
     return 1;
 }
 

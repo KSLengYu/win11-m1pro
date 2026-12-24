@@ -547,6 +547,9 @@ typedef struct _ANE_PROGRAM {
     PUCHAR RegionImage[ANE_MAX_REGIONS];      /* file content of the writable regions */
     uint32_t RegionImageSize[ANE_MAX_REGIONS];
     uint8_t LoadCmd[ANE_LOAD_SIZE];
+    BOOLEAN IsH13;
+    ANE_DMA_BUF H13Fifo;
+    struct ntasi_ane_h13_request H13Req;
 } ANE_PROGRAM;
 
 typedef struct _ANE_DEVICE_STATE {
@@ -1221,6 +1224,36 @@ AneDartGetLeafTable(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint64_t Iova,
     return STATUS_SUCCESS;
 }
 
+static void AneH13DartFlushSid0(_Inout_ ANE_DEVICE_STATE *Dev);
+
+static NTSTATUS
+AneH13DartGetLeafTable(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint64_t Iova,
+                        _In_ BOOLEAN Create, _Out_ volatile uint64_t **OutL2)
+{
+    *OutL2 = NULL;
+    if (!Dev->DartRoot || Iova >= NTASI_ANE_H13_IOVA_MAX)
+        return STATUS_INVALID_ADDRESS;
+
+    uint32_t l1Idx = (uint32_t)((Iova >> 25) & 0x7ffu);
+    volatile uint64_t *l2Table = AneDartFindNode(Dev, 2u, l1Idx);
+    if (!l2Table) {
+        if (!Create)
+            return STATUS_NOT_FOUND;
+        uint64_t l2Phys = 0ULL;
+        NTSTATUS st = AneDartAllocTable(Dev, 2u, l1Idx, &l2Table, &l2Phys);
+        if (!NT_SUCCESS(st))
+            return st;
+        uint64_t l1Pte = 0ULL;
+        if (ntasi_dart_pte_encode(&ntasi_dart_params_t6000, l2Phys, 0ULL, &l1Pte) != NTASI_DART_OK)
+            return STATUS_INVALID_ADDRESS;
+        KeMemoryBarrier();
+        Dev->DartRoot[l1Idx] = (l1Pte & ntasi_dart_params_t6000.offset_mask) | NTASI_DART_PTE_VALID;
+        KeMemoryBarrier();
+    }
+    *OutL2 = l2Table;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 AneDartMapRange(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint64_t Iova, _In_ uint64_t Phys,
                 _In_ uint64_t Size, _In_ uint64_t ExtraFlags)
@@ -1230,21 +1263,32 @@ AneDartMapRange(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint64_t Iova, _In_ uint64_t
         (Size & (ANE_PAGE_SIZE - 1ULL)) != 0ULL)
         return STATUS_INVALID_PARAMETER;
 
+    BOOLEAN isH13 = AneProf(Dev)->IsH13Direct;
     uint32_t pages = (uint32_t)(Size >> ANE_PAGE_SHIFT);
     for (uint32_t i = 0; i < pages; ++i) {
         uint64_t curIova = Iova + ((uint64_t)i << ANE_PAGE_SHIFT);
         uint64_t curPhys = Phys + ((uint64_t)i << ANE_PAGE_SHIFT);
         volatile uint64_t *l2 = NULL;
-        NTSTATUS st = AneDartGetLeafTable(Dev, curIova, TRUE, &l2);
+        NTSTATUS st = isH13 ? AneH13DartGetLeafTable(Dev, curIova, TRUE, &l2)
+                            : AneDartGetLeafTable(Dev, curIova, TRUE, &l2);
         if (!NT_SUCCESS(st))
             return st;
         uint64_t pte = 0ULL;
-        if (ntasi_dart_pte_encode(&ntasi_dart_params_t8110, curPhys, ExtraFlags, &pte) != NTASI_DART_OK)
-            return STATUS_INVALID_ADDRESS;
+        if (isH13) {
+            if (ntasi_dart_pte_encode(&ntasi_dart_params_t6000, curPhys, 0ULL, &pte) != NTASI_DART_OK)
+                return STATUS_INVALID_ADDRESS;
+        } else {
+            if (ntasi_dart_pte_encode(&ntasi_dart_params_t8110, curPhys, ExtraFlags, &pte) != NTASI_DART_OK)
+                return STATUS_INVALID_ADDRESS;
+        }
         l2[(curIova >> ANE_PAGE_SHIFT) & 0x7ffu] = pte;
     }
-    if (Dev->DartReady)
-        AneDartFlushSid0(Dev);
+    if (Dev->DartReady) {
+        if (isH13)
+            AneH13DartFlushSid0(Dev);
+        else
+            AneDartFlushSid0(Dev);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1253,19 +1297,30 @@ AneDartMapPages(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint64_t Iova,
                 _In_reads_(PageCount) const uint64_t *PhysArr, _In_ uint32_t PageCount,
                 _In_ uint64_t ExtraFlags)
 {
+    BOOLEAN isH13 = AneProf(Dev)->IsH13Direct;
     for (uint32_t i = 0; i < PageCount; ++i) {
         uint64_t curIova = Iova + ((uint64_t)i << ANE_PAGE_SHIFT);
         volatile uint64_t *l2 = NULL;
-        NTSTATUS st = AneDartGetLeafTable(Dev, curIova, TRUE, &l2);
+        NTSTATUS st = isH13 ? AneH13DartGetLeafTable(Dev, curIova, TRUE, &l2)
+                            : AneDartGetLeafTable(Dev, curIova, TRUE, &l2);
         if (!NT_SUCCESS(st))
             return st;
         uint64_t pte = 0ULL;
-        if (ntasi_dart_pte_encode(&ntasi_dart_params_t8110, PhysArr[i], ExtraFlags, &pte) != NTASI_DART_OK)
-            return STATUS_INVALID_ADDRESS;
+        if (isH13) {
+            if (ntasi_dart_pte_encode(&ntasi_dart_params_t6000, PhysArr[i], 0ULL, &pte) != NTASI_DART_OK)
+                return STATUS_INVALID_ADDRESS;
+        } else {
+            if (ntasi_dart_pte_encode(&ntasi_dart_params_t8110, PhysArr[i], ExtraFlags, &pte) != NTASI_DART_OK)
+                return STATUS_INVALID_ADDRESS;
+        }
         l2[(curIova >> ANE_PAGE_SHIFT) & 0x7ffu] = pte;
     }
-    if (Dev->DartReady)
-        AneDartFlushSid0(Dev);
+    if (Dev->DartReady) {
+        if (isH13)
+            AneH13DartFlushSid0(Dev);
+        else
+            AneDartFlushSid0(Dev);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1274,15 +1329,22 @@ AneDartUnmapRange(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint64_t Iova, _In_ uint64
 {
     if (!Dev->DartRoot || Size == 0ULL)
         return;
+    BOOLEAN isH13 = AneProf(Dev)->IsH13Direct;
     uint32_t pages = (uint32_t)(Size >> ANE_PAGE_SHIFT);
     for (uint32_t i = 0; i < pages; ++i) {
         uint64_t curIova = Iova + ((uint64_t)i << ANE_PAGE_SHIFT);
         volatile uint64_t *l2 = NULL;
-        if (NT_SUCCESS(AneDartGetLeafTable(Dev, curIova, FALSE, &l2)))
+        NTSTATUS st = isH13 ? AneH13DartGetLeafTable(Dev, curIova, FALSE, &l2)
+                            : AneDartGetLeafTable(Dev, curIova, FALSE, &l2);
+        if (NT_SUCCESS(st))
             l2[(curIova >> ANE_PAGE_SHIFT) & 0x7ffu] = 0ULL;
     }
-    if (Dev->DartReady)
-        AneDartFlushSid0(Dev);
+    if (Dev->DartReady) {
+        if (isH13)
+            AneH13DartFlushSid0(Dev);
+        else
+            AneDartFlushSid0(Dev);
+    }
 }
 
 static NTSTATUS
@@ -2912,6 +2974,7 @@ AneFreeProgramResources(_Inout_ ANE_DEVICE_STATE *Dev, _Inout_ ANE_PROGRAM *Prog
     }
     for (uint32_t i = 0; i < ANE_AUX_COUNT; ++i)
         AneDmaFree(Dev, &Prog->Aux[i]);
+    AneDmaFree(Dev, &Prog->H13Fifo);
     RtlZeroMemory(Prog, sizeof(*Prog));
 }
 
@@ -2924,7 +2987,7 @@ AneUnloadProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t Handle)
     if (!p->Active)
         return STATUS_NOT_FOUND;
 
-    if (Dev->Booted && p->OnFirmware) {
+    if (!AneProf(Dev)->IsH13Direct && !p->IsH13 && Dev->Booted && p->OnFirmware) {
         uint8_t termCmd[ANE_TERMINATE_SIZE] = {0};
         AnePut16(termCmd + 4u, ANE_CMD_TERMINATE_PROCESS);
         AnePut32(termCmd + 8u, p->FwProgramId);
@@ -3721,9 +3784,34 @@ AneInitDartAndMappings(_Inout_ ANE_DEVICE_STATE *Dev)
 #define ANE_H13_DART_TTBR_VALID      (1u << 31)
 #define ANE_H13_VERS_OFF             0x1840000u
 #define ANE_H13_TM_BASE_OFF          0x1c24000u
+#define ANE_H13_TM_REQ_ADDR_OFF      0x000u
+#define ANE_H13_TM_REQ_INFO_OFF      0x004u
+#define ANE_H13_TM_REQ_PUSH_OFF      0x008u
+#define ANE_H13_TM_TQ_EN_OFF         0x00cu
+#define ANE_H13_TM_IRQ_EVT1_CNT_OFF  0x014u
+#define ANE_H13_TM_IRQ_EVT1_INFO_OFF 0x018u
+#define ANE_H13_TM_IRQ_EVT1_UNK1_OFF 0x01cu
+#define ANE_H13_TM_IRQ_EVT1_TIME_OFF 0x020u
+#define ANE_H13_TM_IRQ_EVT1_UNK2_OFF 0x024u
+#define ANE_H13_TM_IRQ_EVT2_CNT_OFF  0x028u
+#define ANE_H13_TM_IRQ_EVT2_INFO_OFF 0x02cu
+#define ANE_H13_TM_IRQ_EVT2_UNK1_OFF 0x030u
+#define ANE_H13_TM_IRQ_EVT2_TIME_OFF 0x034u
+#define ANE_H13_TM_IRQ_EVT2_UNK2_OFF 0x038u
+#define ANE_H13_TM_COMMIT_INFO_OFF   0x044u
+#define ANE_H13_TM_STATUS_OFF        0x054u
+#define ANE_H13_TM_UNK_IRQ_EN1_OFF   0x068u
+#define ANE_H13_TM_UNK_IRQ_ACK_OFF   0x06cu
+#define ANE_H13_TM_UNK_IRQ_EN2_OFF   0x070u
+
 #define ANE_H13_TQ_BASE_OFF          0x1c25000u
 #define ANE_H13_TQ_STRIDE            0x148u
+#define ANE_H13_TQ_STATUS_OFF        0x000u
 #define ANE_H13_TQ_PRTY_OFF          0x010u
+#define ANE_H13_TQ_BAR1_OFF          0x020u
+#define ANE_H13_TQ_REQ_NID1_OFF      0x0a0u
+#define ANE_H13_TQ_REQ_SIZE1_OFF     0x130u
+#define ANE_H13_TQ_REQ_ADDR1_OFF     0x134u
 
 static NTSTATUS
 AneH13MapApertures(_Inout_ ANE_DEVICE_STATE *Dev)
@@ -3791,12 +3879,22 @@ AneH13EnablePmgrDomains(_Inout_ ANE_DEVICE_STATE *Dev)
     return STATUS_SUCCESS;
 }
 
+static void
+AneH13ResetTmTq(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    PUCHAR tm = Dev->Engine + ANE_H13_TM_BASE_OFF;
+    PUCHAR tq = Dev->Engine + ANE_H13_TQ_BASE_OFF;
+
+    AneWr32(tm, ANE_H13_TM_TQ_EN_OFF, 0x3000u);
+    for (uint32_t q = 0u; q < NTASI_ANE_H13_MAX_QID; ++q)
+        AneWr32(tq, q * ANE_H13_TQ_STRIDE + ANE_H13_TQ_PRTY_OFF, ntasi_ane_h13_tq_prty(q));
+    AneWr32(tm, ANE_H13_TM_UNK_IRQ_EN1_OFF, 0x4000000u);
+    AneWr32(tm, ANE_H13_TM_UNK_IRQ_EN2_OFF, 0x6u);
+}
+
 static NTSTATUS
 AneH13PowerUp(_Inout_ ANE_DEVICE_STATE *Dev)
 {
-    static const uint32_t kTqPrty[NTASI_ANE_H13_MAX_QID] = {
-        1u, 2u, 3u, 4u, 5u, 6u, 0x1eu, 0x1fu
-    };
     NTSTATUS st = AneH13EnablePmgrDomains(Dev);
     if (!NT_SUCCESS(st))
         return st;
@@ -3828,13 +3926,7 @@ AneH13PowerUp(_Inout_ ANE_DEVICE_STATE *Dev)
                 ntasi_ane_h13_static_tunables[i].value);
     }
 
-    PUCHAR tm = Dev->Engine + ANE_H13_TM_BASE_OFF;
-    PUCHAR tq = Dev->Engine + ANE_H13_TQ_BASE_OFF;
-    AneWr32(tm, 0x0cu, 0x3000u);
-    for (uint32_t q = 0u; q < NTASI_ANE_H13_MAX_QID; ++q)
-        AneWr32(tq, q * ANE_H13_TQ_STRIDE + ANE_H13_TQ_PRTY_OFF, kTqPrty[q]);
-    AneWr32(tm, 0x68u, 0x4000000u);
-    AneWr32(tm, 0x70u, 0x6u);
+    AneH13ResetTmTq(Dev);
 
     Dev->H13Vers = AneRd32(Dev->Engine, ANE_H13_VERS_OFF);
     Dev->ConfigTick = Dev->H13Vers;
@@ -3982,6 +4074,375 @@ AneH13InitDart(_Inout_ ANE_DEVICE_STATE *Dev)
     Dev->FreeSpanCount = 1u;
 
     return AneH13DartAttachSid0(Dev);
+}
+
+static NTSTATUS
+AneH13LoadProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev,
+                         _In_ const ANE_LOAD_PROGRAM_IN *In,
+                         _In_ uint32_t TotalInBytes,
+                         _Out_ ANE_LOAD_PROGRAM_OUT *Out)
+{
+    RtlZeroMemory(Out, sizeof(*Out));
+    uint64_t t0 = AneNowUs();
+
+    if (Dev->Stage != ANE_STAGE_READY || !Dev->Booted || !Dev->DartRoot) {
+        Out->FailStep = 100u;
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (In->RegionCount == 0u || In->RegionCount > ANE_MAX_REGIONS ||
+        In->SurfaceCount > ANE_MAX_SURFACES ||
+        In->TextRegionIdx >= In->RegionCount || In->KernelRegionIdx >= In->RegionCount ||
+        TotalInBytes < sizeof(ANE_LOAD_PROGRAM_IN) ||
+        In->PayloadBytes > TotalInBytes - sizeof(ANE_LOAD_PROGRAM_IN)) {
+        Out->FailStep = 101u;
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    uint32_t slotIdx = ANE_MAX_PROGRAMS;
+    for (uint32_t i = 0u; i < ANE_MAX_PROGRAMS; ++i) {
+        if (!Dev->Programs[i].Active) {
+            slotIdx = i;
+            break;
+        }
+    }
+    if (slotIdx == ANE_MAX_PROGRAMS) {
+        Out->FailStep = 102u;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    const uint8_t *payload = (const uint8_t *)(In + 1);
+    ANE_PROGRAM *prog = &Dev->Programs[slotIdx];
+    RtlZeroMemory(prog, sizeof(*prog));
+
+    for (uint32_t i = 0u; i < In->RegionCount; ++i) {
+        const ANE_REGION_DESC *r = &In->Regions[i];
+        if (r->Size == 0ULL || r->FileSize > r->Size ||
+            r->FileOffset > In->PayloadBytes ||
+            r->FileSize > In->PayloadBytes - r->FileOffset) {
+            AneFreeProgramResources(Dev, prog);
+            Out->FailStep = 103u;
+            return STATUS_INVALID_PARAMETER;
+        }
+        NTSTATUS st = AneDmaAlloc(Dev, 0ULL, r->Size, r->Writable != 0u, &prog->Regions[i]);
+        if (!NT_SUCCESS(st)) {
+            AneFreeProgramResources(Dev, prog);
+            Out->FailStep = 104u;
+            return st;
+        }
+        if (r->FileSize > 0ULL) {
+            RtlCopyMemory(prog->Regions[i].Cpu, payload + r->FileOffset, (SIZE_T)r->FileSize);
+            __dsb(_ARM64_BARRIER_SY);
+        }
+    }
+
+    struct ntasi_ane_h13_request *req = &prog->H13Req;
+    RtlZeroMemory(req, sizeof(*req));
+
+    ANE_DMA_BUF *textBuf = &prog->Regions[In->TextRegionIdx];
+    if ((In->TextSecOffset & (ANE_PAGE_SIZE - 1ULL)) != 0ULL ||
+        In->TextSecOffset >= textBuf->AllocSize) {
+        AneFreeProgramResources(Dev, prog);
+        Out->FailStep = 105u;
+        return STATUS_INVALID_PARAMETER;
+    }
+    req->bar[0] = textBuf->Iova + In->TextSecOffset;
+    req->bar_size[0] = textBuf->AllocSize - In->TextSecOffset;
+
+    if (In->KernelRegionIdx != In->TextRegionIdx) {
+        ANE_DMA_BUF *kernBuf = &prog->Regions[In->KernelRegionIdx];
+        if ((In->KernelSecOffset & (ANE_PAGE_SIZE - 1ULL)) != 0ULL ||
+            In->KernelSecOffset >= kernBuf->AllocSize) {
+            AneFreeProgramResources(Dev, prog);
+            Out->FailStep = 106u;
+            return STATUS_INVALID_PARAMETER;
+        }
+        req->bar[1] = kernBuf->Iova + In->KernelSecOffset;
+        req->bar_size[1] = kernBuf->AllocSize - In->KernelSecOffset;
+    } else if (In->KernelSecSize > 0ULL &&
+               (In->KernelSecOffset & (ANE_PAGE_SIZE - 1ULL)) == 0ULL &&
+               In->KernelSecOffset < textBuf->AllocSize) {
+        req->bar[1] = textBuf->Iova + In->KernelSecOffset;
+        req->bar_size[1] = textBuf->AllocSize - In->KernelSecOffset;
+    } else {
+        NTSTATUS st = AneDmaAlloc(Dev, 0ULL, ANE_PAGE_SIZE, FALSE, &prog->Aux[0]);
+        if (!NT_SUCCESS(st)) {
+            AneFreeProgramResources(Dev, prog);
+            Out->FailStep = 106u;
+            return st;
+        }
+        req->bar[1] = prog->Aux[0].Iova;
+        req->bar_size[1] = prog->Aux[0].AllocSize;
+    }
+
+    uint32_t outCount = 0u;
+    for (uint32_t i = 0u; i < In->SurfaceCount; ++i) {
+        if (In->Surfaces[i].RegionIndex >= In->RegionCount) {
+            AneFreeProgramResources(Dev, prog);
+            Out->FailStep = 107u;
+            return STATUS_INVALID_PARAMETER;
+        }
+        prog->Surfaces[i] = In->Surfaces[i];
+        if (In->Surfaces[i].Direction == ANE_DIR_OUTPUT)
+            outCount++;
+    }
+
+    uint32_t outIdx = 0u;
+    uint32_t inIdx = 0u;
+    for (uint32_t i = 0u; i < In->SurfaceCount; ++i) {
+        const ANE_SURFACE_DESC *s = &prog->Surfaces[i];
+        ANE_DMA_BUF *sbuf = &prog->Regions[s->RegionIndex];
+        uint32_t bdx = s->BufferIndex;
+        if (bdx < 3u || bdx >= NTASI_ANE_H13_BAR_COUNT || req->bar[bdx] != 0ULL) {
+            if (s->Direction == ANE_DIR_SCRATCH) {
+                bdx = 3u;
+            } else if (s->Direction == ANE_DIR_OUTPUT) {
+                bdx = 4u + outIdx++;
+            } else {
+                bdx = 4u + outCount + inIdx++;
+            }
+        }
+        if (bdx >= 3u && bdx < NTASI_ANE_H13_BAR_COUNT) {
+            req->bar[bdx] = sbuf->Iova;
+            req->bar_size[bdx] = sbuf->AllocSize;
+        } else {
+            AneFreeProgramResources(Dev, prog);
+            Out->FailStep = 107u;
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    uint32_t tdSize = In->CustomBarReserved & 0xffffu;
+    uint32_t tdCount = (In->CustomBarReserved >> 16) & 0xffffu;
+    if (tdSize == 0u) {
+        tdSize = (In->TextSecSize >= 4ULL && In->TextSecSize <= NTASI_ANE_H13_FIFO_WIDTH)
+                     ? (uint32_t)In->TextSecSize
+                     : 0x274u;
+    }
+    if (tdSize < 4u || tdSize > NTASI_ANE_H13_FIFO_WIDTH) {
+        AneFreeProgramResources(Dev, prog);
+        Out->FailStep = 105u;
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (tdCount == 0u) {
+        tdCount = (In->TextSecSize >= tdSize) ? (uint32_t)(In->TextSecSize / tdSize) : 1u;
+    }
+    if (tdCount == 0u)
+        tdCount = 1u;
+    if (tdCount > 0xffffu)
+        tdCount = 0xffffu;
+
+    NTSTATUS st = AneDmaAlloc(Dev, 0ULL, ntasi_ane_h13_fifo_pool_size(), TRUE, &prog->H13Fifo);
+    if (!NT_SUCCESS(st)) {
+        AneFreeProgramResources(Dev, prog);
+        Out->FailStep = 108u;
+        return st;
+    }
+
+    uint64_t availTd = textBuf->AllocSize - In->TextSecOffset;
+    uint32_t copyTd = (availTd < tdSize) ? (uint32_t)availTd : tdSize;
+    PUCHAR tdSrc = textBuf->Cpu + In->TextSecOffset;
+    PUCHAR fifoHead = prog->H13Fifo.Cpu;
+    PUCHAR fifoTail = prog->H13Fifo.Cpu + NTASI_ANE_H13_FIFO_WIDTH;
+    RtlCopyMemory(fifoHead, tdSrc, copyTd);
+    RtlCopyMemory(fifoTail, tdSrc, copyTd);
+    uint32_t hdr0 = AneGet32(tdSrc);
+    AnePut32(fifoHead, ntasi_ane_h13_td_set_nid(hdr0, NTASI_ANE_H13_FIFO_NID));
+    AnePut32(fifoTail,
+             ntasi_ane_h13_td_set_nid(hdr0, NTASI_ANE_H13_FIFO_NID + NTASI_ANE_H13_FIFO_COUNT));
+    __dsb(_ARM64_BARRIER_SY);
+
+    req->td_size = tdSize;
+    req->td_count = tdCount;
+    req->qid = 4u;
+    req->nid = NTASI_ANE_H13_FIFO_NID;
+    req->fifo_iova = prog->H13Fifo.Iova;
+
+    if (!ntasi_ane_h13_request_validate(req)) {
+        AneFreeProgramResources(Dev, prog);
+        Out->FailStep = 108u;
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    prog->Active = TRUE;
+    prog->IsH13 = TRUE;
+    prog->Handle = slotIdx + 1u;
+    prog->FwProgramId = req->nid;
+    prog->FwProcessId = req->qid;
+    prog->RegionCount = In->RegionCount;
+    prog->SurfaceCount = In->SurfaceCount;
+    prog->OnFirmware = FALSE;
+
+    Out->ProgramHandle = prog->Handle;
+    Out->FwProgramId = prog->FwProgramId;
+    Out->FwProcessId = prog->FwProcessId;
+    Out->SharedAllocCount = 0u;
+    Out->LoadElapsedUs = AneNowUs() - t0;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AneH13ExecuteLocked(_Inout_ ANE_DEVICE_STATE *Dev,
+                     _In_ const ANE_EXECUTE_IN *In,
+                     _In_ uint32_t TotalInBytes,
+                     _Out_ ANE_EXECUTE_OUT *Out,
+                     _In_ uint32_t TotalOutBytes,
+                     _Out_ uint32_t *OutWritten)
+{
+    RtlZeroMemory(Out, sizeof(*Out));
+    *OutWritten = sizeof(ANE_EXECUTE_OUT);
+
+    if (Dev->Stage != ANE_STAGE_READY || !Dev->Booted || !Dev->Engine) {
+        Out->FailStep = 200u;
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (In->ProgramHandle == 0u || In->ProgramHandle > ANE_MAX_PROGRAMS ||
+        TotalInBytes < sizeof(ANE_EXECUTE_IN) ||
+        In->InputBytes > TotalInBytes - sizeof(ANE_EXECUTE_IN)) {
+        Out->FailStep = 201u;
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ANE_PROGRAM *prog = &Dev->Programs[In->ProgramHandle - 1u];
+    if (!prog->Active || !prog->IsH13) {
+        Out->FailStep = 202u;
+        return STATUS_NOT_FOUND;
+    }
+
+    BOOLEAN reuseBuffers = ((In->Flags & 0x80000000u) != 0u);
+    const uint8_t *inData = (const uint8_t *)(In + 1);
+    uint32_t inOff = 0u;
+    uint32_t totalOutNeeded = 0u;
+    for (uint32_t i = 0u; i < prog->SurfaceCount; ++i) {
+        const ANE_SURFACE_DESC *s = &prog->Surfaces[i];
+        ANE_DMA_BUF *buf = &prog->Regions[s->RegionIndex];
+        if (s->Direction == ANE_DIR_INPUT) {
+            if (!reuseBuffers) {
+                if (inOff + s->Size > In->InputBytes) {
+                    Out->FailStep = 203u;
+                    return STATUS_INVALID_BUFFER_SIZE;
+                }
+                RtlCopyMemory(buf->Cpu, inData + inOff, (SIZE_T)s->Size);
+                if (buf->AllocSize > s->Size)
+                    RtlZeroMemory(buf->Cpu + s->Size, (SIZE_T)(buf->AllocSize - s->Size));
+                inOff += (uint32_t)s->Size;
+            }
+        } else if (s->Direction == ANE_DIR_OUTPUT) {
+            if (In->PoisonOutput)
+                RtlFillMemory(buf->Cpu, (SIZE_T)buf->AllocSize, 0xff);
+            if (!reuseBuffers)
+                totalOutNeeded += (uint32_t)s->Size;
+        }
+    }
+    if (!reuseBuffers && TotalOutBytes < sizeof(ANE_EXECUTE_OUT) + totalOutNeeded) {
+        Out->FailStep = 204u;
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    __dsb(_ARM64_BARRIER_SY);
+
+    uint64_t t0 = AneNowUs();
+    const struct ntasi_ane_h13_request *req = &prog->H13Req;
+    uint32_t qid = (In->ProcedureId >= 1u && In->ProcedureId < NTASI_ANE_H13_MAX_QID)
+                       ? In->ProcedureId
+                       : req->qid;
+    PUCHAR tm = Dev->Engine + ANE_H13_TM_BASE_OFF;
+    PUCHAR tq = Dev->Engine + ANE_H13_TQ_BASE_OFF;
+    uint32_t qOff = qid * ANE_H13_TQ_STRIDE;
+
+    if (AneRd32(tq, qOff + ANE_H13_TQ_PRTY_OFF) != ntasi_ane_h13_tq_prty(qid))
+        AneH13ResetTmTq(Dev);
+
+    for (uint32_t d = 0u; d < NTASI_ANE_H13_DART_COUNT; ++d) {
+        Dev->DartErr[d] = 0u;
+        Dev->DartErrAddr[d] = 0ULL;
+    }
+
+    uint32_t reqSize1 = ntasi_ane_h13_tq_req_size1(req->td_size);
+    uint32_t reqAddr1 = (uint32_t)(req->fifo_iova & 0xffffffffULL);
+    uint32_t reqNid1 = ntasi_ane_h13_tq_req_nid1(req->nid);
+
+    AneWr32(tq, qOff + ANE_H13_TQ_STATUS_OFF, 1u);
+    for (uint32_t bdx = 0u; bdx < NTASI_ANE_H13_BAR_COUNT; ++bdx)
+        AneWr32(tq, qOff + ANE_H13_TQ_BAR1_OFF + bdx * 4u, (uint32_t)(req->bar[bdx] & 0xffffffffULL));
+    AneWr32(tq, qOff + ANE_H13_TQ_REQ_SIZE1_OFF, reqSize1);
+    AneWr32(tq, qOff + ANE_H13_TQ_REQ_ADDR1_OFF, reqAddr1);
+    AneWr32(tq, qOff + ANE_H13_TQ_REQ_NID1_OFF, reqNid1);
+
+    AneWr32(tm, ANE_H13_TM_REQ_ADDR_OFF, reqAddr1);
+    AneWr32(tm, ANE_H13_TM_REQ_INFO_OFF, reqSize1 | (req->td_count & 0xffffu));
+    __dsb(_ARM64_BARRIER_SY);
+    AneWr32(tm, ANE_H13_TM_REQ_PUSH_OFF, ntasi_ane_h13_tm_req_push(qid));
+
+    BOOLEAN pollOk = AnePoll32(tm, ANE_H13_TM_STATUS_OFF, 1u, 1u, 1000u, 1000000ULL);
+    uint32_t commitInfo = AneRd32(tm, ANE_H13_TM_COMMIT_INFO_OFF);
+    (void)ntasi_ane_h13_committed_nid(commitInfo);
+
+    uint64_t lastTs = 0ULL;
+    uint32_t cnt1 = AneRd32(tm, ANE_H13_TM_IRQ_EVT1_CNT_OFF);
+    if (cnt1 > 64u)
+        cnt1 = 64u;
+    for (uint32_t e = 0u; e < cnt1; ++e) {
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_INFO_OFF);
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_UNK1_OFF);
+        uint32_t ts = AneRd32(tm, ANE_H13_TM_IRQ_EVT1_TIME_OFF);
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT1_UNK2_OFF);
+        if (ts != 0u)
+            lastTs = ts;
+    }
+
+    AneWr32(tm, ANE_H13_TM_UNK_IRQ_ACK_OFF, AneRd32(tm, ANE_H13_TM_UNK_IRQ_ACK_OFF) | 2u);
+
+    uint32_t cnt2 = AneRd32(tm, ANE_H13_TM_IRQ_EVT2_CNT_OFF);
+    if (cnt2 > 64u)
+        cnt2 = 64u;
+    for (uint32_t e = 0u; e < cnt2; ++e) {
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_INFO_OFF);
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_UNK1_OFF);
+        uint32_t ts = AneRd32(tm, ANE_H13_TM_IRQ_EVT2_TIME_OFF);
+        (void)AneRd32(tm, ANE_H13_TM_IRQ_EVT2_UNK2_OFF);
+        if (ts != 0u)
+            lastTs = ts;
+    }
+
+    AneWr32(tq, qOff + ANE_H13_TQ_STATUS_OFF, 0u);
+    AneH13DartCaptureErrors(Dev);
+
+    uint32_t dartAny = 0u;
+    for (uint32_t d = 0u; d < NTASI_ANE_H13_DART_COUNT; ++d) {
+        Out->DartErr[d] = Dev->DartErr[d];
+        dartAny |= Dev->DartErr[d];
+    }
+    Out->HwTimestamp = lastTs;
+    Out->Reserved = commitInfo;
+    Out->HostElapsedUs = AneNowUs() - t0;
+
+    if (!pollOk || dartAny != 0u) {
+        Out->EventState = 2u;
+        Out->FailStep = pollOk ? 221u : 220u;
+        Out->LastError = pollOk ? dartAny : (uint32_t)STATUS_IO_TIMEOUT;
+        Dev->FailStep = Out->FailStep;
+        Dev->LastError = Out->LastError;
+        Dev->ExecErrors++;
+        return STATUS_SUCCESS;
+    }
+
+    if (!reuseBuffers) {
+        uint8_t *outDst = (uint8_t *)(Out + 1);
+        uint32_t outOff = 0u;
+        for (uint32_t i = 0u; i < prog->SurfaceCount; ++i) {
+            const ANE_SURFACE_DESC *s = &prog->Surfaces[i];
+            if (s->Direction != ANE_DIR_OUTPUT)
+                continue;
+            ANE_DMA_BUF *buf = &prog->Regions[s->RegionIndex];
+            RtlCopyMemory(outDst + outOff, buf->Cpu, (SIZE_T)s->Size);
+            outOff += (uint32_t)s->Size;
+        }
+        Out->OutputBytes = outOff;
+        *OutWritten = sizeof(ANE_EXECUTE_OUT) + outOff;
+    }
+
+    Out->EventState = 1u;
+    Dev->ExecCount++;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -4633,27 +5094,29 @@ AneHwDispatch(
         break;
 
     case IOCTL_ANE_LOAD_PROGRAM:
-        if (AneProf(dev)->IsH13Direct) {
-            status = STATUS_NOT_SUPPORTED;
-        } else if (!InBuf || !OutBuf ||
+        if (!InBuf || !OutBuf ||
             InLen < sizeof(ANE_LOAD_PROGRAM_IN) ||
             OutLen < sizeof(ANE_LOAD_PROGRAM_OUT)) {
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
             ANE_LOAD_PROGRAM_OUT outRes;
-            status = AneLoadProgramLocked(dev, (const ANE_LOAD_PROGRAM_IN *)InBuf, InLen, &outRes);
+            if (AneProf(dev)->IsH13Direct)
+                status = AneH13LoadProgramLocked(dev, (const ANE_LOAD_PROGRAM_IN *)InBuf, InLen, &outRes);
+            else
+                status = AneLoadProgramLocked(dev, (const ANE_LOAD_PROGRAM_IN *)InBuf, InLen, &outRes);
             RtlCopyMemory(OutBuf, &outRes, sizeof(outRes));
             written = sizeof(outRes);
         }
         break;
 
     case IOCTL_ANE_EXECUTE:
-        if (AneProf(dev)->IsH13Direct) {
-            status = STATUS_NOT_SUPPORTED;
-        } else if (!InBuf || !OutBuf ||
+        if (!InBuf || !OutBuf ||
             InLen < sizeof(ANE_EXECUTE_IN) ||
             OutLen < sizeof(ANE_EXECUTE_OUT)) {
             status = STATUS_BUFFER_TOO_SMALL;
+        } else if (AneProf(dev)->IsH13Direct) {
+            status = AneH13ExecuteLocked(dev, (const ANE_EXECUTE_IN *)InBuf, InLen,
+                                         (ANE_EXECUTE_OUT *)OutBuf, OutLen, &written);
         } else {
             status = AneExecuteLocked(dev, (const ANE_EXECUTE_IN *)InBuf, InLen,
                                       (ANE_EXECUTE_OUT *)OutBuf, OutLen, &written);
@@ -4661,9 +5124,7 @@ AneHwDispatch(
         break;
 
     case IOCTL_ANE_UNLOAD_PROGRAM:
-        if (AneProf(dev)->IsH13Direct) {
-            status = STATUS_NOT_SUPPORTED;
-        } else if (!InBuf || InLen < sizeof(ANE_UNLOAD_PROGRAM_IN)) {
+        if (!InBuf || InLen < sizeof(ANE_UNLOAD_PROGRAM_IN)) {
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
             const ANE_UNLOAD_PROGRAM_IN *in = (const ANE_UNLOAD_PROGRAM_IN *)InBuf;
@@ -4749,7 +5210,10 @@ AneHwExecuteExisting(
     for (uint32_t i = 0; i < RepeatCount; ++i) {
         ANE_EXECUTE_OUT out;
         uint32_t written = 0u;
-        st = AneExecuteLocked(dev, &in, sizeof(in), &out, sizeof(out), &written);
+        if (AneProf(dev)->IsH13Direct)
+            st = AneH13ExecuteLocked(dev, &in, sizeof(in), &out, sizeof(out), &written);
+        else
+            st = AneExecuteLocked(dev, &in, sizeof(in), &out, sizeof(out), &written);
         if (!NT_SUCCESS(st) || out.EventState != 1u)
             break;
     }
@@ -5143,7 +5607,10 @@ AneDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             } else {
                 RtlCopyMemory(inCopy, buf, inLen);
                 ANE_LOAD_PROGRAM_OUT outRes;
-                status = AneLoadProgramLocked(dev, (const ANE_LOAD_PROGRAM_IN *)inCopy, inLen, &outRes);
+                if (AneProf(dev)->IsH13Direct)
+                    status = AneH13LoadProgramLocked(dev, (const ANE_LOAD_PROGRAM_IN *)inCopy, inLen, &outRes);
+                else
+                    status = AneLoadProgramLocked(dev, (const ANE_LOAD_PROGRAM_IN *)inCopy, inLen, &outRes);
                 ExFreePoolWithTag(inCopy, ANE_POOL_TAG);
                 RtlCopyMemory(buf, &outRes, sizeof(outRes));
                 info = sizeof(outRes);
@@ -5161,8 +5628,12 @@ AneDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             } else {
                 RtlCopyMemory(inCopy, buf, inLen);
                 uint32_t written = 0u;
-                status = AneExecuteLocked(dev, (const ANE_EXECUTE_IN *)inCopy, inLen,
-                                          (ANE_EXECUTE_OUT *)buf, outLen, &written);
+                if (AneProf(dev)->IsH13Direct)
+                    status = AneH13ExecuteLocked(dev, (const ANE_EXECUTE_IN *)inCopy, inLen,
+                                                 (ANE_EXECUTE_OUT *)buf, outLen, &written);
+                else
+                    status = AneExecuteLocked(dev, (const ANE_EXECUTE_IN *)inCopy, inLen,
+                                              (ANE_EXECUTE_OUT *)buf, outLen, &written);
                 ExFreePoolWithTag(inCopy, ANE_POOL_TAG);
                 info = written;
             }

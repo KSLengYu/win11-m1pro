@@ -1358,6 +1358,34 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             return true;
         }
     }
+    if (ctx->regs[0] == HV_GPU_TLBI_CTL_MAGIC) {
+        u64 op = ctx->regs[1];
+        u64 arg = ctx->regs[2];
+        if (op <= HV_GPU_TLBI_OP_ALL_OS) {
+            u64 hcr = mrs(HCR_EL2);
+            hv_write_hcr(hcr & ~(HCR_VM | HCR_DC));
+            sysop("isb");
+            sysop("dsb sy");
+            if (op == HV_GPU_TLBI_OP_ASIDE1OS || op == HV_GPU_TLBI_OP_BOTH ||
+                op == HV_GPU_TLBI_OP_ALL_OS)
+                __asm__ volatile("sys #0, c8, c1, #2, %0" : : "r"(arg) : "memory");
+            if (op == HV_GPU_TLBI_OP_VMALLE1OS || op == HV_GPU_TLBI_OP_BOTH ||
+                op == HV_GPU_TLBI_OP_ALL_OS)
+                __asm__ volatile("sys #0, c8, c1, #0" : : : "memory");
+            if (op == HV_GPU_TLBI_OP_ALLE1OS || op == HV_GPU_TLBI_OP_ALL_OS)
+                __asm__ volatile("sys #4, c8, c1, #4" : : : "memory");
+            sysop("dsb sy");
+            sysop("isb");
+            hv_write_hcr(hcr);
+            sysop("isb");
+            ctx->regs[0] = HV_GPU_TLBI_CTL_ACK;
+            ctx->regs[1] = 0;
+        } else {
+            ctx->regs[0] = HV_GPU_TLBI_CTL_ACK;
+            ctx->regs[1] = 1;
+        }
+        return true;
+    }
     if (ctx->regs[0] == HV_CSM_CTL_MAGIC) {
         if (ctx->regs[1] == HV_CSM_CTL_OP_QUERY) {
             u64 cpus = 1, xfer_base = 0;

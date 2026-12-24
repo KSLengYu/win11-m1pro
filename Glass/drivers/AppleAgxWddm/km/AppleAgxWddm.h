@@ -4439,6 +4439,8 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG LegacyTlbiZeroMatchFallbacks;
     volatile LONG FlushTlbTargetCalls;
     volatile LONG FlushTlbAllCalls;
+    volatile LONG GpuTlbiHvcOkCount;
+    volatile LONG GpuTlbiHvcFailCount;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u

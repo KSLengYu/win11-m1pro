@@ -226,12 +226,32 @@ static void test_adt_query_ane_h13(void)
     check(topo.PmgrPowerAddrs[2] == UINT64_C(0x28e080030), "dart-ane0 gate third");
 }
 
+static void test_tq_tm_helpers(void)
+{
+    check(ntasi_ane_h13_tq_prty(0u) == 1u, "qid 0 prty");
+    check(ntasi_ane_h13_tq_prty(4u) == 5u, "qid 4 prty");
+    check(ntasi_ane_h13_tq_prty(6u) == 0x1eu, "qid 6 prty");
+    check(ntasi_ane_h13_tq_prty(7u) == 0x1fu, "qid 7 prty");
+    check(ntasi_ane_h13_tq_prty(8u) == 0u, "qid 8 out of range prty");
+
+    check(ntasi_ane_h13_tq_req_size1(0x274u) == 0x009c0000u, "req_size1 for 0x274");
+    check(ntasi_ane_h13_tq_req_size1(0x400u) == 0x00ff0000u, "req_size1 for 0x400");
+    check(ntasi_ane_h13_tq_req_nid1(0x40u) == 0x4001u, "req_nid1 for 0x40");
+    check(ntasi_ane_h13_tq_req_nid1(0x140u) == 0x4001u, "req_nid1 masks to 8 bits");
+    check(ntasi_ane_h13_tm_req_push(4u) == 0x405u, "tm_req_push for qid 4");
+    check(ntasi_ane_h13_tm_req_push(7u) == 0x71fu, "tm_req_push for qid 7");
+    check(ntasi_ane_h13_tm_req_push(8u) == 0u, "tm_req_push out of range");
+    check(ntasi_ane_h13_committed_nid(0x00401234u) == 0x40u, "committed_nid extracts [23:16]");
+    check(ntasi_ane_h13_committed_nid(0xff600000u) == 0x60u, "committed_nid masks top byte");
+}
+
 int main(void)
 {
     test_constants_and_tables();
     test_alignment_and_iova();
     test_request_and_dart_validation();
     test_adt_query_ane_h13();
+    test_tq_tm_helpers();
     printf("AppleAneH13Core: T6000 H13 ANE contract passed\n");
     return 0;
 }

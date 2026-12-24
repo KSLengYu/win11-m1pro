@@ -374,6 +374,21 @@ void hv_standby_pacing_exit(u32 client);
 #define HV_CSM_CTL_PREP_WANT_TSO   BIT(0)
 #define HV_CSM_CTL_PREP_DISARM_NV2 BIT(1)
 
+/*
+ * Vendor HVC for bare-metal (HCR_EL2.VM=0) outer-shareable GPU UAT TLB
+ * invalidation. Under Aura, EL1 runs with HCR_EL2.VM=1 (Stage-2 active),
+ * so EL1 TLBI ASIDE1OS/VMALLE1OS carry VM=1 and are ignored by Apple G13S
+ * bare-metal UAT. x1 = op, x2 = (asid & 0xffff) << 48.
+ * Returns x0 = HV_GPU_TLBI_CTL_ACK, x1 = 0 on success (1 on invalid op).
+ */
+#define HV_GPU_TLBI_CTL_MAGIC      0x4155524147544C42ULL /* "AURAGTLB" */
+#define HV_GPU_TLBI_CTL_ACK        0x4155524147544C4FULL /* "AURAGTLO" */
+#define HV_GPU_TLBI_OP_VMALLE1OS   0ULL
+#define HV_GPU_TLBI_OP_ASIDE1OS    1ULL
+#define HV_GPU_TLBI_OP_ALLE1OS     2ULL
+#define HV_GPU_TLBI_OP_BOTH        3ULL /* ASIDE1OS + VMALLE1OS */
+#define HV_GPU_TLBI_OP_ALL_OS      4ULL /* ASIDE1OS + VMALLE1OS + ALLE1OS */
+
 u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out);
 bool hv_csm_set_tso(bool enable, u64 *caps_out);
 bool hv_csm_prepare(u64 flags, u64 *caps_out);

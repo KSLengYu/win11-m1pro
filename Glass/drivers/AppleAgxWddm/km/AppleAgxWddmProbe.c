@@ -1168,6 +1168,8 @@ VOID AgxwWriteVaInterlockDiagnostics(
     AGXW_VA_DIAG_DWORD(L"AgxwTlbiVmalleOsTicks", TlbiProbeVmalleOsTicks);
     AGXW_VA_DIAG_DWORD(L"AgxwUatTlbiAsidCount", UatTlbiAsidCount);
     AGXW_VA_DIAG_DWORD(L"AgxwUatTlbiVmalleCount", UatTlbiVmalleCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwGpuTlbiHvcOkCount", GpuTlbiHvcOkCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwGpuTlbiHvcFailCount", GpuTlbiHvcFailCount);
     AGXW_VA_DIAG_DWORD(L"AgxwLegacyTlbiCalls", LegacyTlbiCalls);
     AGXW_VA_DIAG_DWORD(L"AgxwLegacyTlbiMatchedVms", LegacyTlbiMatchedVms);
     AGXW_VA_DIAG_DWORD(L"AgxwLegacyTlbiZeroFallbacks", LegacyTlbiZeroMatchFallbacks);

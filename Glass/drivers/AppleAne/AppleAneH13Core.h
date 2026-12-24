@@ -85,4 +85,19 @@ uint64_t ntasi_ane_h13_fifo_pool_size(void);
 /* Update the 8-bit NID field in TD header word 0 (matching aura/fw/ane.py set_nid). */
 uint32_t ntasi_ane_h13_td_set_nid(uint32_t hdr0, uint32_t nid);
 
+/* TaskQueue priority register value for qid 0..7 (0 if out of range). */
+uint32_t ntasi_ane_h13_tq_prty(uint32_t qid);
+
+/* TaskQueue REQ_SIZE1 register encoding from TD byte size (aura/hw/ane.py:139). */
+uint32_t ntasi_ane_h13_tq_req_size1(uint32_t td_size);
+
+/* TaskQueue REQ_NID1 register encoding from NID (aura/hw/ane.py:141). */
+uint32_t ntasi_ane_h13_tq_req_nid1(uint32_t nid);
+
+/* TaskManager REQ_PUSH register encoding for qid 0..7 (aura/hw/ane.py:152). */
+uint32_t ntasi_ane_h13_tm_req_push(uint32_t qid);
+
+/* Extract committed NID from TM COMMIT_INFO register (aura/hw/ane.py:171). */
+uint32_t ntasi_ane_h13_committed_nid(uint32_t commit_info);
+
 #endif /* NTASI_APPLE_ANE_H13_CORE_H */

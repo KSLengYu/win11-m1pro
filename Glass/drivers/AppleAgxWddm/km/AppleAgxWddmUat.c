@@ -14,6 +14,10 @@
 #define AGXW_ARM64_TLBI_ASIDE1OS  ARM64_SYSINSTR(1, 0, 8, 1, 2)
 #define AGXW_ARM64_TLBI_ASIDE1IS  ARM64_SYSINSTR(1, 0, 8, 3, 2)
 #define AGXW_UAT_CNTVCT_EL0       ARM64_SYSREG(3, 3, 14, 0, 2)
+#define AGXW_HV_GPU_TLBI_CTL_MAGIC 0x4155524147544C42ULL /* "AURAGTLB" */
+#define AGXW_HV_GPU_TLBI_CTL_ACK   0x4155524147544C4FULL /* "AURAGTLO" */
+#define AGXW_HV_GPU_TLBI_OP_VMALLE1OS 0ULL
+#define AGXW_HV_GPU_TLBI_OP_BOTH      3ULL
 #define AGXW_KERNEL_UAT_JOURNAL_TAG 'JKWA'
 #define AGXW_USER_UAT_STATE_TAG 'SUWA'
 #define AGXW_USER_UAT_JOURNAL_TAG 'JUWA'
@@ -552,6 +556,32 @@ static VOID AgxwProbeTlbiLatencyOnce(PAGXW_ADAPTER Adapter)
 #endif
 }
 
+static BOOLEAN AgxwT6000El2GpuTlbi(PAGXW_ADAPTER Adapter, uint64_t Op, uint64_t Arg)
+{
+#if defined(_M_ARM64) && defined(__clang__) && defined(_KERNEL_MODE)
+    register uint64_t x0 __asm__("x0") = AGXW_HV_GPU_TLBI_CTL_MAGIC;
+    register uint64_t x1 __asm__("x1") = Op;
+    register uint64_t x2 __asm__("x2") = Arg;
+    __asm__ __volatile__("hvc #0"
+                         : "+r"(x0), "+r"(x1)
+                         : "r"(x2)
+                         : "x3", "memory");
+    if (x0 == AGXW_HV_GPU_TLBI_CTL_ACK && x1 == 0u) {
+        if (Adapter != NULL)
+            (VOID)InterlockedIncrement(&Adapter->GpuTlbiHvcOkCount);
+        return TRUE;
+    }
+    if (Adapter != NULL)
+        (VOID)InterlockedIncrement(&Adapter->GpuTlbiHvcFailCount);
+    return FALSE;
+#else
+    AGXW_UNUSED(Adapter);
+    AGXW_UNUSED(Op);
+    AGXW_UNUSED(Arg);
+    return FALSE;
+#endif
+}
+
 static VOID AgxwUatTlbiAsid(void *Context, uint32_t VmId)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
@@ -564,11 +594,16 @@ static VOID AgxwUatTlbiAsid(void *Context, uint32_t VmId)
      * before any later translation-dependent work. The old post-only DSB
      * allowed the invalidation to overtake the descriptor write. */
     __dsb(_ARM64_BARRIER_SY);
-    AgxwUatTlbiAsidInstruction(VmId);
     if (adapter != NULL &&
         AgxwHardwareProfile(adapter)->id == AGXW_PROFILE_T6000_G13) {
-        (VOID)__sys(AGXW_ARM64_TLBI_VMALLE1OS, 0);
+        if (!AgxwT6000El2GpuTlbi(adapter, AGXW_HV_GPU_TLBI_OP_BOTH,
+                                 ((uint64_t)(VmId & 0xffu)) << 48)) {
+            AgxwUatTlbiAsidInstruction(VmId);
+            (VOID)__sys(AGXW_ARM64_TLBI_VMALLE1OS, 0);
+        }
         (VOID)InterlockedIncrement(&adapter->UatTlbiVmalleCount);
+    } else {
+        AgxwUatTlbiAsidInstruction(VmId);
     }
     __dsb(_ARM64_BARRIER_SY);
     __isb(_ARM64_BARRIER_SY);
@@ -1098,13 +1133,21 @@ static VOID AgxwUserUatSync(void *Context)
     /* One process-root mutation may feed many ASIDs. Batch the architectural
      * ordering sequence instead of paying a full DSB/ISB pair per alias. */
     __dsb(_ARM64_BARRIER_SY);
-    for (vm_id = 1u; vm_id < AGXW_VM_CONTEXT_COUNT; vm_id++) {
-        if ((asid_mask & (UINT64_C(1) << vm_id)) != 0u)
-            AgxwUatTlbiAsidInstruction(vm_id);
-    }
     if (AgxwHardwareProfile(state->Adapter)->id == AGXW_PROFILE_T6000_G13) {
-        (VOID)__sys(AGXW_ARM64_TLBI_VMALLE1OS, 0);
+        if (!AgxwT6000El2GpuTlbi(state->Adapter,
+                                 AGXW_HV_GPU_TLBI_OP_VMALLE1OS, 0ULL)) {
+            for (vm_id = 1u; vm_id < AGXW_VM_CONTEXT_COUNT; vm_id++) {
+                if ((asid_mask & (UINT64_C(1) << vm_id)) != 0u)
+                    AgxwUatTlbiAsidInstruction(vm_id);
+            }
+            (VOID)__sys(AGXW_ARM64_TLBI_VMALLE1OS, 0);
+        }
         (VOID)InterlockedIncrement(&state->Adapter->UatTlbiVmalleCount);
+    } else {
+        for (vm_id = 1u; vm_id < AGXW_VM_CONTEXT_COUNT; vm_id++) {
+            if ((asid_mask & (UINT64_C(1) << vm_id)) != 0u)
+                AgxwUatTlbiAsidInstruction(vm_id);
+        }
     }
     __dsb(_ARM64_BARRIER_SY);
     __isb(_ARM64_BARRIER_SY);

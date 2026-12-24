@@ -98,3 +98,36 @@ uint32_t ntasi_ane_h13_td_set_nid(uint32_t hdr0, uint32_t nid)
 {
     return (hdr0 & UINT32_C(0x0f00ffff)) | ((nid & 0xffu) << 16);
 }
+
+uint32_t ntasi_ane_h13_tq_prty(uint32_t qid)
+{
+    static const uint32_t k_prty[NTASI_ANE_H13_MAX_QID] = {
+        1u, 2u, 3u, 4u, 5u, 6u, 0x1eu, 0x1fu
+    };
+
+    if (qid >= NTASI_ANE_H13_MAX_QID)
+        return 0u;
+    return k_prty[qid];
+}
+
+uint32_t ntasi_ane_h13_tq_req_size1(uint32_t td_size)
+{
+    return ((td_size << 14) + UINT32_C(0x01ff0000)) & UINT32_C(0x01ff0000);
+}
+
+uint32_t ntasi_ane_h13_tq_req_nid1(uint32_t nid)
+{
+    return ((nid & 0xffu) << 8) | 1u;
+}
+
+uint32_t ntasi_ane_h13_tm_req_push(uint32_t qid)
+{
+    if (qid >= NTASI_ANE_H13_MAX_QID)
+        return 0u;
+    return ntasi_ane_h13_tq_prty(qid) | ((qid & 7u) << 8);
+}
+
+uint32_t ntasi_ane_h13_committed_nid(uint32_t commit_info)
+{
+    return (commit_info >> 16) & 0xffu;
+}

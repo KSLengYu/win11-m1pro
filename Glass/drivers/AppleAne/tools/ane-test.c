@@ -1210,6 +1210,124 @@ static int run_fixture_suite(ANE_CHANNEL *ch, const char *fixtureDir, uint32_t r
     return rc;
 }
 
+static int run_h13_selftest(ANE_CHANNEL *ch, int doExec)
+{
+    HANDLE heap = GetProcessHeap();
+    const uint32_t textBytes = 0x4000u;
+    const uint32_t kernBytes = 0x4000u;
+    const uint32_t outBytes  = 0x4000u;
+    const uint32_t inBytes   = 0x4000u;
+    const uint32_t payloadBytes = textBytes + kernBytes;
+    const uint32_t reqBytes = (uint32_t)sizeof(ANE_LOAD_PROGRAM_IN) + payloadBytes;
+
+    uint8_t *reqBuf = (uint8_t *)HeapAlloc(heap, HEAP_ZERO_MEMORY, reqBytes);
+    if (!reqBuf) return 3;
+
+    ANE_LOAD_PROGRAM_IN *hdr = (ANE_LOAD_PROGRAM_IN *)reqBuf;
+    hdr->RegionCount = 4u;
+    hdr->SurfaceCount = 2u;
+    hdr->TextRegionIdx = 0u;
+    hdr->KernelRegionIdx = 1u;
+    hdr->TextSecOffset = 0u;
+    hdr->TextSecSize = 0x274u;
+    hdr->KernelSecOffset = 0u;
+    hdr->KernelSecSize = kernBytes;
+    hdr->PayloadBytes = payloadBytes;
+    hdr->CustomBarReserved = (1u << 16) | 0x274u; /* td_count=1, td_size=0x274 */
+
+    hdr->Regions[0].Kind = ANE_REGION_TEXT;    hdr->Regions[0].Writable = 0u; hdr->Regions[0].Size = textBytes; hdr->Regions[0].FileOffset = 0u;         hdr->Regions[0].FileSize = textBytes;
+    hdr->Regions[1].Kind = ANE_REGION_KERNEL;  hdr->Regions[1].Writable = 0u; hdr->Regions[1].Size = kernBytes; hdr->Regions[1].FileOffset = textBytes;  hdr->Regions[1].FileSize = kernBytes;
+    hdr->Regions[2].Kind = ANE_REGION_SURFACE; hdr->Regions[2].Writable = 1u; hdr->Regions[2].Size = outBytes;
+    hdr->Regions[3].Kind = ANE_REGION_SURFACE; hdr->Regions[3].Writable = 1u; hdr->Regions[3].Size = inBytes;
+
+    hdr->Surfaces[0].BufferIndex = 4u; hdr->Surfaces[0].Direction = ANE_DIR_OUTPUT; hdr->Surfaces[0].RegionIndex = 2u; hdr->Surfaces[0].Size = outBytes;
+    hdr->Surfaces[1].BufferIndex = 5u; hdr->Surfaces[1].Direction = ANE_DIR_INPUT;  hdr->Surfaces[1].RegionIndex = 3u; hdr->Surfaces[1].Size = inBytes;
+
+    ANE_LOAD_PROGRAM_OUT loadOut;
+    mem_zero(&loadOut, sizeof(loadOut));
+    DWORD br = 0;
+    BOOL ok = ane_ioctl(ch, IOCTL_ANE_LOAD_PROGRAM, reqBuf, reqBytes, &loadOut, sizeof(loadOut), &br);
+    HeapFree(heap, 0, reqBuf);
+    out_str("H13_LOAD: ok="); out_u64(ok ? 1 : 0);
+    out_str(" handle="); out_u64(loadOut.ProgramHandle);
+    out_str(" nid="); out_u64(loadOut.FwProgramId);
+    out_str(" qid="); out_u64(loadOut.FwProcessId);
+    out_str(" load_us="); out_u64(loadOut.LoadElapsedUs);
+    out_str(" fail_step="); out_u64(loadOut.FailStep);
+    out_str(" err=0x"); out_hex(loadOut.LastError, 8);
+    out_str("\r\n");
+    if (!ok || loadOut.ProgramHandle == 0u) return 2;
+
+    ANE_CAPS_OUT caps;
+    mem_zero(&caps, sizeof(caps));
+    br = 0;
+    (void)ane_ioctl(ch, IOCTL_ANE_GET_CAPS, NULL, 0, &caps, sizeof(caps), &br);
+    out_str("H13_CAPS_LOADED: active="); out_u64(caps.ActivePrograms);
+    out_str(" dart_err=0x"); out_hex(caps.DartErr[0] | caps.DartErr[1] | caps.DartErr[2], 1);
+    out_str("\r\n");
+    int rc = (caps.ActivePrograms == 1u && (caps.DartErr[0] | caps.DartErr[1] | caps.DartErr[2]) == 0u) ? 0 : 3;
+
+    if (doExec && rc == 0) {
+        uint32_t execInSz = (uint32_t)sizeof(ANE_EXECUTE_IN) + inBytes;
+        uint32_t execOutSz = (uint32_t)sizeof(ANE_EXECUTE_OUT) + outBytes;
+        uint8_t *execInBuf = (uint8_t *)HeapAlloc(heap, HEAP_ZERO_MEMORY, execInSz);
+        uint8_t *execOutBuf = (uint8_t *)HeapAlloc(heap, HEAP_ZERO_MEMORY, execOutSz);
+        if (!execInBuf || !execOutBuf) {
+            if (execInBuf) HeapFree(heap, 0, execInBuf);
+            if (execOutBuf) HeapFree(heap, 0, execOutBuf);
+            return 4;
+        }
+        ANE_EXECUTE_IN *ein = (ANE_EXECUTE_IN *)execInBuf;
+        ein->ProgramHandle = loadOut.ProgramHandle;
+        ein->ProcedureId = 4u;
+        ein->PoisonOutput = 1u;
+        ein->InputBytes = inBytes;
+        br = 0;
+        BOOL eok = ane_ioctl(ch, IOCTL_ANE_EXECUTE, execInBuf, execInSz, execOutBuf, execOutSz, &br);
+        ANE_EXECUTE_OUT *eout = (ANE_EXECUTE_OUT *)execOutBuf;
+        out_str("H13_EXEC: ok="); out_u64(eok ? 1 : 0);
+        out_str(" state="); out_u64(eout->EventState);
+        out_str(" fail_step="); out_u64(eout->FailStep);
+        out_str(" err=0x"); out_hex(eout->LastError, 8);
+        out_str(" host_us="); out_u64(eout->HostElapsedUs);
+        out_str(" hw_ts=0x"); out_hex(eout->HwTimestamp, 8);
+        out_str(" commit=0x"); out_hex(eout->Reserved, 8);
+        out_str(" out_bytes="); out_u64(eout->OutputBytes);
+        out_str(" dart_err=[0x"); out_hex(eout->DartErr[0], 1);
+        out_str(",0x"); out_hex(eout->DartErr[1], 1);
+        out_str(",0x"); out_hex(eout->DartErr[2], 1);
+        out_str("]\r\n");
+        HeapFree(heap, 0, execInBuf);
+        HeapFree(heap, 0, execOutBuf);
+    }
+
+    ANE_UNLOAD_PROGRAM_IN uin = { loadOut.ProgramHandle };
+    br = 0;
+    BOOL uok = ane_ioctl(ch, IOCTL_ANE_UNLOAD_PROGRAM, &uin, sizeof(uin), NULL, 0, &br);
+    mem_zero(&caps, sizeof(caps));
+    br = 0;
+    (void)ane_ioctl(ch, IOCTL_ANE_GET_CAPS, NULL, 0, &caps, sizeof(caps), &br);
+    out_str("H13_UNLOAD: ok="); out_u64(uok ? 1 : 0);
+    out_str(" active="); out_u64(caps.ActivePrograms);
+    out_str(" dart_err=0x"); out_hex(caps.DartErr[0] | caps.DartErr[1] | caps.DartErr[2], 1);
+    out_str("\r\n");
+    if (!uok || caps.ActivePrograms != 0u) rc = 5;
+
+    mem_zero(&caps, sizeof(caps));
+    br = 0;
+    BOOL pcok = ane_ioctl(ch, IOCTL_ANE_POWER_CYCLE, NULL, 0, &caps, sizeof(caps), &br);
+    out_str("H13_POST_CYCLE: ok="); out_u64(pcok ? 1 : 0);
+    out_str(" stage="); out_u64(caps.Stage);
+    out_str(" cold_boots="); out_u64(caps.ColdBoots);
+    out_str(" dart_err=0x"); out_hex(caps.DartErr[0] | caps.DartErr[1] | caps.DartErr[2], 1);
+    out_str("\r\n");
+    if (!pcok || caps.Stage != ANE_STAGE_READY ||
+        (caps.DartErr[0] | caps.DartErr[1] | caps.DartErr[2]) != 0u) {
+        rc = 6;
+    }
+    return rc;
+}
+
 void mainCRTStartup(void)
 {
     const char *cmd = GetCommandLineA();
@@ -1219,6 +1337,8 @@ void mainCRTStartup(void)
 
     int diag = str_contains(cmd, "--diag");
     int npuOnly = str_contains(cmd, "--npu-only");
+    int h13LoadTest = str_contains(cmd, "--h13-load-test");
+    int h13ExecTest = str_contains(cmd, "--h13-exec-test");
     uint32_t burnMs = parse_u32_after(cmd, "--burn");
     char fixtureDir[512];
     int hasFixture = parse_str_after(cmd, "--fixture-dir", fixtureDir, sizeof(fixtureDir));
@@ -1265,6 +1385,12 @@ void mainCRTStartup(void)
         out_str("ERR: ANE not ready\r\n");
         ane_channel_close(&ch);
         ExitProcess(3);
+    }
+
+    if (h13LoadTest || h13ExecTest) {
+        int rc = run_h13_selftest(&ch, h13ExecTest);
+        ane_channel_close(&ch);
+        ExitProcess((UINT)rc);
     }
 
     if (!hasFixture) {

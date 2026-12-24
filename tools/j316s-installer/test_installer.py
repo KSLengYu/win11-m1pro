@@ -57,6 +57,11 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertIn("AppleSmcBattery", tiers["boot-critical"])
         self.assertIn("AppleTypeC", tiers["peripherals"])
         self.assertIn("AppleDisplayExt", tiers["peripherals"])
+        self.assertIn("AppleAne", tiers["peripherals"])
+        self.assertIn("AppleIsp", tiers["peripherals"])
+        self.assertEqual(self.manifest["stage2_flags"], ["--touchid", "--winsleep"])
+        self.assertEqual(self.manifest["expected_versions"]["AppleIsp"], "0.3.20.0")
+        self.assertEqual(self.manifest["expected_versions"]["AppleAne"], "0.2.9.0")
 
     def test_partition_plan_valid(self):
         plan, errs = MOD.compute_partition_plan(_mock_disk(200, 80, 100), self.manifest, "MacBookPro18,1")
@@ -120,7 +125,49 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertIn("NtasiSdHostDartMode", ps1)
         self.assertIn("MicGainShift", ps1)
         self.assertIn("EnableBrightnessV1", ps1)
+        self.assertIn("SenseUseRxb", ps1)
         self.assertIn("AppleSmcBattery", ps1)
+        self.assertIn("InstallRootPdos", ps1)
+        self.assertIn("isp_1921_01XX.dat", ps1)
+
+    def _passing_snapshot(self):
+        return {
+            "testsigning": True,
+            "non_ok_devices": [],
+            "drivers": dict(self.manifest["expected_versions"]),
+            "registry": {
+                f"{r['path']}\\{r['name']}": r["value"]
+                for r in self.manifest["registry_settings"]
+            },
+            "calibration_files": {},
+            "mesa_state_exists": True,
+        }
+
+    def test_audit_windows_pass(self):
+        res = MOD.audit_windows_snapshot(self._passing_snapshot(), self.manifest)
+        self.assertTrue(res["ok"], res["errors"])
+        self.assertTrue(any("isp_1921_01XX.dat" in n for n in res["notes"]))
+
+    def test_audit_windows_version_mismatch(self):
+        snap = self._passing_snapshot()
+        snap["drivers"]["AppleIsp"] = "0.3.19.0"
+        res = MOD.audit_windows_snapshot(snap, self.manifest)
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("AppleIsp" in e for e in res["errors"]))
+
+    def test_audit_windows_non_ok_device(self):
+        snap = self._passing_snapshot()
+        snap["non_ok_devices"] = [{"instance_id": "ROOT\\CAMERA\\0000", "status": "Error"}]
+        res = MOD.audit_windows_snapshot(snap, self.manifest)
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("ROOT\\CAMERA\\0000" in e for e in res["errors"]))
+
+    def test_audit_windows_registry_mismatch(self):
+        snap = self._passing_snapshot()
+        snap["registry"]["HKLM:\\SYSTEM\\CurrentControlSet\\Services\\AppleSdHost\\Parameters\\NtasiSdHostDartMode"] = 0
+        res = MOD.audit_windows_snapshot(snap, self.manifest)
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("NtasiSdHostDartMode" in e for e in res["errors"]))
 
 
 if __name__ == "__main__":

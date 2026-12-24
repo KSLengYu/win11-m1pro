@@ -365,6 +365,9 @@ NTSTATUS AppleIspDirectSurfaceCreate(_Inout_ struct _NTASI_ISP_DEVICE *Device,
 VOID AppleIspDirectSurfaceDestroy(_Inout_ struct _NTASI_ISP_DEVICE *Device,
                                   _Inout_ struct _NTASI_ISP_SURFACE *Surface);
 
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDirectFreeReleasedShared(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
 PUCHAR AppleIspDirectRingSlot(_In_ struct _NTASI_ISP_DEVICE *Device,
                               _In_ const struct ntasi_isp_channel *Chan,
                               _In_ ULONG Slot);

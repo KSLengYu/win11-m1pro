@@ -521,6 +521,87 @@ VOID AppleIspDirectSurfaceDestroy(_Inout_ PNTASI_ISP_DEVICE Device,
     RtlZeroMemory(Surface, sizeof(*Surface));
 }
 
+VOID AppleIspDirectFreeReleasedShared(_Inout_ PNTASI_ISP_DEVICE Device)
+{
+    APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
+    const NTASI_ISP_DIRECT_BACKEND *b = Device->Backend;
+    ULONG totalFreed = 0u;
+
+    PAGED_CODE();
+
+    if (!b || s->SharedReleasedCount == 0u)
+        return;
+
+    (VOID)KeWaitForSingleObject(&Device->CommandLock, Executive, KernelMode, FALSE, NULL);
+
+    for (;;) {
+        NTASI_ISP_SURFACE freeSurf[16];
+        APPLE_ISP_CHUNK_LIST freeChunks[16];
+        ULONG n = 0u;
+        KIRQL irql;
+
+        RtlZeroMemory(freeSurf, sizeof(freeSurf));
+        RtlZeroMemory(freeChunks, sizeof(freeChunks));
+
+        KeAcquireSpinLock(&s->PeerSurfLock, &irql);
+        ULONG dst = 0u;
+        ULONG newReleased = 0u;
+        for (ULONG i = 0u; i < Device->SharedSurfaceCount; ++i) {
+            BOOLEAN keep = TRUE;
+            if (n < RTL_NUMBER_OF(freeSurf) &&
+                s->SharedReleased[i] &&
+                s->SharedAneRef[i] == 0u &&
+                Device->SharedSurface[i].Iova != s->LogIova &&
+                Device->SharedSurface[i].Iova != s->BtIova) {
+                freeSurf[n] = Device->SharedSurface[i];
+                freeChunks[n] = s->SharedChunks[i];
+                n++;
+                keep = FALSE;
+            }
+            if (keep) {
+                if (dst != i) {
+                    Device->SharedSurface[dst] = Device->SharedSurface[i];
+                    s->SharedChunks[dst] = s->SharedChunks[i];
+                    s->SharedId[dst] = s->SharedId[i];
+                    s->SharedAneRef[dst] = s->SharedAneRef[i];
+                    s->SharedReleased[dst] = s->SharedReleased[i];
+                }
+                if (s->SharedReleased[dst])
+                    newReleased++;
+                dst++;
+            }
+        }
+        Device->SharedSurfaceCount = dst;
+        s->SharedReleasedCount = newReleased;
+        KeReleaseSpinLock(&s->PeerSurfLock, irql);
+
+        if (n == 0u)
+            break;
+
+        BOOLEAN prevActive = s->DartActive;
+        s->DartActive = FALSE;
+        for (ULONG k = 0u; k < n; ++k) {
+            AppleIspDirectSurfaceDestroy(Device, &freeSurf[k]);
+            AppleIspDirectFreeChunkList(&freeChunks[k]);
+        }
+        __dsb(_ARM64_BARRIER_SY);
+        s->DartActive = prevActive;
+        if (prevActive && b->DartFlushSid0)
+            b->DartFlushSid0(s);
+        totalFreed += n;
+    }
+
+    (VOID)KeReleaseMutex(&Device->CommandLock, FALSE);
+
+    if (totalFreed > 0u) {
+        AppleIspDirectLogStr(s, "SM_FREE n=0x");
+        AppleIspDirectLogHex(s, totalFreed);
+        AppleIspDirectLogStr(s, " rem=0x");
+        AppleIspDirectLogHex(s, Device->SharedSurfaceCount);
+        AppleIspDirectLogStr(s, "\n");
+    }
+}
+
 /* ----------------------------------------------------- Mailbox & IPC Engine */
 
 static __forceinline ULONGLONG DirectFwIova(_In_ const NTASI_ISP_DIRECT_BACKEND *B,
@@ -1293,8 +1374,11 @@ VOID AppleIspDirectStreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
         KeAcquireSpinLock(&Device->StateLock, &irql);
         out = DirectCountSubmittedLocked(Device);
         KeReleaseSpinLock(&Device->StateLock, irql);
-        if (out == 0u)
+        if (out == 0u) {
+            AppleIspDirectServiceChannels(Device);
+            AppleIspDirectFreeReleasedShared(Device);
             return;
+        }
         AppleIspDelayMs(1);
     }
 

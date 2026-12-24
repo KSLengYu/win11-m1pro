@@ -232,7 +232,8 @@ def render_postboot_ps1(manifest: Dict[str, Any]) -> str:
         "param(",
         "    [Parameter(Mandatory = $true)]",
         "    [string]$DriverRoot,",
-        "    [switch]$IncludeOptional",
+        "    [switch]$IncludeOptional,",
+        "    [switch]$InstallRootPdos",
         ")",
         "",
         "Set-StrictMode -Version Latest",
@@ -290,6 +291,22 @@ def render_postboot_ps1(manifest: Dict[str, Any]) -> str:
         lines.append(f"if (-not (Test-Path -LiteralPath '{path}')) {{ New-Item -Path '{path}' -Force | Out-Null }}")
         lines.append(f"New-ItemProperty -Path '{path}' -Name '{name}' -PropertyType {rtype} -Value {val} -Force | Out-Null")
     lines.append("")
+    lines.append("Write-Host '=== Optional Root PDOs ==='")
+    lines.append("if ($InstallRootPdos) {")
+    lines.append("    $cam = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'ROOT\\CAMERA*' -or $_.InstanceId -like 'ROOT\\AURORA_ISP*' }")
+    lines.append("    if (-not $cam) {")
+    lines.append("        $ispCap = Get-ChildItem -LiteralPath $DriverRoot -Filter 'isp-capture.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1")
+    lines.append("        $ispInf = Get-ChildItem -LiteralPath $DriverRoot -Filter 'AppleIsp.inf' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1")
+    lines.append("        if ($ispCap -and $ispInf) {")
+    lines.append("            & $ispCap.FullName --install-root $ispInf.FullName")
+    lines.append("        } else {")
+    lines.append("            Write-Warning 'isp-capture.exe or AppleIsp.inf not found under DriverRoot'")
+    lines.append("        }")
+    lines.append("    }")
+    lines.append("}")
+    lines.append("")
+
+    cal_files = manifest.get("optional_calibration_files", [])
     lines.extend([
         "Write-Host '=== Post-Install Health Check ==='",
         "$bad = Get-PnpDevice -PresentOnly | Where-Object { $_.Status -ne 'OK' }",
@@ -298,9 +315,120 @@ def render_postboot_ps1(manifest: Dict[str, Any]) -> str:
         "} else {",
         "    Write-Host 'OK: All present PnP devices report Status=OK.'",
         "}",
-        "",
+        "Write-Host '=== Installed Driver Versions ==='",
+        "Get-PnpDevice -PresentOnly | ForEach-Object {",
+        "    $svc = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue).Data",
+        "    $ver = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data",
+        "    if ($svc -like 'Apple*') { [PSCustomObject]@{ Service=$svc; Version=$ver; Status=$_.Status; InstanceId=$_.InstanceId } }",
+        "} | Sort-Object Service | Format-Table -AutoSize",
     ])
+    if cal_files:
+        lines.append("Write-Host '=== Optional macOS Calibration Files ==='")
+        for cf in cal_files:
+            lines.append(f"if (Test-Path -LiteralPath '{cf}') {{ Write-Host 'PRESENT: {cf}' }} else {{ Write-Host 'INFO (optional, missing): {cf}' }}")
+    lines.append("")
     return "\n".join(lines)
+
+
+def _parse_version_tuple(ver: str) -> Tuple[int, ...]:
+    parts: List[int] = []
+    for tok in ver.strip().split("."):
+        if not tok.isdigit():
+            return ()
+        parts.append(int(tok))
+    return tuple(parts)
+
+
+def audit_windows_snapshot(snapshot: Dict[str, Any], manifest: Dict[str, Any]) -> Dict[str, Any]:
+    errors: List[str] = []
+    warnings: List[str] = []
+    notes: List[str] = []
+
+    if not snapshot.get("testsigning", False):
+        errors.append("testsigning is not enabled on Windows")
+
+    non_ok = snapshot.get("non_ok_devices", [])
+    if non_ok:
+        names = ", ".join(f"{d.get('instance_id', '?')}:{d.get('status', '?')}" for d in non_ok)
+        errors.append(f"Non-OK present PnP devices: {names}")
+
+    installed_raw = snapshot.get("drivers", {})
+    installed: Dict[str, str] = {k.lower(): str(v) for k, v in installed_raw.items()}
+    for drv, expected in manifest.get("expected_versions", {}).items():
+        actual = installed.get(drv.lower())
+        if not actual:
+            errors.append(f"Expected driver not found on target: {drv} (want >= {expected})")
+            continue
+        act_t = _parse_version_tuple(actual)
+        exp_t = _parse_version_tuple(expected)
+        if not act_t or not exp_t:
+            errors.append(f"Unparseable version for {drv}: actual={actual!r}, expected={expected!r}")
+        elif act_t < exp_t:
+            errors.append(f"Driver {drv} version {actual} < expected {expected}")
+        elif act_t > exp_t:
+            notes.append(f"Driver {drv} version {actual} > expected {expected}")
+
+    reg_actual = snapshot.get("registry", {})
+    reg_actual_ci = {k.lower(): v for k, v in reg_actual.items()}
+    for reg in manifest.get("registry_settings", []):
+        key = f"{reg['path']}\\{reg['name']}"
+        if key.lower() not in reg_actual_ci or reg_actual_ci[key.lower()] is None:
+            warnings.append(f"Registry value missing (optional/defaulted?): {key} (expected {reg['value']})")
+            continue
+        got = reg_actual_ci[key.lower()]
+        if int(got) != int(reg["value"]):
+            errors.append(f"Registry mismatch {key}: got {got}, expected {reg['value']}")
+
+    cal_map = snapshot.get("calibration_files", {})
+    cal_map_ci = {k.lower(): bool(v) for k, v in cal_map.items()}
+    for cf in manifest.get("optional_calibration_files", []):
+        if not cal_map_ci.get(cf.lower(), False):
+            notes.append(f"Optional calibration file absent: {cf}")
+
+    if snapshot.get("mesa_state_exists") is False:
+        warnings.append("C:\\Windows\\ServiceState\\AppleMesaBio is absent")
+
+    return {"ok": len(errors) == 0, "errors": errors, "warnings": warnings, "notes": notes}
+
+
+def fetch_windows_snapshot_ssh(target: str, manifest: Dict[str, Any]) -> Dict[str, Any]:
+    reg_pairs = []
+    for reg in manifest.get("registry_settings", []):
+        p = reg["path"].replace("'", "''")
+        n = reg["name"].replace("'", "''")
+        reg_pairs.append(f"@{{ key='{p}\\{n}'; path='{p}'; name='{n}' }}")
+    cal_items = [f"'{cf.replace(chr(39), chr(39)*2)}'" for cf in manifest.get("optional_calibration_files", [])]
+
+    ps = (
+        "$ProgressPreference='SilentlyContinue'; "
+        "$ErrorActionPreference='SilentlyContinue'; "
+        "$bcd = (& bcdedit /enum '{current}' 2>&1 | Out-String); "
+        "$ts = ($bcd -match 'testsigning\\s+Yes'); "
+        "$bad = @(Get-PnpDevice -PresentOnly | Where-Object { $_.Status -ne 'OK' } | ForEach-Object { @{ instance_id=$_.InstanceId; status=[string]$_.Status } }); "
+        "$drvs = @{}; "
+        "Get-PnpDevice -PresentOnly | ForEach-Object { "
+        "  $svc = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_Service').Data; "
+        "  $ver = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion').Data; "
+        "  if ($svc -and $ver -and -not $drvs.ContainsKey([string]$svc)) { $drvs[[string]$svc] = [string]$ver } "
+        "}; "
+        "$regs = @{}; "
+        f"$regSpecs = @({', '.join(reg_pairs)}); "
+        "foreach ($r in $regSpecs) { "
+        "  $it = Get-ItemProperty -LiteralPath $r.path -Name $r.name; "
+        "  if ($null -ne $it) { $regs[$r.key] = $it.($r.name) } "
+        "}; "
+        "$cals = @{}; "
+        f"foreach ($cf in @({', '.join(cal_items)})) {{ $cals[$cf] = [bool](Test-Path -LiteralPath $cf) }}; "
+        "$out = @{ testsigning=[bool]$ts; non_ok_devices=$bad; drivers=$drvs; registry=$regs; calibration_files=$cals; mesa_state_exists=[bool](Test-Path -LiteralPath 'C:\\Windows\\ServiceState\\AppleMesaBio') }; "
+        "$out | ConvertTo-Json -Depth 5 -Compress"
+    )
+    import base64
+    encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+    raw = subprocess.check_output(
+        ["ssh", "-o", "ConnectTimeout=5", target, f"powershell -NoProfile -EncodedCommand {encoded}"],
+        text=True,
+    )
+    return json.loads(raw.strip())
 
 
 def _cmd_preflight(args: argparse.Namespace) -> int:
@@ -365,6 +493,32 @@ def _cmd_postboot(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_audit_windows(args: argparse.Namespace) -> int:
+    manifest = load_manifest(args.manifest)
+    if args.snapshot_json:
+        snapshot = json.loads(args.snapshot_json.read_text(encoding="utf-8"))
+    elif args.ssh:
+        try:
+            snapshot = fetch_windows_snapshot_ssh(args.ssh, manifest)
+        except Exception as exc:
+            print(f"ERROR collecting snapshot from {args.ssh}: {exc}", file=sys.stderr)
+            return 1
+    else:
+        print("ERROR: pass either --ssh <user@host> or --snapshot-json <path>", file=sys.stderr)
+        return 2
+    res = audit_windows_snapshot(snapshot, manifest)
+    for n in res["notes"]:
+        print(f"INFO: {n}")
+    for w in res["warnings"]:
+        print(f"WARNING: {w}")
+    for e in res["errors"]:
+        print(f"ERROR: {e}", file=sys.stderr)
+    if res["ok"]:
+        print(f"PASS: windows audit passed ({len(manifest.get('expected_versions', {}))} expected drivers checked)")
+        return 0
+    return 2
+
+
 def _cmd_apply(args: argparse.Namespace) -> int:
     if not args.yes_i_understand:
         print("REFUSING: --apply modifies disk partitions; pass --yes-i-understand to proceed.", file=sys.stderr)
@@ -426,6 +580,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("generate-postboot")
     sp.add_argument("--out", type=Path, required=True)
     sp.set_defaults(func=_cmd_postboot)
+
+    sp = sub.add_parser("audit-windows")
+    sp.add_argument("--ssh")
+    sp.add_argument("--snapshot-json", type=Path)
+    sp.set_defaults(func=_cmd_audit_windows)
 
     sp = sub.add_parser("apply")
     sp.add_argument("--drivers-dir", type=Path, required=True)

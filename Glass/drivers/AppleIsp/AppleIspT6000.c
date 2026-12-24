@@ -1061,9 +1061,19 @@ static NTSTATUS AppleIspT6000ConfigureCapture(_Inout_ PNTASI_ISP_DEVICE Device,
     if (!ntasi_isp_mode_geometry(ModeIndex, &geo))
         return STATUS_INVALID_PARAMETER;
 
+    AppleIspDirectFreeReleasedShared(Device);
+
+    ULONGLONG maxSharedEnd = 0ULL;
+    for (ULONG i = 0u; i < Device->SharedSurfaceCount; ++i) {
+        ULONGLONG end = Device->SharedSurface[i].Iova + Device->SharedSurface[i].Size;
+        if (end > maxSharedEnd)
+            maxSharedEnd = end;
+    }
+
     if (Device->Direct.NeedColdRestart ||
-        Device->SharedSurfaceCount > 180u ||
-        Device->Telemetry.CommandTimeouts > 0u) {
+        Device->SharedSurfaceCount > 120u ||
+        Device->Telemetry.CommandTimeouts > 0u ||
+        maxSharedEnd >= 0x0e000000ULL) {
         st = AppleIspDirectColdRestart(Device);
         if (!NT_SUCCESS(st))
             return st;

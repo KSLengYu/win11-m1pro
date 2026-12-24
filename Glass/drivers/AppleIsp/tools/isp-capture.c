@@ -615,33 +615,98 @@ static int streq(const char *a, const char *b)
     return *a == 0 && *b == 0;
 }
 
+static uint32_t parse_u32(const char *s, uint32_t defVal)
+{
+    if (!s || !s[0]) return defVal;
+    uint32_t v = 0u;
+    int any = 0;
+    for (const char *p = s; *p; ++p) {
+        if (*p < '0' || *p > '9') return defVal;
+        v = v * 10u + (uint32_t)(*p - '0');
+        any = 1;
+    }
+    return any ? v : defVal;
+}
+
+static const char *next_tok(const char **cursor, char *buf, int bufLen)
+{
+    const char *p = *cursor;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == 0) {
+        *cursor = p;
+        buf[0] = 0;
+        return NULL;
+    }
+    int quoted = 0;
+    if (*p == '"') { quoted = 1; p++; }
+    int i = 0;
+    while (*p && i + 1 < bufLen) {
+        if (quoted ? (*p == '"') : (*p == ' ' || *p == '\t'))
+            break;
+        buf[i++] = *p++;
+    }
+    buf[i] = 0;
+    if (quoted && *p == '"') p++;
+    while (*p == ' ' || *p == '\t') p++;
+    *cursor = p;
+    return buf;
+}
+
 void mainCRTStartup(void)
 {
     const char *cmd = GetCommandLineA();
-    /* Parse simple args: [--install-root <path>] | [--telemetry-only] */
-    char arg1[260], arg2[260];
-    arg1[0] = 0; arg2[0] = 0;
+    const char *p = cmd ? cmd : "";
+    char tok[260];
+    char installInf[260];
+    char outPath[260];
+    int telemetryOnly = 0;
+    uint32_t width = 1280u;
+    uint32_t height = 720u;
+    uint32_t frames = 30u;
+    uint32_t cycles = 2u;
 
-    if (cmd) {
-        const char *p = cmd;
-        /* Skip argv[0] */
-        if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p == '"') p++; }
-        else { while (*p && *p != ' ' && *p != '\t') p++; }
-        while (*p == ' ' || *p == '\t') p++;
-        int i = 0;
-        while (*p && *p != ' ' && *p != '\t' && i < 258) arg1[i++] = *p++;
-        arg1[i] = 0;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p == '"') p++;
-        i = 0;
-        while (*p && *p != '"' && *p != ' ' && *p != '\t' && i < 258) arg2[i++] = *p++;
-        arg2[i] = 0;
+    installInf[0] = 0;
+    {
+        const char *defOut = "C:\\Temp\\j813_camera_1280x720.nv12";
+        int k = 0;
+        while (defOut[k] && k < 258) { outPath[k] = defOut[k]; k++; }
+        outPath[k] = 0;
     }
 
-    if (streq(arg1, "--install-root") && arg2[0]) {
+    /* Skip argv[0] */
+    (void)next_tok(&p, tok, sizeof(tok));
+    while (next_tok(&p, tok, sizeof(tok)) != NULL) {
+        if (streq(tok, "--install-root")) {
+            if (next_tok(&p, installInf, sizeof(installInf)) == NULL)
+                ExitProcess(2);
+        } else if (streq(tok, "--telemetry-only")) {
+            telemetryOnly = 1;
+        } else if (streq(tok, "--width")) {
+            if (next_tok(&p, tok, sizeof(tok)) != NULL)
+                width = parse_u32(tok, width);
+        } else if (streq(tok, "--height")) {
+            if (next_tok(&p, tok, sizeof(tok)) != NULL)
+                height = parse_u32(tok, height);
+        } else if (streq(tok, "--frames")) {
+            if (next_tok(&p, tok, sizeof(tok)) != NULL)
+                frames = parse_u32(tok, frames);
+        } else if (streq(tok, "--cycles")) {
+            if (next_tok(&p, tok, sizeof(tok)) != NULL)
+                cycles = parse_u32(tok, cycles);
+        } else if (streq(tok, "--out")) {
+            if (next_tok(&p, outPath, sizeof(outPath)) == NULL)
+                outPath[0] = 0;
+        }
+    }
+
+    if (frames < 1u) frames = 1u;
+    if (cycles < 1u) cycles = 1u;
+    if (cycles > 20u) cycles = 20u;
+
+    if (installInf[0]) {
         wchar_t wpath[260];
         int i = 0;
-        for (; arg2[i] && i < 258; ++i) wpath[i] = (wchar_t)(uint8_t)arg2[i];
+        for (; installInf[i] && i < 258; ++i) wpath[i] = (wchar_t)(uint8_t)installInf[i];
         wpath[i] = 0;
         ExitProcess((UINT)install_root_pdo(wpath));
     }
@@ -653,26 +718,30 @@ void mainCRTStartup(void)
         ExitProcess(1);
     }
 
-    if (streq(arg1, "--telemetry-only"))
+    if (telemetryOnly)
         ExitProcess(0);
 
-    out_str("=== STEP 2: Media Foundation Capture (1280x720 NV12, 30 frames) ===\r\n");
-    int rc = run_mf_capture(30u, "C:\\Temp\\j813_camera_1280x720.nv12", 1280u, 720u);
-    if (rc != 0) {
-        out_str("=== POST-FAIL TELEMETRY ===\r\n");
-        query_isp_telemetry(1);
-        ExitProcess((UINT)(10 + rc));
+    uint32_t totalFrames = 0u;
+    for (uint32_t c = 1u; c <= cycles; ++c) {
+        uint32_t wantF = (c == 1u) ? frames : 5u;
+        const char *save = (c == 1u && outPath[0]) ? outPath : NULL;
+        out_str("=== CYCLE "); out_u64(c); out_str("/"); out_u64(cycles);
+        out_str(" ("); out_u64(width); out_str("x"); out_u64(height);
+        out_str(" NV12, "); out_u64(wantF); out_str(" frames) ===\r\n");
+        int rc = run_mf_capture(wantF, save, width, height);
+        if (rc != 0) {
+            out_str("=== POST-FAIL TELEMETRY ===\r\n");
+            query_isp_telemetry(1);
+            ExitProcess((UINT)(10 + rc));
+        }
+        totalFrames += wantF;
     }
 
-    out_str("=== STEP 3: 2nd Start/Stop Cycle (1280x720 NV12, 5 frames) ===\r\n");
-    rc = run_mf_capture(5u, NULL, 1280u, 720u);
-    if (rc != 0) {
-        query_isp_telemetry(1);
-        ExitProcess((UINT)(30 + rc));
-    }
-
-    out_str("=== STEP 4: Final AppleIsp KS Telemetry ===\r\n");
-    query_isp_telemetry(0);
-    out_str("PASS: Apple J813 ISP17a + IMX958 Camera E2E verified (35/35 frames, 2 cycles)\r\n");
+    out_str("=== FINAL TELEMETRY ===\r\n");
+    query_isp_telemetry(1);
+    out_str("PASS: AppleIsp Camera E2E verified (");
+    out_u64(width); out_str("x"); out_u64(height); out_str(", ");
+    out_u64(totalFrames); out_str("/"); out_u64(totalFrames); out_str(" frames, ");
+    out_u64(cycles); out_str(" cycles)\r\n");
     ExitProcess(0);
 }

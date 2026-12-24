@@ -209,21 +209,25 @@ static NTSTATUS AppleAopAddFormat(WDFDEVICE Device, ACXDATAFORMATLIST List,
     return status;
 }
 
-static NTSTATUS AppleAopPopulateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST List)
+static NTSTATUS AppleAopPopulateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST List,
+                                           BOOLEAN IncludeLegacy2Ch)
 {
     const DWORD maskStereo = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
     const DWORD maskTri = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER;
     NTSTATUS status;
 
-    /* Default 48 kHz 2ch 16-bit PCM for broad Windows app compatibility, plus
-     * 2ch 32-bit PCM, 2ch float32, and raw 3ch float32. */
-    status = AppleAopAddFormat(Device, List, 2u, 16u, 16u, maskStereo, FALSE, TRUE);
-    if (NT_SUCCESS(status))
-        status = AppleAopAddFormat(Device, List, 2u, 32u, 32u, maskStereo, FALSE, FALSE);
-    if (NT_SUCCESS(status))
-        status = AppleAopAddFormat(Device, List, 2u, 32u, 32u, maskStereo, TRUE, FALSE);
-    if (NT_SUCCESS(status))
-        status = AppleAopAddFormat(Device, List, 3u, 32u, 32u, maskTri, TRUE, FALSE);
+    /* Expose 48 kHz 3ch float32 as default so audiodg feeds all 3 physical PDM
+     * mics directly into AppleAopMicApo.dll (beamforming + noise suppression).
+     * Keep legacy 2ch formats on the RAW pin list only. */
+    status = AppleAopAddFormat(Device, List, 3u, 32u, 32u, maskTri, TRUE, TRUE);
+    if (IncludeLegacy2Ch) {
+        if (NT_SUCCESS(status))
+            status = AppleAopAddFormat(Device, List, 2u, 16u, 16u, maskStereo, FALSE, FALSE);
+        if (NT_SUCCESS(status))
+            status = AppleAopAddFormat(Device, List, 2u, 32u, 32u, maskStereo, FALSE, FALSE);
+        if (NT_SUCCESS(status))
+            status = AppleAopAddFormat(Device, List, 2u, 32u, 32u, maskStereo, TRUE, FALSE);
+    }
     return status;
 }
 
@@ -241,7 +245,7 @@ static NTSTATUS AppleAopCreateFormatList(WDFDEVICE Device, ACXDATAFORMATLIST *Ou
     if (!NT_SUCCESS(status))
         return status;
 
-    status = AppleAopPopulateFormatList(Device, list);
+    status = AppleAopPopulateFormatList(Device, list, FALSE);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -726,7 +730,7 @@ NTSTATUS AppleAopAcxCreateCircuit(PNTASI_AOP_ADAPTER Adapter)
     {
         ACXDATAFORMATLIST rawList = AcxPinGetRawDataFormatList(pins[0]);
         if (rawList != NULL) {
-            status = AppleAopPopulateFormatList(device, rawList);
+            status = AppleAopPopulateFormatList(device, rawList, TRUE);
             if (!NT_SUCCESS(status))
                 return status;
         }
@@ -736,6 +740,29 @@ NTSTATUS AppleAopAcxCreateCircuit(PNTASI_AOP_ADAPTER Adapter)
                                             formatList);
     if (!NT_SUCCESS(status))
         return status;
+
+    {
+        ACXDATAFORMATLIST commList = NULL;
+        ACXDATAFORMATLIST speechList = NULL;
+
+        status = AppleAopCreateFormatList(device, &commList);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = AcxPinAssignModeDataFormatList(pins[0],
+                                                &AUDIO_SIGNALPROCESSINGMODE_COMMUNICATIONS,
+                                                commList);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        status = AppleAopCreateFormatList(device, &speechList);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = AcxPinAssignModeDataFormatList(pins[0],
+                                                &AUDIO_SIGNALPROCESSINGMODE_SPEECH,
+                                                speechList);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
 
     /* Pin 1: the bridge to the physical microphone array. */
     ACX_PIN_CONFIG_INIT_ID(&pinConfig, NTASI_AOP_PIN_BRIDGE);

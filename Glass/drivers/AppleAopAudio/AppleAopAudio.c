@@ -275,12 +275,12 @@ static VOID AppleAopPublishTelemetry(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Flush)
         (VOID)WdfRegistryAssignValue(key, &coldValueName, REG_BINARY,
                                      (ULONG)sizeof(Adapter->Telemetry),
                                      &Adapter->Telemetry);
-        (VOID)WdfRegistryAssignValue(key, &afkDebugName, REG_BINARY,
-                                     (ULONG)sizeof(Adapter->AfkDebug),
-                                     Adapter->AfkDebug);
     }
 
     if (Flush) {
+        (VOID)WdfRegistryAssignValue(key, &afkDebugName, REG_BINARY,
+                                     (ULONG)sizeof(Adapter->AfkDebug),
+                                     Adapter->AfkDebug);
         HANDLE rawHandle = WdfRegistryWdmGetHandle(key);
         if (rawHandle != NULL)
             (VOID)ZwFlushKey(rawHandle);

@@ -81,7 +81,7 @@ static const char *ModeName(uint32_t m)
 
 static const char *PipeName(uint32_t chipId, uint32_t p)
 {
-    int t6031 = (chipId == 0x6030u || chipId == 0x6031u || chipId == 0x6034u);
+    int t6031 = (chipId == 0x6000u || chipId == 0x6030u || chipId == 0x6031u || chipId == 0x6034u);
     switch (p) {
     case APPLE_TYPEC_PIPE_DUMMY: return t6031 ? "DUMMY(0x22)" : "DUMMY(0x42)";
     case APPLE_TYPEC_PIPE_USB3:  return t6031 ? "USB3(0x08)"  : "USB3(0x10)";
@@ -164,6 +164,26 @@ static void PrintStatus(HANDLE h)
     }
 }
 
+static void PrintDiag(HANDLE h)
+{
+    APPLE_TYPEC_DWC3_DIAG_RESPONSE resp;
+    DWORD returned = 0;
+    mem_zero(&resp, sizeof(resp));
+    if (!DeviceIoControl(h, IOCTL_APPLE_TYPEC_GET_DWC3_DIAG, NULL, 0,
+                         &resp, sizeof(resp), &returned, NULL)) {
+        print_fmt("GET_DWC3_DIAG failed: err=%lu\n", GetLastError());
+        return;
+    }
+    for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
+        const APPLE_TYPEC_DWC3_PORT_DIAG *p = &resp.Ports[i];
+        if (!p->Valid) continue;
+        print_fmt("Port %u: CAP=0x%x CMD=0x%08x STS=0x%08x PORTSC1(U2)=0x%08x PORTSC2(U3)=0x%08x GCTL=0x%08x U2CFG=0x%08x U3PIPE=0x%08x MISC=0x%08x SIG=0x%08x u2tun=%u pstate=0x%02x\n",
+                  i, p->CapLength, p->UsbCmd, p->UsbSts, p->PortSc1, p->PortSc2,
+                  p->GCtl, p->GUsb2PhyCfg, p->GUsb3PipeCtl, p->Usb2MiscTune, p->Usb2Sig,
+                  p->Usb2Tunables, p->HpmPstate);
+    }
+}
+
 static int run_cli(int argc, char **argv)
 {
     HANDLE h = CreateFileA(APPLE_TYPEC_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
@@ -176,6 +196,8 @@ static int run_cli(int argc, char **argv)
     int rc = 0;
     if (argc <= 1 || str_eq(argv[1], "status")) {
         PrintStatus(h);
+    } else if (str_eq(argv[1], "diag")) {
+        PrintDiag(h);
     } else if (str_eq(argv[1], "poll")) {
         DWORD ret = 0;
         if (!DeviceIoControl(h, IOCTL_APPLE_TYPEC_FORCE_POLL, NULL, 0, NULL, 0, &ret, NULL)) {

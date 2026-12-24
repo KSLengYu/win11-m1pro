@@ -55,6 +55,17 @@ run_suite aop-capture AppleAopCaptureCore.c "$admac"
 run_suite aop-t8152   AppleAopT8152Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $root/AppleAopAudioCore.c $tas2764 $cs42l84 $spksafe"
 run_suite aop-t8142   AppleAopT8142Core.c "-DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1 $root/AppleAopT8152Core.c $root/AppleAopAudioCore.c $tas2764 $cs42l84 $spksafe"
 
+# 3-mic MVDR + MMSE-LSA DSP core (lives under apo/, links -lm).
+"$compiler" $CFLAGS "$root/apo/AppleMicDspCore.c" "$root/tests/AppleMicDspCoreTests.c" \
+    -lm -o "$out/aop-mic-dsp"
+"$out/aop-mic-dsp"
+if command -v clang >/dev/null 2>&1; then
+    clang $CFLAGS -fsanitize=address,undefined \
+        -fno-sanitize-recover=undefined "$root/apo/AppleMicDspCore.c" \
+        "$root/tests/AppleMicDspCoreTests.c" -lm -o "$out/aop-mic-dsp-sanitize"
+    "$out/aop-mic-dsp-sanitize"
+fi
+
 # --- live-ADT topology contract -------------------------------------------
 # Parses the pinned J414s ADT capture (sha256 93d96b4a...) with m1n1's ADT
 # module.  No hardware is touched: nothing opens /dev/cu.usbmodem*, no proxy

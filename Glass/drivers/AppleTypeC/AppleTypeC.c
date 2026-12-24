@@ -14,6 +14,7 @@
 
 #include "AppleTypeC.h"
 #include "../../common/adt/AppleAdtCore.h"
+#include "../AppleI2c/AppleI2cCore.h"
 #include "AppleTypeCDpT8142.h"
 #include "../AppleUsb4/AppleUsb4Ioctl.h"
 
@@ -465,10 +466,40 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT8152 = {
     .HpmUsid             = { 0x0Cu, 0x0Au, 0xFFu, 0x0Cu },
 };
 
+static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6000 = {
+    .ChipId              = 0x6000u,
+    .Name                = "T6000 (Apple M1 Pro)",
+    .SpmiBusCount        = 0u,
+    .PipeMuxClkMask      = PIPE_MUX_CLK_MASK_T8122,
+    .PipeMuxClkShift     = PIPE_MUX_CLK_SHIFT_T8122,
+    .PipeMuxDataMask     = PIPE_MUX_DATA_MASK_T8122,
+    .PipeMuxReadbackMask = 0x3Fu,
+    .PipeMuxUsb3Expected = 0x08u,
+    .PipeMuxUsb4Expected = 0x11u,
+    .ClearBootHold       = FALSE,
+    .ParkPipeUnlocked    = TRUE,
+    .WakeAndRcalAllModes = FALSE,
+    .HasLioaAperture     = FALSE,
+    .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
+    .PowerOffUsb2WhenIdle = TRUE,
+    .SupportsDpAltMode   = FALSE,
+    .DpXbarKind          = AppleTypeCDpXbarNone,
+    .IsT6000I2c          = TRUE,
+    .IsT8103Phy          = TRUE,
+    .HpmBus              = { 0u,    0u,    0u,    0u    },
+    /* J316s I2C0 CD3217 defaults (overridden from live ADT hpm-iic-addr). */
+    .HpmUsid             = { 0x38u, 0x3Fu, 0x3Bu, 0xFFu },
+    .HasMagSafeHpm       = TRUE,
+    .MagSafeHpmBus       = 0u,
+    .MagSafeHpmUsid      = 0x3Au,
+};
+
 static const APPLE_TYPEC_SOC_PROFILE *
 AppleTypeCSelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
 {
     switch (ChipId) {
+    case 0x6000u:
+        return &kTypecProfileT6000;
     case 0x8142u:
         return &kTypecProfileT8142;
     case 0x6050u:
@@ -909,7 +940,196 @@ static NTSTATUS SpmiRawCommand(
     return STATUS_SUCCESS;
 }
 
+/* -------------------------------------------------------------------------
+ * T6000 PASemi I2C0 SMBus transport (CD3217 HPMs)
+ * ------------------------------------------------------------------------- */
+
+#define T6000_I2C_REG_IMASK       0x18u
+#define T6000_I2C_REG_REV         0x28u
+#define T6000_I2C_CTL_UNJAM       (1u << 11)
+#define T6000_I2C_CTL_ENABLE      (1u << 15)
+
+#define T6000_PMGR_PA             0x28E080000ULL
+#define T6000_PMGR_EAST_PA        0x28E580000ULL
+#define T6000_PMGR_LEN            0x4000u
+#define T6000_PMGR_EAST_PS_SIO    0x180u
+#define T6000_PMGR_EAST_PS_I2C0   0x1A8u
+#define T6000_VGIC_DIST_PA        0xF00000000ULL
+
+static const uint32_t kT6000AtcCommonPmgrOff[NTASI_T6000_NUM_PORTS] = {
+    0x238u, 0x240u, 0x2F8u
+};
+
+static BOOLEAN T6000PmgrDomainActive(volatile uint8_t *Pmgr, uint32_t Off) {
+    return (Pmgr != NULL && ((RegRead32(Pmgr, Off) & 0xF0u) == 0xF0u)) ? TRUE : FALSE;
+}
+
+static BOOLEAN T6000PmgrEnsureActive(volatile uint8_t *Pmgr, uint32_t Off) {
+    if (Pmgr == NULL) {
+        return FALSE;
+    }
+    if ((RegRead32(Pmgr, Off) & 0xF0u) == 0xF0u) {
+        return TRUE;
+    }
+    RegMask32(Pmgr, Off, 0xFu, 0xFu);
+    return PollReg32(Pmgr, Off, 0xF0u, 0xF0u, 5000u);
+}
+
+static BOOLEAN T6000EnsureI2c0Power(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+    BOOLEAN ok = T6000PmgrEnsureActive(Ctx->PmgrNubBase, T6000_PMGR_EAST_PS_SIO) &&
+                 T6000PmgrEnsureActive(Ctx->PmgrNubBase, T6000_PMGR_EAST_PS_I2C0);
+    Ctx->T6000I2cPowerOk = ok;
+    return ok;
+}
+
+static void T6000I2cReset(volatile uint8_t *I2cBase) {
+    RegWrite32(I2cBase, NTASI_I2C_REG_SMSTA, NTASI_I2C_SMSTA_CLEAR_ALL);
+    RegSet32(I2cBase, NTASI_I2C_REG_CTL, NTASI_I2C_CTL_CLEAR_FIFOS);
+}
+
+static void T6000I2cEnsureInit(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+    volatile uint8_t *i2c = Ctx->I2c0Base;
+    if (i2c == NULL) {
+        return;
+    }
+    uint32_t ctl = RegRead32(i2c, NTASI_I2C_REG_CTL);
+    if ((ctl & 0xFFu) == 0u) {
+        uint32_t rev = RegRead32(i2c, T6000_I2C_REG_REV);
+        uint32_t want = NTASI_I2C_CTL_CLEAR_FIFOS | T6000_I2C_CTL_UNJAM | 15u;
+        if (rev >= 6u) {
+            want |= T6000_I2C_CTL_ENABLE;
+        }
+        RegWrite32(i2c, T6000_I2C_REG_IMASK, 0u);
+        RegWrite32(i2c, NTASI_I2C_REG_CTL, want);
+        RegWrite32(i2c, NTASI_I2C_REG_SMSTA, NTASI_I2C_SMSTA_CLEAR_ALL);
+    }
+}
+
+static NTSTATUS T6000I2cWaitEnded(volatile uint8_t *I2cBase) {
+    for (ULONG i = 0; i < 5000u; i++) {
+        if (ntasi_i2c_status_xfer_ended(RegRead32(I2cBase, NTASI_I2C_REG_SMSTA))) {
+            RegWrite32(I2cBase, NTASI_I2C_REG_SMSTA, NTASI_I2C_SMSTA_CLEAR_ALL);
+            return STATUS_SUCCESS;
+        }
+        DelayUs(10);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS T6000I2cReadRxByte(volatile uint8_t *I2cBase, uint8_t *OutByte) {
+    for (ULONG i = 0; i < 5000u; i++) {
+        uint32_t w = RegRead32(I2cBase, NTASI_I2C_REG_MRXFIFO);
+        uint8_t b = 0u;
+        bool empty = true;
+        ntasi_i2c_mrxfifo_decode(w, &b, &empty);
+        if (!empty) {
+            *OutByte = b;
+            return STATUS_SUCCESS;
+        }
+        DelayUs(10);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS T6000I2cSmbusRead(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    uint8_t Addr,
+    uint8_t Reg,
+    uint8_t *Buf,
+    size_t Len
+    )
+{
+    volatile uint8_t *i2c = Ctx->I2c0Base;
+    uint32_t startW = 0, readW = 0;
+    uint8_t lenReply = 0;
+    NTSTATUS st;
+
+    if (i2c == NULL || Buf == NULL || Len == 0u || Len >= 255u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!Ctx->T6000I2cPowerOk && !T6000EnsureI2c0Power(Ctx)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    T6000I2cEnsureInit(Ctx);
+    T6000I2cReset(i2c);
+
+    if (ntasi_i2c_mtxfifo_start_word(Addr, false, &startW) != NTASI_I2C_OK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RegWrite32(i2c, NTASI_I2C_REG_MTXFIFO, startW);
+    RegWrite32(i2c, NTASI_I2C_REG_MTXFIFO, ntasi_i2c_mtxfifo_data_word(Reg, false));
+
+    if (ntasi_i2c_mtxfifo_start_word(Addr, true, &startW) != NTASI_I2C_OK ||
+        ntasi_i2c_mtxfifo_read_word(Len + 1u, true, &readW) != NTASI_I2C_OK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RegWrite32(i2c, NTASI_I2C_REG_MTXFIFO, startW);
+    RegWrite32(i2c, NTASI_I2C_REG_MTXFIFO, readW);
+
+    st = T6000I2cReadRxByte(i2c, &lenReply);
+    if (!NT_SUCCESS(st)) {
+        (void)T6000I2cWaitEnded(i2c);
+        return st;
+    }
+
+    size_t copyLen = (lenReply < Len) ? (size_t)lenReply : Len;
+    for (size_t i = 0; i < copyLen; i++) {
+        st = T6000I2cReadRxByte(i2c, &Buf[i]);
+        if (!NT_SUCCESS(st)) {
+            (void)T6000I2cWaitEnded(i2c);
+            return st;
+        }
+    }
+    for (size_t i = copyLen; i < Len; i++) {
+        uint8_t discard = 0;
+        if (!NT_SUCCESS(T6000I2cReadRxByte(i2c, &discard))) {
+            break;
+        }
+    }
+    st = T6000I2cWaitEnded(i2c);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+    return (lenReply == 0u) ? STATUS_NO_SUCH_DEVICE : STATUS_SUCCESS;
+}
+
+static NTSTATUS T6000I2cSmbusWrite(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    uint8_t Addr,
+    uint8_t Reg,
+    const uint8_t *Buf,
+    size_t Len
+    )
+{
+    volatile uint8_t *i2c = Ctx->I2c0Base;
+    uint32_t startW = 0;
+
+    if (i2c == NULL || Buf == NULL || Len == 0u || Len > 255u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!Ctx->T6000I2cPowerOk && !T6000EnsureI2c0Power(Ctx)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    T6000I2cEnsureInit(Ctx);
+    T6000I2cReset(i2c);
+
+    if (ntasi_i2c_mtxfifo_start_word(Addr, false, &startW) != NTASI_I2C_OK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RegWrite32(i2c, NTASI_I2C_REG_MTXFIFO, startW);
+    RegWrite32(i2c, NTASI_I2C_REG_MTXFIFO, ntasi_i2c_mtxfifo_data_word(Reg, false));
+    RegWrite32(i2c, NTASI_I2C_REG_MTXFIFO, ntasi_i2c_mtxfifo_data_word((uint8_t)Len, false));
+    for (size_t i = 0; i < Len; i++) {
+        RegWrite32(i2c, NTASI_I2C_REG_MTXFIFO,
+                   ntasi_i2c_mtxfifo_data_word(Buf[i], (i + 1u == Len)));
+    }
+    return T6000I2cWaitEnded(i2c);
+}
+
 static NTSTATUS SpmiWakeup(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Bus, uint8_t Usid) {
+    if (Ctx->Profile != NULL && Ctx->Profile->IsT6000I2c) {
+        return STATUS_SUCCESS;
+    }
     NTSTATUS st = SpmiRawCommand(Ctx, Bus, Usid, SPMI_OPC_WAKEUP, 0, NULL, 0, NULL, 0);
     if (NT_SUCCESS(st)) {
         DelayUs(10000);
@@ -970,6 +1190,9 @@ static NTSTATUS Ace3SelectReg(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint8_t Bus, uint
 }
 
 static NTSTATUS Ace3ReadReg(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, uint8_t Reg, uint8_t *Buf, size_t Len) {
+    if (Ctx->Profile != NULL && Ctx->Profile->IsT6000I2c) {
+        return T6000I2cSmbusRead(Ctx, Port->HpmUsid, Reg, Buf, Len);
+    }
     if (!Port->HpmAwake) {
         if (NT_SUCCESS(SpmiWakeup(Ctx, Port->SpmiBus, Port->HpmUsid))) {
             Port->HpmAwake = TRUE;
@@ -990,6 +1213,9 @@ static NTSTATUS Ace3ReadReg(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_S
 }
 
 static NTSTATUS Ace3WriteReg(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, uint8_t Reg, const uint8_t *Buf, size_t Len) {
+    if (Ctx->Profile != NULL && Ctx->Profile->IsT6000I2c) {
+        return T6000I2cSmbusWrite(Ctx, Port->HpmUsid, Reg, Buf, Len);
+    }
     if (!Port->HpmAwake) {
         if (NT_SUCCESS(SpmiWakeup(Ctx, Port->SpmiBus, Port->HpmUsid))) {
             Port->HpmAwake = TRUE;
@@ -1549,7 +1775,446 @@ static NTSTATUS AtcPhyConfigureMode(
  * Port state polling & hotplug state machine
  * ------------------------------------------------------------------------- */
 
-static void UpdatePortSnapshot(PAPPLE_TYPEC_PORT_STATE Port, uint32_t ModeCc,
+/* -------------------------------------------------------------------------
+ * T6000 (J316s) live ADT tunable/topology walker + ATCPHY engine
+ * ------------------------------------------------------------------------- */
+
+typedef struct _T6000_ADT_SCAN {
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx;
+    APPLE_ADT_ARMIO_RANGE Ranges[16];
+    uint32_t RangeCount;
+    uint32_t BoardId;
+    uint64_t I2c0Bus;
+    uint64_t I2c0Size;
+    uint8_t  HpmAddr[NTASI_T6000_NUM_PORTS];
+    uint8_t  MagSafeAddr;
+    uint64_t AtcUsb2Bus[NTASI_T6000_NUM_PORTS];
+    uint64_t AtcAxi2afBus[NTASI_T6000_NUM_PORTS];
+    uint64_t AtcCoreBus[NTASI_T6000_NUM_PORTS];
+    uint64_t DrdDwc3Bus[NTASI_T6000_NUM_PORTS];
+    uint64_t DrdPipeBus[NTASI_T6000_NUM_PORTS];
+    uint32_t TunablePropsFound;
+} T6000_ADT_SCAN;
+
+static void T6000CacheTunable(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    uint32_t PortIndex,
+    const char *PropName,
+    const uint8_t *PropVal,
+    uint32_t PropSize
+    )
+{
+    if (Ctx == NULL || Ctx->T6000Tunables == NULL || Ctx->T6000TunableBlob == NULL) {
+        return;
+    }
+    if (PropSize < 12u || (PropSize % 12u) != 0u) {
+        return;
+    }
+    if (Ctx->T6000TunableCount >= T6000_MAX_CACHED_TUNABLES ||
+        PropSize > Ctx->T6000TunableBlobCap - Ctx->T6000TunableBlobLen) {
+        return;
+    }
+    T6000_CACHED_TUNABLE *e = &Ctx->T6000Tunables[Ctx->T6000TunableCount++];
+    e->PortIndex = (uint8_t)PortIndex;
+    size_t n = 0u;
+    while (n < 31u && PropName[n] != '\0') {
+        e->Name[n] = PropName[n];
+        n++;
+    }
+    e->Name[n] = '\0';
+    e->Offset = Ctx->T6000TunableBlobLen;
+    e->Size   = PropSize;
+    RtlCopyMemory(Ctx->T6000TunableBlob + e->Offset, PropVal, PropSize);
+    Ctx->T6000TunableBlobLen += PropSize;
+}
+
+static int T6000AdtScanCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx
+    )
+{
+    T6000_ADT_SCAN *s = (T6000_ADT_SCAN *)userCtx;
+    uint32_t idx = 0;
+    UNREFERENCED_PARAMETER(propRawSize);
+
+    if (depth == 1u &&
+        AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
+        AppleAdtStrEq(propName, 32u, "board-id") &&
+        propSize >= 4u) {
+        s->BoardId = AppleAdtRd32(propVal);
+        return 1;
+    }
+    if (depth == 1u &&
+        AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+        AppleAdtStrEq(propName, 32u, "ranges")) {
+        s->RangeCount = AppleAdtParseArmIoRanges(propVal, propSize, s->Ranges, ARRAYSIZE(s->Ranges));
+        return 1;
+    }
+    if (depth == 2u && AppleAdtStrEq(path[1], pathLen[1], "arm-io")) {
+        if (AppleAdtStrEq(path[2], pathLen[2], "i2c0") &&
+            AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+            s->I2c0Bus  = AppleAdtRd64(propVal + 0u);
+            s->I2c0Size = AppleAdtRd64(propVal + 8u);
+        } else if (AppleAdtMatchIndexedNode(path[2], pathLen[2], "atc-phy",
+                                            NTASI_T6000_NUM_PORTS, &idx)) {
+            if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 64u) {
+                s->AtcUsb2Bus[idx]   = AppleAdtRd64(propVal + 0u * 16u);
+                s->AtcAxi2afBus[idx] = AppleAdtRd64(propVal + 1u * 16u);
+                s->AtcCoreBus[idx]   = AppleAdtRd64(propVal + 3u * 16u);
+            } else if (propName[0] == 't' && propName[1] == 'u' && propName[2] == 'n' &&
+                       propName[3] == 'a' && propName[4] == 'b' && propName[5] == 'l' &&
+                       propName[6] == 'e' && propName[7] == '_') {
+                s->TunablePropsFound++;
+                T6000CacheTunable(s->Ctx, idx, propName, propVal, propSize);
+            }
+        } else if (AppleAdtMatchIndexedNode(path[2], pathLen[2], "usb-drd",
+                                            NTASI_T6000_NUM_PORTS, &idx)) {
+            if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 64u) {
+                s->DrdDwc3Bus[idx] = AppleAdtRd64(propVal + 0u * 16u);
+                s->DrdPipeBus[idx] = AppleAdtRd64(propVal + 3u * 16u);
+            }
+        }
+        return 1;
+    }
+    if (depth == 4u &&
+        AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+        AppleAdtStrEq(path[2], pathLen[2], "i2c0") &&
+        AppleAdtStrEq(propName, 32u, "hpm-iic-addr") && propSize >= 1u) {
+        uint8_t addr = (uint8_t)(propVal[0] & 0x7Fu);
+        if (addr >= 0x08u && addr <= 0x77u) {
+            if (AppleAdtMatchIndexedNode(path[4], pathLen[4], "hpm",
+                                         NTASI_T6000_NUM_PORTS, &idx)) {
+                s->HpmAddr[idx] = addr;
+            } else if (AppleAdtStrEq(path[4], pathLen[4], "hpm5")) {
+                s->MagSafeAddr = addr;
+            }
+        }
+    }
+    return 1;
+}
+
+static ULONG T6000ApplyAdtTunable(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    uint32_t PortIndex,
+    const char *PropName,
+    volatile uint8_t *Target,
+    uint32_t Span
+    )
+{
+    ULONG applied = 0u;
+    if (Ctx->T6000Tunables == NULL || Ctx->T6000TunableBlob == NULL ||
+        Target == NULL || Span < 4u) {
+        return 0u;
+    }
+    for (ULONG i = 0u; i < Ctx->T6000TunableCount; i++) {
+        const T6000_CACHED_TUNABLE *e = &Ctx->T6000Tunables[i];
+        if (e->PortIndex != PortIndex || !AppleAdtStrEq(e->Name, 32u, PropName)) {
+            continue;
+        }
+        const uint8_t *raw = Ctx->T6000TunableBlob + e->Offset;
+        for (uint32_t off = 0u; off + 12u <= e->Size; off += 12u) {
+            uint32_t regOff = 0u, mask = 0u, val = 0u;
+            if (ntasi_t6000_decode_compact_tunable(raw + off, Span, &regOff, &mask, &val)) {
+                RegMask32(Target, regOff, mask, val);
+                applied++;
+            }
+        }
+        break;
+    }
+    return applied;
+}
+
+static void T6000ApplyAtcFuses(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
+    if (Ctx->EfuseBase == NULL || Port->Core == NULL || Port->PortIndex >= NTASI_T6000_NUM_PORTS) {
+        return;
+    }
+    for (uint32_t i = 0u; i < NTASI_T6000_FUSES_PER_PORT; i++) {
+        const struct ntasi_t6000_atc_fuse *f = &ntasi_t6000_atc_fuses[Port->PortIndex][i];
+        if (f->efuse_offset + 8u > Ctx->EfuseLen) {
+            continue;
+        }
+        /* Strict 32-bit reads only: non-32-bit efuse reads trigger SError on Apple Silicon. */
+        uint32_t w0 = RegRead32(Ctx->EfuseBase, f->efuse_offset);
+        uint32_t w1 = RegRead32(Ctx->EfuseBase, f->efuse_offset + 4u);
+        uint32_t val = ntasi_t6000_fuse_extract(w0, w1, f->fuse_bit, f->fuse_len, f->reg_mask);
+        RegMask32(Port->Core, f->reg_offset, f->reg_mask, val);
+    }
+}
+
+static void T6000Dwc3SetupCioAndSusphy(volatile uint8_t *Dwc3Base) {
+    if (Dwc3Base == NULL) {
+        return;
+    }
+    RegWrite32(Dwc3Base, 0xCD38u, 0x0F800F80u);
+    RegWrite32(Dwc3Base, 0xCD3Cu, 0x0FC00FC0u);
+    RegMask32(Dwc3Base, 0xCD40u, 0x00FFFFFFu, (0x14u << 16) | (0x0Au << 8) | 0x10u);
+    RegSet32(Dwc3Base, 0xC2C0u, (1u << 17)); /* GUSB3PIPECTL.SUSPHY */
+    RegClear32(Dwc3Base, 0xC200u, (1u << 6) | (1u << 8)); /* Keep USB2PHY awake (clear SUSPHY|ENBLSLPM) */
+}
+
+static NTSTATUS T6000HostBistAndSwitchUsb3(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
+    if (Port->Pipe == NULL || Port->Core == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (!PipeClearStaleLock(Port, 2000)) {
+        return STATUS_IO_TIMEOUT;
+    }
+
+    PipeEnableDummyPhy(Ctx, Port);
+
+    RegClear32(Port->Pipe, PIPE_OVERRIDE_VALUES, PIPE_OVERRIDE_VAL_RXDET0 | PIPE_OVERRIDE_VAL_RXDET1);
+    RegSet32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID | PIPE_OVERRIDE_RXDETECT);
+
+    RegSet32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
+    if (!PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, PIPE_LOCK_EN, 6000)) {
+        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "T6000 port%u: pipe lock timeout for USB3\n", Port->PortIndex);
+        RegClear32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID);
+        RegClear32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXDETECT);
+        RegClear32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
+        return STATUS_IO_TIMEOUT;
+    }
+
+    NTSTATUS st = STATUS_SUCCESS;
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_BIST_PHY_CFG0, NTASI_ATCPHY_T6000_BIST_PHY_CFG0_LN0_RESET_N);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_BIST_OV_CFG, NTASI_ATCPHY_T6000_BIST_OV_CFG_LN0_RESET_N);
+    if (!PollReg32(Port->Core, NTASI_ATCPHY_T6000_PHY_STAT, NTASI_ATCPHY_T6000_PHY_STAT_LN0_UNK23, 0, 10000)) {
+        st = STATUS_IO_TIMEOUT;
+        goto unlock;
+    }
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_BIST_READ_CTRL, NTASI_ATCPHY_T6000_BIST_READ_CTRL_LN0_RE);
+    RegClear32(Port->Core, NTASI_ATCPHY_T6000_BIST_READ_CTRL, NTASI_ATCPHY_T6000_BIST_READ_CTRL_LN0_RE);
+
+    RegMask32(Port->Core, NTASI_ATCPHY_T6000_BIST_PHY_CFG1,
+              NTASI_ATCPHY_T6000_BIST_PHY_CFG1_LN0_PD_MASK,
+              3u << NTASI_ATCPHY_T6000_BIST_PHY_CFG1_LN0_PD_SH);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_BIST_OV_CFG, NTASI_ATCPHY_T6000_BIST_OV_CFG_LN0_PWR_DOWN);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_BIST_CIOPHY_CFG1, NTASI_ATCPHY_T6000_BIST_CIOPHY_CFG1_CLK_EN);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_BIST_CIOPHY_CFG1, NTASI_ATCPHY_T6000_BIST_CIOPHY_CFG1_BIST_EN);
+    RegWrite32(Port->Core, NTASI_ATCPHY_T6000_BIST_CIOPHY_CFG1, 0u);
+
+    if (!PollReg32(Port->Core, NTASI_ATCPHY_T6000_PHY_STAT,
+                   NTASI_ATCPHY_T6000_PHY_STAT_LN0_UNK0,
+                   NTASI_ATCPHY_T6000_PHY_STAT_LN0_UNK0, 10000) ||
+        !PollReg32(Port->Core, NTASI_ATCPHY_T6000_PHY_STAT,
+                   NTASI_ATCPHY_T6000_PHY_STAT_LN0_UNK23, 0, 10000)) {
+        st = STATUS_IO_TIMEOUT;
+        goto unlock;
+    }
+
+    RegMask32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_NATIVE_PD_MASK, 3u);
+    RegClear32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_NATIVE_RESET);
+
+    RegWrite32(Port->Core, NTASI_ATCPHY_T6000_BIST_OV_CFG, 0u);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_BIST_CIOPHY_CFG1, NTASI_ATCPHY_T6000_BIST_CIOPHY_CFG1_CLK_EN);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_BIST_CIOPHY_CFG1, NTASI_ATCPHY_T6000_BIST_CIOPHY_CFG1_BIST_EN);
+
+    PipeSetMux(Ctx, Port, PIPE_MUX_DATA_USB3, PIPE_MUX_CLK_USB3);
+
+unlock:
+    RegClear32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID);
+    RegClear32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXDETECT);
+    RegClear32(Port->Pipe, PIPE_LOCK_REQ, PIPE_LOCK_EN);
+    (void)PollReg32(Port->Pipe, PIPE_LOCK_ACK, PIPE_LOCK_EN, 0, 2000);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+    uint32_t mux = RegRead32(Port->Pipe, PIPE_MUX_CTRL) & Ctx->Profile->PipeMuxReadbackMask;
+    if (mux != Ctx->Profile->PipeMuxUsb3Expected) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "T6000 port%u: USB3 mux 0x%x != 0x%x\n",
+                  Port->PortIndex, mux, Ctx->Profile->PipeMuxUsb3Expected);
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    Port->PipeState = APPLE_TYPEC_PIPE_USB3;
+    return STATUS_SUCCESS;
+}
+
+static void T6000EnsureUsb2HostOn(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    PAPPLE_TYPEC_PORT_STATE Port,
+    BOOLEAN ForceCycle
+    )
+{
+    if (Port->Usb2Phy == NULL) {
+        return;
+    }
+    if (ForceCycle) {
+        AtcPhyUsb2PowerOff(Port);
+        DelayUs(1000);
+    } else {
+        uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
+        uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
+        uint32_t wantSig = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS;
+        if (usbctl == USB2PHY_USBCTL_RUN && (sig & wantSig) == wantSig) {
+            return;
+        }
+    }
+
+    ULONG nDflt = T6000ApplyAdtTunable(Ctx, Port->PortIndex, "tunable_USB2PHY_DFLT",
+                                       Port->Usb2Phy, Port->Usb2PhyLen);
+    ULONG nHost = T6000ApplyAdtTunable(Ctx, Port->PortIndex, "tunable_USB2PHY_HOST",
+                                       Port->Usb2Phy, Port->Usb2PhyLen);
+    Port->Usb2TunablesApplied = (uint32_t)(nDflt + nHost);
+
+    RegMask32(Port->Usb2Phy, USB2PHY_SIG,
+              USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS,
+              USB2PHY_SIG_HOST | Ctx->Profile->Usb2HostVbusForce);
+    DelayUs(10);
+    RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+    DelayUs(10);
+    RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_RESET);
+    DelayUs(10);
+    RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+    DelayUs(10);
+    RegSet32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+    DelayUs(10);
+    RegClear32(Port->Usb2Phy, USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_CLK_GATES);
+    DelayUs(5000);
+    RegMask32(Port->Usb2Phy, USB2PHY_USBCTL, 0x7u, USB2PHY_USBCTL_RUN);
+}
+
+static NTSTATUS AtcPhyConfigureModeT6000(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    PAPPLE_TYPEC_PORT_STATE Port,
+    uint32_t Mode,
+    BOOLEAN Flipped
+    )
+{
+    if (Port->PortIndex >= NTASI_T6000_NUM_PORTS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Port->PipeState != APPLE_TYPEC_PIPE_DUMMY) {
+        (void)PipeSwitchToDummy(Ctx, Port, TRUE);
+    }
+
+    if (Mode == APPLE_TYPEC_MODE_OFF) {
+        AtcPhyUsb2PowerOff(Port);
+        (void)AtcPhyPowerOff(Port);
+        PipeEnableDummyPhy(Ctx, Port);
+        Port->ActivePhyMode = Mode;
+        Port->ActiveFlipped = Flipped;
+        Port->ReconfigCount++;
+        Port->LastError = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    BOOLEAN usb2HostRunning = FALSE;
+    if (Port->Usb2Phy != NULL) {
+        uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
+        uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
+        uint32_t wantSig = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS;
+        usb2HostRunning = (usbctl == USB2PHY_USBCTL_RUN && (sig & wantSig) == wantSig) ? TRUE : FALSE;
+    }
+    BOOLEAN forceUsb2Cycle = ntasi_t6000_should_cycle_usb2(
+        Port->ActivePhyMode, Port->ReconfigCount, usb2HostRunning ? true : false) ? TRUE : FALSE;
+    T6000EnsureUsb2HostOn(Ctx, Port, forceUsb2Cycle);
+
+    if (Mode != APPLE_TYPEC_MODE_USB3) {
+        (void)AtcPhyPowerOff(Port);
+        PipeEnableDummyPhy(Ctx, Port);
+        Port->ActivePhyMode = Mode;
+        Port->ActiveFlipped = Flipped;
+        Port->ReconfigCount++;
+        Port->LastError = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    (void)AtcPhyPowerOff(Port);
+    DelayUs(100);
+    NTSTATUS st = AtcPhyPowerOn(Port);
+    if (!NT_SUCCESS(st)) {
+        Port->LastError = (uint32_t)st;
+        return st;
+    }
+
+    T6000ApplyAtcFuses(Ctx, Port);
+    ULONG nAxi = T6000ApplyAdtTunable(Ctx, Port->PortIndex, "tunable_ATC0AXI2AF", Port->Axi2af, 0x4000u);
+    ULONG nCmn = 0u;
+    for (size_t i = 0; i < ARRAYSIZE(ntasi_t6000_common_tunables); i++) {
+        const struct ntasi_t6000_tunable_spec *t = &ntasi_t6000_common_tunables[i];
+        nCmn += T6000ApplyAdtTunable(Ctx, Port->PortIndex, t->adt_name, Port->Core + t->reg_offset, t->reg_span);
+    }
+    int lnUsb = Flipped ? 1 : 0;
+    int lnDp  = Flipped ? 0 : 1;
+    ULONG nLn = 0u;
+    for (size_t i = 0; i < 4; i++) {
+        const struct ntasi_t6000_tunable_spec *t = &ntasi_t6000_usb_lane_tunables[lnUsb][i];
+        nLn += T6000ApplyAdtTunable(Ctx, Port->PortIndex, t->adt_name, Port->Core + t->reg_offset, t->reg_span);
+    }
+    nLn += T6000ApplyAdtTunable(Ctx, Port->PortIndex,
+                                ntasi_t6000_dp_lane_tx_tunable[lnDp].adt_name,
+                                Port->Core + ntasi_t6000_dp_lane_tx_tunable[lnDp].reg_offset,
+                                ntasi_t6000_dp_lane_tx_tunable[lnDp].reg_span);
+
+    /* Post-tunable T8103/T6000 wake sequence (aura/src/dcp/atc_phy_t8103.c:683-707). */
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_AUSPLL_FSM_CTRL, 0x1FE000u);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_AUSPLL_APB_CMD_OV, NTASI_ATCPHY_T6000_AUSPLL_APB_CMD_UNK28);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_CFG0, NTASI_ATCPHY_T6000_CFG0_CMN_SML_OV);
+    DelayUs(10);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_CFG0, NTASI_ATCPHY_T6000_CFG0_CMN_BIG_OV);
+    DelayUs(10);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_CFG0, NTASI_ATCPHY_T6000_CFG0_CMN_CLAMP_OV);
+    DelayUs(10);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_SLEEP_CTRL, NTASI_ATCPHY_T6000_SLEEP_CTRL_TX_SML_OV);
+    DelayUs(10);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_SLEEP_CTRL, NTASI_ATCPHY_T6000_SLEEP_CTRL_TX_BIG_OV);
+    DelayUs(10);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_SLEEP_CTRL, NTASI_ATCPHY_T6000_SLEEP_CTRL_TX_CLAMP_OV);
+    DelayUs(10);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_CFG0, NTASI_ATCPHY_T6000_CFG0_RX_BIG_OV);
+    DelayUs(10);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_CFG0, NTASI_ATCPHY_T6000_CFG0_RX_SML_OV);
+    DelayUs(10);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_CFG0, NTASI_ATCPHY_T6000_CFG0_RX_CLAMP_OV);
+    DelayUs(10);
+
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_CIO3PLL_CLK_CTRL,
+             NTASI_ATCPHY_T6000_CIO3PLL_CLK_PCLK_EN | NTASI_ATCPHY_T6000_CIO3PLL_CLK_REFCLK_EN);
+
+    uint32_t laneMode = 0u, crossbar = 0u;
+    bool laneSwap = false;
+    ntasi_t6000_usb3_lane_config(Flipped ? true : false, &laneMode, &crossbar, &laneSwap);
+    RegMask32(Port->Core, NTASI_ATCPHY_T6000_LANE_MODE, 0xFFFu, laneMode);
+    RegMask32(Port->Core, NTASI_ATCPHY_T6000_CROSSBAR, 0x3FFFFu, crossbar);
+    if (laneSwap) {
+        RegSet32(Port->Core, NTASI_ATCPHY_T6000_MISC, NTASI_ATCPHY_T6000_MISC_LANE_SWAP);
+    } else {
+        RegClear32(Port->Core, NTASI_ATCPHY_T6000_MISC, NTASI_ATCPHY_T6000_MISC_LANE_SWAP);
+    }
+    RegClear32(Port->Core, NTASI_ATCPHY_T6000_LN0_RX_TOP_PMAFSM, NTASI_ATCPHY_T6000_PMAFSM_PCS_OV);
+    RegClear32(Port->Core, NTASI_ATCPHY_T6000_LN1_RX_TOP_PMAFSM, NTASI_ATCPHY_T6000_PMAFSM_PCS_OV);
+    DelayUs(10);
+    RegSet32(Port->Core, NTASI_ATCPHY_T6000_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+    DelayUs(50);
+
+    T6000Dwc3SetupCioAndSusphy(Ctx->Dwc3Base[Port->PortIndex]);
+    st = T6000HostBistAndSwitchUsb3(Ctx, Port);
+    if (!NT_SUCCESS(st)) {
+        (void)PipeSwitchToDummy(Ctx, Port, FALSE);
+        Port->LastError = (uint32_t)st;
+        return st;
+    }
+
+    Port->ActivePhyMode = APPLE_TYPEC_MODE_USB3;
+    Port->ActiveFlipped = Flipped;
+    Port->ReconfigCount++;
+    Port->LastError = 0u;
+    TYPEC_LOG(DPFLTR_INFO_LEVEL,
+              "T6000 port%u: USB3 active flip=%u tunables=(%lu,%lu,%lu) MUX=0x%x STAT=0x%x\n",
+              Port->PortIndex, Flipped ? 1u : 0u, nAxi, nCmn, nLn,
+              RegRead32(Port->Pipe, PIPE_MUX_CTRL),
+              RegRead32(Port->Core, NTASI_ATCPHY_T6000_PHY_STAT));
+    return STATUS_SUCCESS;
+}
+
+static void UpdatePortSnapshot(PAPPLE_TYPEC_PORT_STATE Port, BOOLEAN IsT8103Phy,
+                               BOOLEAN AtcPowerOn,
+                               uint32_t ModeCc,
                                uint32_t Status, uint32_t DataStatus,
                                uint32_t PwrStatus, uint32_t ActivePdo,
                                uint32_t Vid, uint32_t Pid)
@@ -1580,18 +2245,23 @@ static void UpdatePortSnapshot(PAPPLE_TYPEC_PORT_STATE Port, uint32_t ModeCc,
     s->OverrideMode    = Port->OverrideMode;
     s->ActivePhyMode   = Port->ActivePhyMode;
     s->PipeState       = Port->PipeState;
-    if (Port->Core != NULL) {
-        s->RegPowerCtrl = RegRead32(Port->Core, ATCPHY_POWER_CTRL);
-        s->RegLaneMode  = RegRead32(Port->Core, ACIOPHY_LANE_MODE_T8122);
-        s->RegCrossbar  = RegRead32(Port->Core, ACIOPHY_CROSSBAR_T8122);
-        s->RegRcal1     = RegRead32(Port->Core, AUS_COMMON_DIG_RCAL1);
+    if (AtcPowerOn && Port->Core != NULL) {
+        uint32_t pwr = RegRead32(Port->Core, ATCPHY_POWER_CTRL);
+        s->RegPowerCtrl = pwr;
+        const uint32_t apbReadyMask =
+            ATCPHY_POWER_SLEEP_SMALL | ATCPHY_POWER_SLEEP_BIG | ATCPHY_POWER_APB_RESET_N;
+        if ((pwr & apbReadyMask) == apbReadyMask && (pwr & ATCPHY_POWER_CLAMP_EN) == 0u) {
+            s->RegLaneMode = RegRead32(Port->Core, IsT8103Phy ? NTASI_ATCPHY_T6000_LANE_MODE : ACIOPHY_LANE_MODE_T8122);
+            s->RegCrossbar = RegRead32(Port->Core, IsT8103Phy ? NTASI_ATCPHY_T6000_CROSSBAR  : ACIOPHY_CROSSBAR_T8122);
+            s->RegRcal1    = RegRead32(Port->Core, IsT8103Phy ? NTASI_ATCPHY_T6000_PHY_STAT  : AUS_COMMON_DIG_RCAL1);
+        }
     }
-    if (Port->Pipe != NULL) {
+    if (AtcPowerOn && Port->Pipe != NULL) {
         s->RegPipeMux = RegRead32(Port->Pipe, PIPE_MUX_CTRL);
         s->RegPipeAon = RegRead32(Port->Pipe, PIPE_AON_GEN);
         s->RegPipeNso = RegRead32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE);
     }
-    if (Port->Usb2Phy != NULL) {
+    if (AtcPowerOn && Port->Usb2Phy != NULL) {
         s->RegUsb2UsbCtl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL);
         s->RegUsb2Ctl    = RegRead32(Port->Usb2Phy, USB2PHY_CTL);
         s->RegUsb2Sig    = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
@@ -1651,19 +2321,36 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
     uint8_t  evBuf[11] = { 0 };
     uint8_t  rxId[24]  = { 0 };
 
-    /* Acknowledge any pending Ace3 interrupt event bits */
-    if (NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_INT_EVENT1, evBuf, 11))) {
+    /* Acknowledge any pending Ace3 interrupt event bits (skip in T6000 read-only mode) */
+    BOOLEAN t6000ReadOnly = (Ctx->Profile != NULL && Ctx->Profile->IsT6000I2c &&
+                             (Ctx->T6000PortEnableMask & (1u << Port->PortIndex)) == 0u);
+    size_t irqLen = (Ctx->Profile != NULL && Ctx->Profile->IsT6000I2c) ? 9u : 11u;
+    if (!t6000ReadOnly && NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_INT_EVENT1, evBuf, irqLen))) {
         BOOLEAN any = FALSE;
-        for (int i = 0; i < 11; i++) {
+        for (size_t i = 0; i < irqLen; i++) {
             if (evBuf[i] != 0) any = TRUE;
         }
         if (any) {
-            (void)Ace3WriteReg(Ctx, Port, ACE3_REG_INT_CLEAR1, evBuf, 11);
+            (void)Ace3WriteReg(Ctx, Port, ACE3_REG_INT_CLEAR1, evBuf, irqLen);
         }
     }
 
+    BOOLEAN isT6000 = (Ctx->Profile != NULL && Ctx->Profile->IsT6000I2c);
+    BOOLEAN atcPowerOn = TRUE;
+    if (isT6000) {
+        atcPowerOn = (Port->PortIndex < NTASI_T6000_NUM_PORTS &&
+                      T6000PmgrDomainActive(Ctx->PmgrAtcBase, kT6000AtcCommonPmgrOff[Port->PortIndex]))
+                         ? TRUE
+                         : FALSE;
+    }
+
     (void)Ace3ReadReg(Ctx, Port, ACE3_REG_MODE, (uint8_t *)&modeCc, 4);
-    if (!NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&status, 4))) {
+    NTSTATUS statusRd = Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&status, 4);
+    if (!NT_SUCCESS(statusRd)) {
+        if (t6000ReadOnly) {
+            Port->LastError = (uint32_t)statusRd;
+            UpdatePortSnapshot(Port, TRUE, atcPowerOn, modeCc, 0u, 0u, 0u, 0u, 0u, 0u);
+        }
         return;
     }
     (void)Ace3ReadReg(Ctx, Port, ACE3_REG_DATA_STATUS, (uint8_t *)&dataStatus, 4);
@@ -1678,6 +2365,14 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         RtlCopyMemory(&prodVdo, rxId + 9, 4);
         vid = idHdr & 0xFFFFu;
         pid = (prodVdo >> 16) & 0xFFFFu;
+    }
+
+    if (t6000ReadOnly) {
+        Port->LastAceStatus     = status;
+        Port->LastAceDataStatus = dataStatus;
+        Port->LastError         = 0u;
+        UpdatePortSnapshot(Port, TRUE, atcPowerOn, modeCc, status, dataStatus, pwrStatus, activePdo, vid, pid);
+        return;
     }
 
     BOOLEAN plugPresent = (status & ACE3_STATUS_PLUG_PRESENT) != 0;
@@ -1841,6 +2536,8 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         if (Port->ForceFlip) {
             flipped = Port->ForcedFlipped;
         }
+    } else if (isT6000) {
+        desiredMode = ntasi_t6000_classify_mode(status, dataStatus, NULL, NULL);
     } else if (plugPresent) {
         if ((dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0) {
             desiredMode = APPLE_TYPEC_MODE_USB4;
@@ -1879,7 +2576,9 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
                 }
             }
             WdfWaitLockAcquire(Ctx->DpLock, NULL);
-            NTSTATUS cfgSt = AtcPhyConfigureMode(Ctx, Port, desiredMode, flipped);
+            NTSTATUS cfgSt = Ctx->Profile->IsT8103Phy
+                                 ? AtcPhyConfigureModeT6000(Ctx, Port, desiredMode, flipped)
+                                 : AtcPhyConfigureMode(Ctx, Port, desiredMode, flipped);
             WdfWaitLockRelease(Ctx->DpLock);
             if (!NT_SUCCESS(cfgSt)) {
                 Port->ModeRetryCooldown = 20u; /* ~2s backoff so failed PHY transitions cannot starve IOCTLs */
@@ -1935,7 +2634,8 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
 
     Port->LastAceStatus     = status;
     Port->LastAceDataStatus = dataStatus;
-    UpdatePortSnapshot(Port, modeCc, status, dataStatus, pwrStatus, activePdo, vid, pid);
+    UpdatePortSnapshot(Port, Ctx->Profile != NULL ? Ctx->Profile->IsT8103Phy : FALSE,
+                       atcPowerOn, modeCc, status, dataStatus, pwrStatus, activePdo, vid, pid);
 }
 
 /* Power-only MagSafe 3 HPM (hpm5): SPMI status/contract poll without any ATCPHY/USB/DP touches. */
@@ -1952,13 +2652,15 @@ static void PollMagSafeLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, BOOLEAN ForceDeta
     uint8_t pstate = 0xFFu;
     APPLE_TYPEC_MAGSAFE_STATUS snap = Ctx->MagSafeStatus;
 
-    if (NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_INT_EVENT1, evBuf, 11))) {
+    BOOLEAN t6000MsRo = (Ctx->Profile != NULL && Ctx->Profile->IsT6000I2c && Ctx->T6000PortEnableMask == 0u);
+    size_t irqLen = (Ctx->Profile != NULL && Ctx->Profile->IsT6000I2c) ? 9u : 11u;
+    if (!t6000MsRo && NT_SUCCESS(Ace3ReadReg(Ctx, ms, ACE3_REG_INT_EVENT1, evBuf, irqLen))) {
         BOOLEAN any = FALSE;
-        for (int i = 0; i < 11; i++) {
+        for (size_t i = 0; i < irqLen; i++) {
             if (evBuf[i] != 0) any = TRUE;
         }
         if (any) {
-            (void)Ace3WriteReg(Ctx, ms, ACE3_REG_INT_CLEAR1, evBuf, 11);
+            (void)Ace3WriteReg(Ctx, ms, ACE3_REG_INT_CLEAR1, evBuf, irqLen);
         }
         RtlCopyMemory(&snap.IntEventLo, evBuf, 4);
         RtlCopyMemory(&snap.IntEventHi, evBuf + 4, 4);
@@ -2286,6 +2988,11 @@ VOID AppleTypeCEvtIoDeviceControl(
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[in->PortIndex];
+                if (ctx->Profile->IsT6000I2c &&
+                    (ctx->T6000PortEnableMask & (1u << in->PortIndex)) == 0u) {
+                    status = STATUS_ACCESS_DENIED;
+                    break;
+                }
                 port->OverrideMode  = in->Mode;
                 port->ForceFlip     = in->ForceFlip ? TRUE : FALSE;
                 port->ForcedFlipped = in->Flipped ? TRUE : FALSE;
@@ -2304,7 +3011,10 @@ VOID AppleTypeCEvtIoDeviceControl(
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[in->PortIndex];
-                if (port->ProxyUsb4Only) {
+                if (ctx->Profile->IsT6000I2c &&
+                    (ctx->T6000PortEnableMask & (1u << in->PortIndex)) == 0u) {
+                    status = STATUS_ACCESS_DENIED;
+                } else if (port->ProxyUsb4Only) {
                     status = STATUS_SUCCESS;
                 } else if (in->PipeTarget == APPLE_TYPEC_PIPE_DUMMY) {
                     status = PipeSwitchToDummy(ctx, port, TRUE);
@@ -2352,6 +3062,46 @@ VOID AppleTypeCEvtIoDeviceControl(
         break;
     }
 
+    case IOCTL_APPLE_TYPEC_GET_DWC3_DIAG: {
+        APPLE_TYPEC_DWC3_DIAG_RESPONSE *out = NULL;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (NT_SUCCESS(status)) {
+            RtlZeroMemory(out, sizeof(*out));
+            for (uint32_t p = 0u; p < NTASI_T6000_NUM_PORTS; p++) {
+                if (!ctx->Ports[p].Present || !ctx->Profile->IsT6000I2c) {
+                    continue;
+                }
+                if (T6000PmgrDomainActive(ctx->PmgrAtcBase, kT6000AtcCommonPmgrOff[p]) &&
+                    ctx->Dwc3Base[p] != NULL) {
+                    volatile uint8_t *d = ctx->Dwc3Base[p];
+                    uint32_t cap = RegRead32(d, 0x00u) & 0xFFu;
+                    out->Ports[p].Valid     = 1u;
+                    out->Ports[p].CapLength = cap;
+                    if (cap >= 0x20u && cap <= 0x80u) {
+                        out->Ports[p].UsbCmd  = RegRead32(d, cap + 0x00u);
+                        out->Ports[p].UsbSts  = RegRead32(d, cap + 0x04u);
+                        out->Ports[p].PortSc1 = RegRead32(d, cap + 0x400u);
+                        out->Ports[p].PortSc2 = RegRead32(d, cap + 0x410u);
+                    }
+                    out->Ports[p].GCtl         = RegRead32(d, 0xC110u);
+                    out->Ports[p].GUsb2PhyCfg  = RegRead32(d, 0xC200u);
+                    out->Ports[p].GUsb3PipeCtl = RegRead32(d, 0xC2C0u);
+                    if (ctx->Ports[p].Usb2Phy != NULL) {
+                        out->Ports[p].Usb2MiscTune = RegRead32(ctx->Ports[p].Usb2Phy, USB2PHY_MISCTUNE);
+                        out->Ports[p].Usb2Sig      = RegRead32(ctx->Ports[p].Usb2Phy, USB2PHY_SIG);
+                    }
+                    out->Ports[p].Usb2Tunables = ctx->Ports[p].Usb2TunablesApplied;
+                    uint8_t ps = 0xFFu;
+                    (void)Ace3ReadReg(ctx, &ctx->Ports[p], ACE3_REG_POWER_STATE, &ps, 1);
+                    out->Ports[p].HpmPstate = ps;
+                }
+            }
+            bytesReturned = sizeof(*out);
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
+
     case IOCTL_APPLE_TYPEC_FORCE_POLL: {
         for (uint32_t i = 0; i < APPLE_TYPEC_MAX_PORTS; i++) {
             PollOnePortLocked(ctx, &ctx->Ports[i], TRUE);
@@ -2380,6 +3130,200 @@ static volatile uint8_t *MapMmio(PHYSICAL_ADDRESS Pa, ULONG Len, BOOLEAN Cached)
         Cached ? (PAGE_READONLY) : (PAGE_READWRITE | PAGE_NOCACHE));
 }
 
+static NTSTATUS AppleTypeCPrepareT6000Hardware(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    WDFDEVICE Device
+    )
+{
+    PHYSICAL_ADDRESS adtPhys;
+    uint64_t mmfr0 = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 7, 0));
+    uint64_t adtPa = AppleAdtAuraEl2PaFromMmfr0(mmfr0);
+    uint8_t *probe;
+    uint8_t *full;
+    uint32_t chipId = 0u;
+    uint32_t mapBytes = 0u;
+    T6000_ADT_SCAN scan;
+    WDFKEY key = NULL;
+    ULONG maskVal = 0u;
+
+    adtPhys.QuadPart = (LONGLONG)adtPa;
+    probe = (uint8_t *)MmMapIoSpaceEx(adtPhys, APPLE_ADT_PROBE_BYTES, PAGE_READONLY);
+    if (probe == NULL) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "T6000: failed to map ADT probe at 0x%llx\n", adtPa);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    chipId = AppleAdtDetectChipId(probe, APPLE_ADT_PROBE_BYTES);
+    MmUnmapIoSpace(probe, APPLE_ADT_PROBE_BYTES);
+    if (chipId != 0x6000u) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "T6000: unexpected ADT chip-id 0x%x\n", chipId);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    mapBytes = AppleAdtMapBytesForChip(chipId);
+    full = (uint8_t *)MmMapIoSpaceEx(adtPhys, mapBytes, PAGE_READONLY);
+    if (full == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Ctx->T6000Tunables = (T6000_CACHED_TUNABLE *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        T6000_MAX_CACHED_TUNABLES * sizeof(T6000_CACHED_TUNABLE),
+        APPLE_TYPEC_TAG);
+    Ctx->T6000TunableBlob = (uint8_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        T6000_TUNABLE_BLOB_CAP,
+        APPLE_TYPEC_TAG);
+    if (Ctx->T6000Tunables == NULL || Ctx->T6000TunableBlob == NULL) {
+        MmUnmapIoSpace(full, mapBytes);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    Ctx->T6000TunableBlobCap = T6000_TUNABLE_BLOB_CAP;
+    Ctx->T6000TunableBlobLen = 0u;
+    Ctx->T6000TunableCount   = 0u;
+
+    RtlZeroMemory(&scan, sizeof(scan));
+    scan.Ctx = Ctx;
+    (void)AppleAdtWalkProps(full, mapBytes, T6000AdtScanCallback, &scan);
+    MmUnmapIoSpace(full, mapBytes);
+    if (scan.RangeCount == 0u || scan.I2c0Bus == 0u) {
+        TYPEC_LOG(DPFLTR_ERROR_LEVEL, "T6000: ADT missing /arm-io ranges (%u) or i2c0 (0x%llx)\n",
+                  scan.RangeCount, scan.I2c0Bus);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    Ctx->RuntimeProfile = kTypecProfileT6000;
+    for (uint32_t p = 0u; p < NTASI_T6000_NUM_PORTS; p++) {
+        if (scan.HpmAddr[p] != 0u) {
+            Ctx->RuntimeProfile.HpmUsid[p] = scan.HpmAddr[p];
+        }
+    }
+    if (scan.MagSafeAddr != 0u) {
+        Ctx->RuntimeProfile.MagSafeHpmUsid = scan.MagSafeAddr;
+    }
+    Ctx->Profile = &Ctx->RuntimeProfile;
+    Ctx->T6000DirectAdt = TRUE;
+    Ctx->T6000PortEnableMask = 0x7u; /* All 3 ports enabled by default; SNK/UFP & charge-only stay OFF. */
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        DECLARE_CONST_UNICODE_STRING(maskName, L"PortEnableMask");
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &maskName, &maskVal))) {
+            Ctx->T6000PortEnableMask = maskVal & 0x7u;
+        }
+        WdfRegistryClose(key);
+    }
+
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)T6000_PMGR_PA;
+    Ctx->PmgrAtcBase = MapMmio(pa, T6000_PMGR_LEN, FALSE);
+    Ctx->PmgrAtcLen  = T6000_PMGR_LEN;
+
+    pa.QuadPart = (LONGLONG)T6000_PMGR_EAST_PA;
+    Ctx->PmgrNubBase = MapMmio(pa, T6000_PMGR_LEN, FALSE);
+    Ctx->PmgrNubLen  = T6000_PMGR_LEN;
+
+    uint64_t i2c0Pa = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.I2c0Bus, 0x4000u);
+    pa.QuadPart = (LONGLONG)i2c0Pa;
+    Ctx->I2c0Base = MapMmio(pa, 0x4000u, FALSE);
+    Ctx->I2c0Len  = 0x4000u;
+
+    BOOLEAN efuseCovered = FALSE;
+    for (uint32_t i = 0u; i < scan.RangeCount; i++) {
+        uint64_t lo = scan.Ranges[i].ParentAddr;
+        uint64_t sz = scan.Ranges[i].Size;
+        if (NTASI_T6000_EFUSE_BASE_PA >= lo &&
+            (NTASI_T6000_EFUSE_BASE_PA - lo) <= sz &&
+            NTASI_T6000_EFUSE_LEN <= sz - (NTASI_T6000_EFUSE_BASE_PA - lo)) {
+            efuseCovered = TRUE;
+            break;
+        }
+    }
+    if (efuseCovered) {
+        pa.QuadPart = (LONGLONG)NTASI_T6000_EFUSE_BASE_PA;
+        Ctx->EfuseBase = MapMmio(pa, NTASI_T6000_EFUSE_LEN, FALSE);
+        Ctx->EfuseLen  = (Ctx->EfuseBase != NULL) ? NTASI_T6000_EFUSE_LEN : 0u;
+    } else {
+        TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                  "T6000: efuse PA 0x%llx outside /arm-io ranges; skipping fuse reads\n",
+                  NTASI_T6000_EFUSE_BASE_PA);
+        Ctx->EfuseBase = NULL;
+        Ctx->EfuseLen  = 0u;
+    }
+
+    if (Ctx->PmgrAtcBase == NULL || Ctx->PmgrNubBase == NULL || Ctx->I2c0Base == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    for (uint32_t p = 0u; p < NTASI_T6000_NUM_PORTS; p++) {
+        PAPPLE_TYPEC_PORT_STATE port = &Ctx->Ports[p];
+        if (scan.AtcCoreBus[p] == 0u || scan.AtcAxi2afBus[p] == 0u ||
+            scan.AtcUsb2Bus[p] == 0u || scan.DrdPipeBus[p] == 0u || scan.DrdDwc3Bus[p] == 0u) {
+            TYPEC_LOG(DPFLTR_ERROR_LEVEL, "T6000: port%u missing ADT regs\n", p);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        RtlZeroMemory(port, sizeof(*port));
+        port->Present   = TRUE;
+        port->PortIndex = p;
+        port->SpmiBus   = 0u;
+        port->HpmUsid   = Ctx->Profile->HpmUsid[p];
+        port->HpmAwake  = TRUE;
+
+        uint64_t corePa   = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.AtcCoreBus[p], 0x4C000u);
+        uint64_t axiPa    = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.AtcAxi2afBus[p], 0x4000u);
+        uint64_t usb2Pa   = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.AtcUsb2Bus[p], 0x4000u);
+        uint64_t pipePa   = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.DrdPipeBus[p], 0x4000u);
+        uint64_t dwc3Pa   = AppleAdtTranslateArmIoAddr(scan.Ranges, scan.RangeCount, scan.DrdDwc3Bus[p], 0x10000u);
+
+        pa.QuadPart = (LONGLONG)corePa; port->CorePa = pa;
+        port->Core    = MapMmio(pa, 0x4C000u, FALSE); port->CoreLen    = 0x4C000u;
+        if (axiPa == T6000_VGIC_DIST_PA) {
+            /* Port 2 axi2af overlaps T6000 vGIC distributor IPA 0xF00000000. */
+            port->Axi2af    = NULL;
+            port->Axi2afLen = 0u;
+        } else {
+            pa.QuadPart = (LONGLONG)axiPa;
+            port->Axi2af    = MapMmio(pa, 0x4000u, FALSE);
+            port->Axi2afLen = 0x4000u;
+        }
+        pa.QuadPart = (LONGLONG)usb2Pa;
+        port->Usb2Phy = MapMmio(pa, 0x4000u, FALSE);  port->Usb2PhyLen = 0x4000u;
+        pa.QuadPart = (LONGLONG)pipePa;
+        port->Pipe    = MapMmio(pa, 0x4000u, FALSE);  port->PipeLen    = 0x4000u;
+        pa.QuadPart = (LONGLONG)dwc3Pa;
+        Ctx->Dwc3Base[p] = MapMmio(pa, 0x10000u, FALSE); Ctx->Dwc3Len[p] = 0x10000u;
+
+        if (!port->Core || (axiPa != T6000_VGIC_DIST_PA && !port->Axi2af) ||
+            !port->Usb2Phy || !port->Pipe || !Ctx->Dwc3Base[p]) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+        port->PipeState     = APPLE_TYPEC_PIPE_DUMMY;
+    }
+
+    RtlZeroMemory(&Ctx->MagSafePort, sizeof(Ctx->MagSafePort));
+    RtlZeroMemory(&Ctx->MagSafeStatus, sizeof(Ctx->MagSafeStatus));
+    Ctx->MagSafePort.Present   = TRUE;
+    Ctx->MagSafePort.PortIndex = APPLE_TYPEC_MAGSAFE_PORT_INDEX;
+    Ctx->MagSafePort.HpmUsid   = Ctx->Profile->MagSafeHpmUsid;
+    Ctx->MagSafePort.HpmAwake  = TRUE;
+    Ctx->MagSafeStatus.Present = 1u;
+    Ctx->MagSafeStatus.HpmUsid = Ctx->Profile->MagSafeHpmUsid;
+
+    Ctx->ChipId               = 0x6000u;
+    Ctx->BoardId              = scan.BoardId;
+    Ctx->GuestPortMask        = 0x7u;
+    Ctx->ProxyUsb4PortMask    = 0u;
+    Ctx->HandoffValid         = TRUE;
+    Ctx->T6000AdtTunablesFound = scan.TunablePropsFound;
+    Ctx->HandoffSections      = scan.TunablePropsFound;
+
+    TYPEC_LOG(DPFLTR_INFO_LEVEL,
+              "T6000 ready: board=0x%x i2c0=0x%llx hpm=(0x%x,0x%x,0x%x,ms=0x%x) tunables=%u enable_mask=0x%x\n",
+              scan.BoardId, i2c0Pa, Ctx->Profile->HpmUsid[0], Ctx->Profile->HpmUsid[1],
+              Ctx->Profile->HpmUsid[2], Ctx->Profile->MagSafeHpmUsid,
+              scan.TunablePropsFound, Ctx->T6000PortEnableMask);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AppleTypeCEvtDevicePrepareHardware(
     WDFDEVICE Device,
     WDFCMRESLIST ResourcesRaw,
@@ -2401,6 +3345,9 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
     }
 
     TYPEC_LOG(DPFLTR_INFO_LEVEL, "PrepareHardware: %lu memory resources\n", memCount);
+    if (memCount == 0) {
+        return AppleTypeCPrepareT6000Hardware(ctx, Device);
+    }
     if (memCount < 4) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "expected >= 4 memory resources, got %lu\n", memCount);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -2589,6 +3536,23 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
     UnmapIf(&ctx->SpmiBase[1], &ctx->SpmiLen[1]);
     UnmapIf(&ctx->PmgrNubBase, &ctx->PmgrNubLen);
     UnmapIf(&ctx->PmgrAtcBase, &ctx->PmgrAtcLen);
+    UnmapIf(&ctx->I2c0Base, &ctx->I2c0Len);
+    UnmapIf(&ctx->EfuseBase, &ctx->EfuseLen);
+    for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        UnmapIf(&ctx->Dwc3Base[p], &ctx->Dwc3Len[p]);
+    }
+    if (ctx->T6000TunableBlob != NULL) {
+        ExFreePoolWithTag(ctx->T6000TunableBlob, APPLE_TYPEC_TAG);
+        ctx->T6000TunableBlob = NULL;
+        ctx->T6000TunableBlobLen = 0u;
+        ctx->T6000TunableBlobCap = 0u;
+    }
+    if (ctx->T6000Tunables != NULL) {
+        ExFreePoolWithTag(ctx->T6000Tunables, APPLE_TYPEC_TAG);
+        ctx->T6000Tunables = NULL;
+        ctx->T6000TunableCount = 0u;
+    }
+    ctx->T6000I2cPowerOk = FALSE;
     if (ctx->HandoffBase != NULL && ctx->HandoffLen != 0) {
         MmUnmapIoSpace(ctx->HandoffBase, ctx->HandoffLen);
         ctx->HandoffBase = NULL;
@@ -2661,9 +3625,12 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
         WdfWaitLockRelease(ctx->DpLock);
     }
     ctx->HibernateExit = FALSE;
-    ctx->AuraUsbProxyCtlSupported = QueryAuraUsbProxyCtlCap();
+    ctx->AuraUsbProxyCtlSupported = ctx->Profile->IsT6000I2c ? FALSE : QueryAuraUsbProxyCtlCap();
     TYPEC_LOG(DPFLTR_INFO_LEVEL, "D0Entry: AuraUsbProxyCtlSupported=%u\n",
               ctx->AuraUsbProxyCtlSupported ? 1u : 0u);
+    if (ctx->Profile->IsT6000I2c) {
+        (void)T6000EnsureI2c0Power(ctx);
+    }
 
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
         PAPPLE_TYPEC_PORT_STATE port = &ctx->Ports[p];
@@ -2671,7 +3638,18 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
             continue;
         }
         /* Wake guest Ace3 HPM, ensure S0 power state (SSPS 0), and bring up ATCPHY! */
-        if (NT_SUCCESS(SpmiWakeup(ctx, port->SpmiBus, port->HpmUsid))) {
+        if (ctx->Profile->IsT6000I2c && (ctx->T6000PortEnableMask & (1u << p)) != 0u) {
+            uint32_t modeCc = 0u;
+            uint8_t pstate = 0xFFu;
+            (void)Ace3ReadReg(ctx, port, ACE3_REG_MODE, (uint8_t *)&modeCc, 4);
+            if (modeCc != 0x614D4244u /* 'DBMa' */ &&
+                NT_SUCCESS(Ace3ReadReg(ctx, port, ACE3_REG_POWER_STATE, &pstate, 1)) &&
+                pstate != 0u && pstate != 0xFFu) {
+                uint8_t s0 = 0u;
+                (void)Ace3Exec4cc(ctx, port, "SSPS", &s0, 1, NULL, 0);
+            }
+        } else if (!ctx->Profile->IsT6000I2c &&
+                   NT_SUCCESS(SpmiWakeup(ctx, port->SpmiBus, port->HpmUsid))) {
             port->HpmAwake = TRUE;
             uint32_t modeCc = 0;
             uint8_t pstate = 0xFF;
@@ -2690,31 +3668,33 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
 
     if (ctx->MagSafePort.Present) {
         PAPPLE_TYPEC_PORT_STATE ms = &ctx->MagSafePort;
-        NTSTATUS wakeSt = SpmiWakeup(ctx, ms->SpmiBus, ms->HpmUsid);
-        ctx->MagSafeStatus.WakeStatus = (uint32_t)wakeSt;
-        ctx->MagSafeStatus.SspsStatus = (uint32_t)STATUS_SUCCESS;
-        if (NT_SUCCESS(wakeSt)) {
-            ms->HpmAwake = TRUE;
-            uint32_t modeCc = 0, preStatus = 0;
-            uint8_t pstate = 0xFFu;
-            (void)Ace3ReadReg(ctx, ms, ACE3_REG_MODE, (uint8_t *)&modeCc, 4);
-            (void)Ace3ReadReg(ctx, ms, ACE3_REG_POWER_STATE, &pstate, 1);
-            (void)Ace3ReadReg(ctx, ms, ACE3_REG_STATUS, (uint8_t *)&preStatus, 4);
-            ctx->MagSafeStatus.PreWakeMode       = modeCc;
-            ctx->MagSafeStatus.PreWakePowerState = pstate;
-            ctx->MagSafeStatus.PreWakeStatus     = preStatus;
-            if (modeCc != 0x614D4244u /* 'DBMa' */ && pstate != 0u && pstate != 0xFFu) {
-                uint8_t s0 = 0u;
-                NTSTATUS sspsSt = Ace3Exec4cc(ctx, ms, "SSPS", &s0, 1, NULL, 0);
-                ctx->MagSafeStatus.SspsStatus = (uint32_t)sspsSt;
+        if (!ctx->Profile->IsT6000I2c) {
+            NTSTATUS wakeSt = SpmiWakeup(ctx, ms->SpmiBus, ms->HpmUsid);
+            ctx->MagSafeStatus.WakeStatus = (uint32_t)wakeSt;
+            ctx->MagSafeStatus.SspsStatus = (uint32_t)STATUS_SUCCESS;
+            if (NT_SUCCESS(wakeSt)) {
+                ms->HpmAwake = TRUE;
+                uint32_t modeCc = 0, preStatus = 0;
+                uint8_t pstate = 0xFFu;
+                (void)Ace3ReadReg(ctx, ms, ACE3_REG_MODE, (uint8_t *)&modeCc, 4);
+                (void)Ace3ReadReg(ctx, ms, ACE3_REG_POWER_STATE, &pstate, 1);
+                (void)Ace3ReadReg(ctx, ms, ACE3_REG_STATUS, (uint8_t *)&preStatus, 4);
+                ctx->MagSafeStatus.PreWakeMode       = modeCc;
+                ctx->MagSafeStatus.PreWakePowerState = pstate;
+                ctx->MagSafeStatus.PreWakeStatus     = preStatus;
+                if (modeCc != 0x614D4244u /* 'DBMa' */ && pstate != 0u && pstate != 0xFFu) {
+                    uint8_t s0 = 0u;
+                    NTSTATUS sspsSt = Ace3Exec4cc(ctx, ms, "SSPS", &s0, 1, NULL, 0);
+                    ctx->MagSafeStatus.SspsStatus = (uint32_t)sspsSt;
+                }
+                TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                          "MagSafe3 D0Entry: bus=%u usid=0x%02x preMode=0x%08x prePstate=0x%02x preSt=0x%08x sspsSt=0x%08x\n",
+                          ms->SpmiBus, ms->HpmUsid, modeCc, pstate, preStatus, ctx->MagSafeStatus.SspsStatus);
+            } else {
+                TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                          "MagSafe3 D0Entry: SpmiWakeup(bus=%u usid=0x%02x) failed 0x%08x\n",
+                          ms->SpmiBus, ms->HpmUsid, wakeSt);
             }
-            TYPEC_LOG(DPFLTR_INFO_LEVEL,
-                      "MagSafe3 D0Entry: bus=%u usid=0x%02x preMode=0x%08x prePstate=0x%02x preSt=0x%08x sspsSt=0x%08x\n",
-                      ms->SpmiBus, ms->HpmUsid, modeCc, pstate, preStatus, ctx->MagSafeStatus.SspsStatus);
-        } else {
-            TYPEC_LOG(DPFLTR_WARNING_LEVEL,
-                      "MagSafe3 D0Entry: SpmiWakeup(bus=%u usid=0x%02x) failed 0x%08x\n",
-                      ms->SpmiBus, ms->HpmUsid, wakeSt);
         }
         PollMagSafeLocked(ctx, TRUE);
     }
@@ -2804,6 +3784,13 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
                     hwIdBuf[i + 4] == L'6' && hwIdBuf[i + 5] == L'0' &&
                     hwIdBuf[i + 6] == L'3' && hwIdBuf[i + 7] == L'8') {
                     wantIrqs = 2u;
+                    break;
+                }
+                if (hwIdBuf[i + 0] == L'A' && hwIdBuf[i + 1] == L'U' &&
+                    hwIdBuf[i + 2] == L'R' && hwIdBuf[i + 3] == L'A' &&
+                    hwIdBuf[i + 4] == L'6' && hwIdBuf[i + 5] == L'0' &&
+                    hwIdBuf[i + 6] == L'0' && hwIdBuf[i + 7] == L'8') {
+                    wantIrqs = 0u;
                     break;
                 }
             }

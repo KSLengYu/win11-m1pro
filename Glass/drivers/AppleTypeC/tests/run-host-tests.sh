@@ -22,8 +22,11 @@ build_and_run() {
 
 compiler=${CC:-cc}
 build_and_run "$compiler" tps6598x AppleTypeCCore.c AppleTypeCCoreTests.c
+build_and_run "$compiler" typec-t6000 AppleTypeCT6000Core.c AppleTypeCT6000CoreTests.c
 
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang tps6598x-sanitize AppleTypeCCore.c AppleTypeCCoreTests.c \
+        -fsanitize=address,undefined
+    build_and_run clang typec-t6000-sanitize AppleTypeCT6000Core.c AppleTypeCT6000CoreTests.c \
         -fsanitize=address,undefined
 fi

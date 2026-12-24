@@ -50,6 +50,7 @@ DefaultDestDir = 13
 
 [SourceDisksFiles]
 AppleAopAudio.sys = 1,,
+AppleAopMicApo.dll = 1,,
 
 [Manufacturer]
 %ManufacturerName% = Models,NT$ARCH$.10.0...26100
@@ -62,9 +63,11 @@ AppleAopAudio.sys = 1,,
 Include = ks.inf,wdmaudio.inf
 Needs = KS.Registration,WDMAUDIO.Registration
 CopyFiles = DriverCopyFiles
+AddReg = AppleAopAudio_MicApo_AddReg
 
 [DriverCopyFiles]
 AppleAopAudio.sys
+AppleAopMicApo.dll
 
 [AppleAopAudio_Install.NT.Services]
 AddService = AppleAopAudio, %SPSVCINST_ASSOCSERVICE%, AppleAopAudio_Service
@@ -115,6 +118,41 @@ HKR, Parameters, SpeakerAudible, %REG_DWORD%, 1
 [AppleAopAudio_Install.NT.AddReg]
 HKR,, BootPolicy, %REG_DWORD%, 3
 
+[AppleAopAudio_MicApo_AddReg]
+HKCR, CLSID\%APPLE_MIC_APO_CLSID%,, 0, %AppleAopMicApo.FriendlyName%
+HKCR, CLSID\%APPLE_MIC_APO_CLSID%\InprocServer32,, 0, %13%\AppleAopMicApo.dll
+HKCR, CLSID\%APPLE_MIC_APO_CLSID%\InprocServer32, ThreadingModel, 0, "Both"
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, FriendlyName, 0, %AppleAopMicApo.FriendlyName%
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, Copyright, 0, %ProviderName%
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, MajorVersion, %REG_DWORD%, 1
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, MinorVersion, %REG_DWORD%, 0
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, Flags, %REG_DWORD%, 0x0000000C
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, MinInputConnections, %REG_DWORD%, 1
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, MaxInputConnections, %REG_DWORD%, 1
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, MinOutputConnections, %REG_DWORD%, 1
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, MaxOutputConnections, %REG_DWORD%, 1
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, MaxInstances, %REG_DWORD%, 0xFFFFFFFF
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, NumAPOInterfaces, %REG_DWORD%, 6
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, APOInterface0, 0, "{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}"
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, APOInterface1, 0, "{9E1D6A6D-DDBC-4E95-A4C7-AD64BA37846C}"
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, APOInterface2, 0, "{0E5ED805-ABA6-49C3-8F9A-2B8C889C4FA8}"
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, APOInterface3, 0, "{5FA00F27-ADD6-499A-8A9D-6B98521FA75B}"
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, APOInterface4, 0, "{BAFE99D2-7436-44CE-9E0E-4D89AFBFFF56}"
+HKCR, AudioEngine\AudioProcessingObjects\%APPLE_MIC_APO_CLSID%, APOInterface5, 0, "{C58B31CD-FC6A-4255-BC1F-AD29BB0A4A17}"
+
+[AppleAopAudio_Install.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%, "Apple Internal Microphone Array", AppleAopAudio.CaptureInterface
+AddInterface = %KSCATEGORY_CAPTURE%, "Apple Internal Microphone Array", AppleAopAudio.CaptureInterface
+
+[AppleAopAudio.CaptureInterface]
+AddReg = AppleAopAudio.Fx.AddReg
+
+[AppleAopAudio.Fx.AddReg]
+HKR,FX\0,%PKEY_FX_Association%,,%KSNODETYPE_MICROPHONE_ARRAY%
+HKR,FX\0,%PKEY_FX_ModeEffectClsid%,,%APPLE_MIC_APO_CLSID%
+HKR,FX\0,%PKEY_FX_FriendlyName%,,"%AppleAopMicApo.FriendlyName%"
+HKR,FX\0,%PKEY_MFX_ProcessingModes_Supported_For_Streaming%,%REG_MULTI_SZ%,%AUDIO_SIGNALPROCESSINGMODE_DEFAULT%,%AUDIO_SIGNALPROCESSINGMODE_COMMUNICATIONS%,%AUDIO_SIGNALPROCESSINGMODE_SPEECH%
+
 [AppleAopAudio_Install.NT.Wdf]
 KmdfService = AppleAopAudio, AppleAopAudio_Wdf
 
@@ -161,6 +199,19 @@ KmdfLibraryVersion = 1.33
 SPSVCINST_ASSOCSERVICE = 0x00000002
 REG_DWORD = 0x00010001
 REG_DWORD_NOCLOBBER = 0x00010003
+REG_MULTI_SZ = 0x00010000
+KSCATEGORY_AUDIO = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_CAPTURE = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSNODETYPE_MICROPHONE_ARRAY = "{DFF21BE5-F70F-11D0-B917-00A0C9223196}"
+APPLE_MIC_APO_CLSID = "{7A3E9B12-4F8C-4D6A-9E21-8B5C3A10D4F2}"
+AppleAopMicApo.FriendlyName = "Apple 3-Mic Beamforming & Noise Suppression APO"
+PKEY_FX_Association = "{D04E05A6-594B-4fb6-A80D-01AF5EED7D1D},0"
+PKEY_FX_FriendlyName = "{D04E05A6-594B-4fb6-A80D-01AF5EED7D1D},4"
+PKEY_FX_ModeEffectClsid = "{D04E05A6-594B-4fb6-A80D-01AF5EED7D1D},6"
+PKEY_MFX_ProcessingModes_Supported_For_Streaming = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},6"
+AUDIO_SIGNALPROCESSINGMODE_DEFAULT = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"
+AUDIO_SIGNALPROCESSINGMODE_COMMUNICATIONS = "{98951333-B9CD-48B1-A0A3-FF40682D73F7}"
+AUDIO_SIGNALPROCESSINGMODE_SPEECH = "{FC1CFC9B-B9D6-4CFA-B5E0-4BB2166878B2}"
 ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple AOP audio driver"

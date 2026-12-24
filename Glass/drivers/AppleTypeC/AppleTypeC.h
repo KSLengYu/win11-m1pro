@@ -7,6 +7,7 @@
 
 #include "AppleTypeCCore.h"
 #include "AppleTypeCIoctl.h"
+#include "AppleTypeCT6000Core.h"
 
 #define APPLE_TYPEC_TAG 'CTpA'
 
@@ -47,6 +48,7 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        LastAceDataStatus;
     uint32_t        ReconfigCount;
     uint32_t        LastError;
+    uint32_t        Usb2TunablesApplied;
     uint32_t        ModeRetryCooldown;
     uint32_t        LastFailedDesiredMode;
 
@@ -104,6 +106,8 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     BOOLEAN     HasLioaAperture;     /* TRUE: 7 mem/port, FALSE: 6 mem/port */
     uint32_t    Usb2HostVbusForce;   /* USB2PHY_SIG bits 0-3 to force in host mode */
     BOOLEAN     PowerOffUsb2WhenIdle; /* TRUE: isolate/reset USB2PHY on OFF and cycle on attach */
+    BOOLEAN     IsT6000I2c;          /* TRUE: CD3217 over PASemi I2C0 (no SPMI) */
+    BOOLEAN     IsT8103Phy;          /* TRUE: T8103/T6000 ATCPHY layout (LANE=0x48, XBAR=0x4C) */
     /* DisplayPort Alt Mode PHY + crossbar configuration */
     BOOLEAN                 SupportsDpAltMode;
     APPLE_TYPEC_DPXBAR_KIND DpXbarKind;
@@ -117,6 +121,16 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     uint8_t     MagSafeHpmBus;
     uint8_t     MagSafeHpmUsid;
 } APPLE_TYPEC_SOC_PROFILE, *PAPPLE_TYPEC_SOC_PROFILE;
+
+#define T6000_MAX_CACHED_TUNABLES 160u
+#define T6000_TUNABLE_BLOB_CAP    65536u
+
+typedef struct _T6000_CACHED_TUNABLE {
+    uint8_t  PortIndex;
+    char     Name[32];
+    uint32_t Offset;   /* byte offset into T6000TunableBlob */
+    uint32_t Size;     /* byte length (multiple of 12) */
+} T6000_CACHED_TUNABLE;
 
 typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     WDFDEVICE       Device;
@@ -140,6 +154,23 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     ULONG             PmgrAtcLen;
     uint8_t          *HandoffBase;   /* 0x10000 reserved memory ('AUCT') */
     ULONG             HandoffLen;
+
+    /* T6000/J316s direct Aura EL2 ADT + PASemi I2C0 backend */
+    BOOLEAN           T6000DirectAdt;
+    uint32_t          T6000PortEnableMask;
+    volatile uint8_t *I2c0Base;
+    ULONG             I2c0Len;
+    volatile uint8_t *EfuseBase;
+    ULONG             EfuseLen;
+    volatile uint8_t *Dwc3Base[APPLE_TYPEC_MAX_PORTS];
+    ULONG             Dwc3Len[APPLE_TYPEC_MAX_PORTS];
+    uint8_t              *T6000TunableBlob;
+    ULONG                 T6000TunableBlobLen;
+    ULONG                 T6000TunableBlobCap;
+    T6000_CACHED_TUNABLE *T6000Tunables;
+    ULONG                 T6000TunableCount;
+    BOOLEAN               T6000I2cPowerOk;
+    uint32_t              T6000AdtTunablesFound;
 
     BOOLEAN         HandoffValid;
     BOOLEAN         AuraUsbProxyCtlSupported;

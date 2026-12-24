@@ -699,6 +699,124 @@ static NTSTATUS AppleAopRtkitBoot(PNTASI_AOP_ADAPTER Adapter)
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN AppleAopReadLastColdTelemetry(PNTASI_AOP_ADAPTER Adapter,
+                                             PNTASI_AOP_TELEMETRY_REPORT OutSaved)
+{
+    DECLARE_CONST_UNICODE_STRING(coldValueName, L"AppleAopAudioLastColdTelemetryV3");
+    WDFKEY key = NULL;
+    ULONG valueLen = 0;
+    ULONG valueType = 0;
+    NTSTATUS status;
+
+    if (Adapter == NULL || Adapter->Device == NULL || OutSaved == NULL)
+        return FALSE;
+
+    RtlZeroMemory(OutSaved, sizeof(*OutSaved));
+    status = WdfDeviceOpenRegistryKey(Adapter->Device, PLUGPLAY_REGKEY_DEVICE,
+                                      KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+
+    status = WdfRegistryQueryValue(key, &coldValueName, (ULONG)sizeof(*OutSaved),
+                                   OutSaved, &valueLen, &valueType);
+    WdfRegistryClose(key);
+
+    if (!NT_SUCCESS(status) || valueType != REG_BINARY ||
+        valueLen != (ULONG)sizeof(*OutSaved))
+        return FALSE;
+
+    if (OutSaved->Version != NTASI_AOP_TELEMETRY_VERSION ||
+        OutSaved->Size != (ULONG)sizeof(*OutSaved) ||
+        OutSaved->Signature != NTASI_AOP_TELEMETRY_SIGNATURE ||
+        (OutSaved->Sampled & NTASI_AOP_SAMPLED_RTKIT_EPMAP) == 0 ||
+        OutSaved->RtkitAppEndpoints == 0)
+        return FALSE;
+
+    return TRUE;
+}
+
+static NTSTATUS AppleAopRtkitAttachLive(PNTASI_AOP_ADAPTER Adapter)
+{
+    NTASI_AOP_TELEMETRY_REPORT saved;
+    NTASI_AOP_INBOUND inbound;
+    ULONG slot;
+    ULONGLONG deadline;
+    NTSTATUS status;
+    BOOLEAN targeted = FALSE;
+
+    if (!AppleAopReadLastColdTelemetry(Adapter, &saved))
+        return STATUS_IO_TIMEOUT;
+
+    status = AppleAopSend(Adapter, NTASI_RTKIT_EP_MGMT,
+                          AppleAopMgmt(NTASI_AOP_MGMT_SET_AP_PWR,
+                                       NTASI_AOP_PWR_STATE_ON));
+    if (!NT_SUCCESS(status))
+        return status;
+
+    deadline = KeQueryInterruptTime() + 1500000ull; /* 150 ms */
+    for (;;) {
+        ULONG remainUs = AppleAopRemainingUs(deadline);
+
+        if (remainUs == 0)
+            break;
+        status = AppleAopReceive(Adapter, remainUs, &inbound);
+        if (status == STATUS_IO_TIMEOUT)
+            break;
+        if (!NT_SUCCESS(status))
+            return status;
+        if (inbound.Message.endpoint == NTASI_RTKIT_EP_MGMT) {
+            UCHAR mgmtType = ntasi_rtkit_mgmt_type(inbound.Message.payload);
+
+            if (mgmtType == NTASI_AOP_MGMT_AP_PWR_ACK)
+                break;
+            if (mgmtType == NTASI_AOP_MGMT_PING) {
+                status = AppleAopSend(Adapter, NTASI_RTKIT_EP_MGMT,
+                                      AppleAopMgmt(NTASI_AOP_MGMT_PONG, 0ull));
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
+        } else if (inbound.Message.endpoint > 0u &&
+                   inbound.Message.endpoint < NTASI_AOP_RTKIT_SYSTEM_ENDPOINT_LIMIT) {
+            status = AppleAopHandleSystemMessage(Adapter, &inbound);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+    }
+
+    Adapter->Telemetry.RtkitHelloMinVersion = saved.RtkitHelloMinVersion;
+    Adapter->Telemetry.RtkitHelloMaxVersion = saved.RtkitHelloMaxVersion;
+    Adapter->Telemetry.RtkitNegotiatedVersion = saved.RtkitNegotiatedVersion;
+    Adapter->Telemetry.RtkitSystemEndpoints = saved.RtkitSystemEndpoints;
+    Adapter->Telemetry.RtkitAppEndpoints = saved.RtkitAppEndpoints;
+    Adapter->Telemetry.RtkitBooted = 1;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_RTKIT_EPMAP |
+                                  NTASI_AOP_SAMPLED_RTKIT_BOOTED;
+
+    for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++)
+        Adapter->Endpoints[slot].Present = FALSE;
+
+    if ((saved.Sampled & NTASI_AOP_SAMPLED_AUDIO_SERVICE) != 0 &&
+        saved.AudioServiceFound &&
+        saved.AudioEndpoint >= NTASI_AOP_AFK_EP_FIRST &&
+        saved.AudioEndpoint < NTASI_AOP_AFK_EP_FIRST + NTASI_AOP_AFK_EP_COUNT) {
+        ULONG audioSlot = saved.AudioEndpoint - NTASI_AOP_AFK_EP_FIRST;
+
+        if ((saved.RtkitAppEndpoints & (1ul << audioSlot)) != 0) {
+            Adapter->Endpoints[audioSlot].Present = TRUE;
+            targeted = TRUE;
+        }
+    }
+
+    if (!targeted) {
+        for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
+            if ((saved.RtkitAppEndpoints & (1ul << slot)) != 0)
+                Adapter->Endpoints[slot].Present = TRUE;
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
 /* ------------------------------------------------ AFK endpoint bring-up -- */
 
 static VOID AppleAopFreeShared(PNTASI_AOP_SHARED_BUFFER Buffer)
@@ -1037,7 +1155,8 @@ static NTSTATUS AppleAopPumpMailboxOnce(PNTASI_AOP_ADAPTER Adapter, PUCHAR Scrat
     return status;
 }
 
-static NTSTATUS AppleAopStartAllAfkEndpoints(PNTASI_AOP_ADAPTER Adapter)
+static NTSTATUS AppleAopStartAllAfkEndpoints(PNTASI_AOP_ADAPTER Adapter,
+                                             BOOLEAN LiveReattach)
 {
     UCHAR *scratch = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                               NTASI_AOP_EPIC_MSG_MAX,
@@ -1051,6 +1170,112 @@ static NTSTATUS AppleAopStartAllAfkEndpoints(PNTASI_AOP_ADAPTER Adapter)
 
     RtlZeroMemory(Adapter->AfkDebug, sizeof(Adapter->AfkDebug));
     Adapter->AudioEpicSubVersion = 2u;
+
+    if (LiveReattach) {
+        /* Phase 1: send AFK INIT only (no MGMT_START_EP yet). */
+        for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
+            PNTASI_AOP_AFK_ENDPOINT_STATE state = &Adapter->Endpoints[slot];
+            UCHAR endpoint = (UCHAR)(NTASI_AOP_AFK_EP_FIRST + slot);
+            BOOLEAN sawAny = FALSE;
+            NTSTATUS status;
+
+            if (!state->Present || state->Shared.Virtual != NULL)
+                continue;
+            ntasi_aop_afk_endpoint_init(&state->Core, endpoint);
+
+            status = AppleAopSend(Adapter, endpoint, ntasi_aop_afk_msg_init());
+            if (!NT_SUCCESS(status)) {
+                AppleAopRecordAfkFailure(Adapter, slot, endpoint, (ULONG)status,
+                                         NTASI_AOP_AFK_OPC_INIT,
+                                         (ULONG)state->Core.state);
+                continue;
+            }
+            (VOID)AppleAopPumpMailboxOnce(Adapter, scratch, NTASI_AOP_EPIC_MSG_MAX,
+                                          &sawAny);
+        }
+
+        deadline = KeQueryInterruptTime() + 10000000ull; /* 1000 ms */
+        while (!Adapter->AudioServiceFound && KeQueryInterruptTime() < deadline) {
+            BOOLEAN sawAny = FALSE;
+
+            (VOID)AppleAopPumpMailboxOnce(Adapter, scratch, NTASI_AOP_EPIC_MSG_MAX,
+                                          &sawAny);
+            if (!sawAny) {
+                for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
+                    if (Adapter->Endpoints[slot].Running) {
+                        AppleAopDrainAfkRx(Adapter, slot, scratch,
+                                           NTASI_AOP_EPIC_MSG_MAX);
+                    }
+                }
+                if (!Adapter->AudioServiceFound && KeQueryInterruptTime() < deadline)
+                    AppleAopPollYield(&polls, 200u);
+            } else {
+                polls = 0;
+            }
+        }
+
+        if (Adapter->AudioServiceFound || Adapter->AfkDebug[0] != 0u) {
+            ExFreePoolWithTag(scratch, NTASI_AOP_POOL_TAG);
+            return STATUS_SUCCESS;
+        }
+
+        /* Phase 2 fallback: no doorbell arrived, send MGMT_START_EP + INIT. */
+        polls = 0;
+        for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
+            PNTASI_AOP_AFK_ENDPOINT_STATE state = &Adapter->Endpoints[slot];
+            UCHAR endpoint = (UCHAR)(NTASI_AOP_AFK_EP_FIRST + slot);
+            BOOLEAN sawAny = FALSE;
+            NTSTATUS status;
+
+            if (!state->Present || state->Shared.Virtual != NULL)
+                continue;
+            ntasi_aop_afk_endpoint_init(&state->Core, endpoint);
+
+            status = AppleAopSend(Adapter, NTASI_RTKIT_EP_MGMT,
+                                  AppleAopMgmt(NTASI_AOP_MGMT_START_EP,
+                                               ((ULONGLONG)endpoint
+                                                << NTASI_AOP_MGMT_START_EP_SHIFT) |
+                                                   NTASI_AOP_MGMT_START_EP_FLAG));
+            if (!NT_SUCCESS(status)) {
+                AppleAopRecordAfkFailure(Adapter, slot, endpoint, (ULONG)status,
+                                         NTASI_AOP_MGMT_START_EP,
+                                         (ULONG)state->Core.state);
+                continue;
+            }
+            status = AppleAopSend(Adapter, endpoint, ntasi_aop_afk_msg_init());
+            if (!NT_SUCCESS(status)) {
+                AppleAopRecordAfkFailure(Adapter, slot, endpoint, (ULONG)status,
+                                         NTASI_AOP_AFK_OPC_INIT,
+                                         (ULONG)state->Core.state);
+                continue;
+            }
+            (VOID)AppleAopPumpMailboxOnce(Adapter, scratch, NTASI_AOP_EPIC_MSG_MAX,
+                                          &sawAny);
+        }
+
+        deadline = KeQueryInterruptTime() + 25000000ull; /* 2500 ms */
+        while (!Adapter->AudioServiceFound && KeQueryInterruptTime() < deadline) {
+            BOOLEAN sawAny = FALSE;
+
+            (VOID)AppleAopPumpMailboxOnce(Adapter, scratch, NTASI_AOP_EPIC_MSG_MAX,
+                                          &sawAny);
+            if (!sawAny) {
+                for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
+                    if (Adapter->Endpoints[slot].Running) {
+                        AppleAopDrainAfkRx(Adapter, slot, scratch,
+                                           NTASI_AOP_EPIC_MSG_MAX);
+                    }
+                }
+                if (!Adapter->AudioServiceFound && KeQueryInterruptTime() < deadline)
+                    AppleAopPollYield(&polls, 200u);
+            } else {
+                polls = 0;
+            }
+        }
+
+        ExFreePoolWithTag(scratch, NTASI_AOP_POOL_TAG);
+        return STATUS_SUCCESS;
+    }
 
     for (slot = 0; slot < NTASI_AOP_AFK_EP_COUNT; slot++) {
         PNTASI_AOP_AFK_ENDPOINT_STATE state = &Adapter->Endpoints[slot];
@@ -1826,7 +2051,8 @@ NTSTATUS AppleAopReadPdmParams(PNTASI_AOP_ADAPTER Adapter)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AppleAopConfigureAudio(PNTASI_AOP_ADAPTER Adapter)
+static NTSTATUS AppleAopConfigureAudio(PNTASI_AOP_ADAPTER Adapter,
+                                       BOOLEAN LiveReattach)
 {
     UCHAR buffer[NTASI_AOP_PDM_MESSAGE_LEN];
     size_t length = 0;
@@ -1853,6 +2079,10 @@ static NTSTATUS AppleAopConfigureAudio(PNTASI_AOP_ADAPTER Adapter)
             }
             status = AppleAopEpicCall(Adapter, buffer, (ULONG)length, NULL);
             if (!NT_SUCCESS(status)) {
+                if (LiveReattach && status == STATUS_DEVICE_DATA_ERROR) {
+                    Adapter->AfkDebug[12] = Adapter->Telemetry.AudioLastRetcode;
+                    continue;
+                }
                 Adapter->AfkDebug[12] = (ULONG)status;
                 return status;
             }
@@ -2255,6 +2485,7 @@ done:
 NTSTATUS AppleAopBringUp(PNTASI_AOP_ADAPTER Adapter)
 {
     NTSTATUS status;
+    BOOLEAN liveReattach = FALSE;
 
     Adapter->Mailbox = (PUCHAR)Adapter->Mapped[NTASI_AOP_RES_ASC] + NTASI_AOP_MBOX_OFFSET;
 
@@ -2298,7 +2529,19 @@ NTSTATUS AppleAopBringUp(PNTASI_AOP_ADAPTER Adapter)
         }
     }
 
-    status = AppleAopRtkitBoot(Adapter);
+    if (Adapter->BootPlan.mode == NTASI_AOP_BOOT_ATTACH) {
+        NTASI_AOP_TELEMETRY_REPORT saved;
+
+        if (AppleAopReadLastColdTelemetry(Adapter, &saved)) {
+            status = AppleAopRtkitAttachLive(Adapter);
+            if (NT_SUCCESS(status))
+                liveReattach = TRUE;
+        } else {
+            status = AppleAopRtkitBoot(Adapter);
+        }
+    } else {
+        status = AppleAopRtkitBoot(Adapter);
+    }
     if (!NT_SUCCESS(status)) {
         Adapter->Telemetry.RtkitLastError = (LONG)status;
         Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_RTKIT_ERROR;
@@ -2307,7 +2550,7 @@ NTSTATUS AppleAopBringUp(PNTASI_AOP_ADAPTER Adapter)
 
     ntasi_aop_call_table_init(&Adapter->Calls);
 
-    status = AppleAopStartAllAfkEndpoints(Adapter);
+    status = AppleAopStartAllAfkEndpoints(Adapter, liveReattach);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -2319,7 +2562,7 @@ NTSTATUS AppleAopBringUp(PNTASI_AOP_ADAPTER Adapter)
     if (!NT_SUCCESS(status))
         return status;
 
-    status = AppleAopConfigureAudio(Adapter);
+    status = AppleAopConfigureAudio(Adapter, liveReattach);
     if (!NT_SUCCESS(status))
         return status;
 

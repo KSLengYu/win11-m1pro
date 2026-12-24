@@ -33,7 +33,8 @@ typeset -a includes flags sources objects
 includes=(
     /I "$shim" /I "$wdf_include"
     /I "$wdk_include/km/crt" /I "$wdk_include/km" /I "$wdk_include/shared"
-    /I "$sdk_include/shared" /I "$sdk_include/ucrt" /I "$driver"
+    /I "$sdk_include/shared" /I "$sdk_include/ucrt" /I "$driver" \
+    /I "$driver/../AppleI2c" /I "$driver/../../common/adt"
 )
 flags=(
     --target=aarch64-pc-windows-msvc /nologo /c /O2 /Z7 /W4 /WX /kernel /GS-
@@ -53,6 +54,8 @@ flags=(
 
 sources=(
     "$driver/AppleTypeC.c"
+    "$driver/AppleTypeCT6000Core.c"
+    "$driver/../AppleI2c/AppleI2cCore.c"
 )
 objects=()
 for source in $sources; do
@@ -127,7 +130,7 @@ EXPORTS
 _vsnprintf
 DEF
 
-dlltool=${LLVM_DLLTOOL:-/opt/homebrew/opt/llvm/bin/llvm-dlltool}
+dlltool=${LLVM_DLLTOOL:-$(command -v llvm-dlltool || echo /Volumes/AuroraTools/llvm/bin/llvm-dlltool)}
 "$dlltool" -m arm64 -d "$out/kernel32.def" -l "$out/kernel32.lib"
 "$dlltool" -m arm64 -d "$out/ntdll.def" -l "$out/ntdll.lib"
 

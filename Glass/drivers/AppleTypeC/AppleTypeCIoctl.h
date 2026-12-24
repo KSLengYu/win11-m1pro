@@ -256,6 +256,28 @@ typedef struct _APPLE_TYPEC_CMD_RESPONSE {
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_TYPEC_GET_MAGSAFE \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x806, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_TYPEC_GET_DWC3_DIAG \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _APPLE_TYPEC_DWC3_PORT_DIAG {
+    uint32_t Valid;
+    uint32_t CapLength;
+    uint32_t UsbCmd;
+    uint32_t UsbSts;
+    uint32_t PortSc1;      /* capLen + 0x400 (USB2) */
+    uint32_t PortSc2;      /* capLen + 0x410 (USB3) */
+    uint32_t GCtl;         /* 0xC110 */
+    uint32_t GUsb2PhyCfg;  /* 0xC200 */
+    uint32_t GUsb3PipeCtl; /* 0xC2C0 */
+    uint32_t Usb2MiscTune; /* Usb2Phy + 0x1C */
+    uint32_t Usb2Sig;      /* Usb2Phy + 0x08 */
+    uint32_t Usb2Tunables; /* count of USB2PHY_DFLT+HOST triples applied */
+    uint32_t HpmPstate;    /* Ace3 0x20 POWER_STATE (0xFF if unread) */
+} APPLE_TYPEC_DWC3_PORT_DIAG;
+
+typedef struct _APPLE_TYPEC_DWC3_DIAG_RESPONSE {
+    APPLE_TYPEC_DWC3_PORT_DIAG Ports[APPLE_TYPEC_MAX_PORTS];
+} APPLE_TYPEC_DWC3_DIAG_RESPONSE;
 
 typedef struct _APPLE_TYPEC_MAGSAFE_STATUS {
     uint32_t Present;

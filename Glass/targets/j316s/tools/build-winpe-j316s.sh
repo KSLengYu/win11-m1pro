@@ -1,9 +1,9 @@
 #!/bin/zsh
 # SPDX-License-Identifier: MIT
 # Build the automated J316s (MacBook Pro 16" M1 Pro / T6000) WinPE RAMdisk
-# (both GPT FAT32 image and Mu-appended NTASIRDK v2 image).
-# Prepares boot.wim with AicHal, AppleNvme, test-signing cert, and installer,
-# then delegates FAT32 + GPT + NTASIRDK v2 assembly to tools/build-winpe-fat-ramdisk.sh.
+# (both GPT FAT32 image and Mu-appended NTASIRDK v2 image), or emit --boot-wim-only
+# tree for direct placement onto WINESP.
+# Prepares boot.wim with AicHal, AppleNvme, optional AppleSpi3Diag, test-signing cert, and installer.
 set -euo pipefail
 
 usage() {
@@ -13,11 +13,12 @@ Usage: build-winpe-j316s.sh [options]
 Options:
   --base-boot-wim PATH     Source Windows 11 ARM64 boot.wim (index 2 = Setup)
   --iso-boot-tree PATH     Directory containing efi/ and boot/ from Windows ISO
-  --drivers-dir PATH       Directory containing signed AicHal/ (or aic-hal/) and AppleNvme/
+  --drivers-dir PATH       Directory containing signed AicHal/ (or aic-hal/), AppleNvme/, optional AppleSpi3Diag/
   --install-wim PATH       Optional install.wim to extract certutil.exe into WinPE
   --install-wim-index N    Image index in install.wim for certutil.exe (default: 3 = Pro)
   --output-dir PATH        Output directory for built WinPE artifacts
   --slack-mib N            Extra FAT32 free space in MiB (default: 96)
+  --boot-wim-only          Emit winpe-esp/{boot.wim,bcd-winpe,boot.sdi,bootaa64.efi} without building FAT RAMdisk
   -h, --help               Show this help
 EOF
 }
@@ -33,6 +34,7 @@ install_wim=""
 install_wim_index=3
 output_dir=""
 slack_mib=96
+boot_wim_only=0
 
 while (($# > 0)); do
     case "$1" in
@@ -43,6 +45,7 @@ while (($# > 0)); do
         --install-wim-index) install_wim_index=${2:?missing --install-wim-index}; shift 2 ;;
         --output-dir)        output_dir=${2:?missing --output-dir}; shift 2 ;;
         --slack-mib)         slack_mib=${2:?missing --slack-mib}; shift 2 ;;
+        --boot-wim-only)     boot_wim_only=1; shift ;;
         -h|--help)           usage; exit 0 ;;
         *)                   print -u2 "Unknown option: $1"; usage >&2; exit 2 ;;
     esac
@@ -57,6 +60,7 @@ hal_dll="$drivers_dir/AicHal/HalExtAppleInterruptController.dll"
 nvme_inf="$drivers_dir/AppleNvme/AppleNvme.inf"
 nvme_sys="$drivers_dir/AppleNvme/AppleNvme.sys"
 nvme_cat="$drivers_dir/AppleNvme/AppleNvme.cat"
+spi3_dir="$drivers_dir/AppleSpi3Diag"
 test_cer="$drivers_dir/cert/aurora-j316s-test.cer"
 winpeshl_src="$target_dir/winpe/winpeshl.ini"
 installer_src="$target_dir/winpe/aurora-j316s-install.cmd"
@@ -72,17 +76,21 @@ for f in \
     "$nvme_sys" \
     "$nvme_cat" \
     "$winpeshl_src" \
-    "$installer_src" \
-    "$fat_builder"; do
+    "$installer_src"; do
     [[ -f $f ]] || { print -u2 "ERROR: missing required input: $f"; exit 2; }
 done
+if [[ $boot_wim_only -eq 0 ]]; then
+    [[ -f $fat_builder ]] || { print -u2 "ERROR: missing required input: $fat_builder"; exit 2; }
+fi
 
 export PATH="/opt/homebrew/sbin:/opt/homebrew/bin:/opt/homebrew/opt/dosfstools/sbin:$PATH"
-for cmd in wimlib-imagex hivexsh python3 shasum; do
+req_cmds=(wimlib-imagex hivexsh python3 shasum)
+[[ $boot_wim_only -eq 0 ]] && req_cmds+=(mtools)
+for cmd in "${req_cmds[@]}"; do
     command -v "$cmd" >/dev/null || { print -u2 "ERROR: required tool not found: $cmd"; exit 2; }
 done
 
-mkdir -p "$output_dir"
+mkdir -p "$output_dir" "$output_dir/winpe-esp"
 work="$output_dir/work"
 rm -rf "$work"
 mkdir -p "$work/runtime" "$work/bcd" "$work/nvme"
@@ -127,9 +135,7 @@ readback_hal=$(printf 'cd \\ControlSet001\\Control\\OSExtensionDatabase\\VEN_APP
     exit 3
 }
 
-# 2b. Pre-inject aurora-j316s-test.cer into WinPE's offline SOFTWARE hive
-#     (ROOT and TrustedPublisher) so drvload trusts our signed .cat even if
-#     certutil.exe lacks helper files inside WinPE.
+# 2b. Pre-inject aurora-j316s-test.cer into WinPE's offline SOFTWARE hive.
 software_hive=""
 if [[ -f $test_cer ]]; then
     print "[1b/4] Pre-injecting aurora-j316s-test.cer into WinPE SOFTWARE hive..."
@@ -190,9 +196,15 @@ PY
     done
 fi
 
-# 3. Update boot.wim index 2 with AicHal, patched SYSTEM/SOFTWARE, AppleNvme (+cat), certs, winpeshl.ini, and installer.
+# 3. Update boot.wim index 2 with AicHal, patched SYSTEM/SOFTWARE, AppleNvme (+cat), optional AppleSpi3Diag, certs, winpeshl.ini, installer.
 print "[2/4] Updating boot.wim index 2 with AicHal, AppleNvme, and automated installer..."
 cp "$nvme_inf" "$nvme_sys" "$nvme_cat" "$work/nvme/"
+have_spi3=0
+if [[ -f "$spi3_dir/AppleSpi3Diag.inf" && -f "$spi3_dir/AppleSpi3Diag.sys" && -f "$spi3_dir/AppleSpi3Diag.cat" ]]; then
+    mkdir -p "$work/spi3"
+    cp "$spi3_dir/AppleSpi3Diag.inf" "$spi3_dir/AppleSpi3Diag.sys" "$spi3_dir/AppleSpi3Diag.cat" "$work/spi3/"
+    have_spi3=1
+fi
 mkdir -p "$work/certs"
 for cer in "$drivers_dir/cert/"*.cer(N); do
     cp -f "$cer" "$work/certs/"
@@ -212,6 +224,7 @@ fi
     print -r -- "add '$work/runtime/winpeshl.ini' '\\Windows\\System32\\winpeshl.ini'"
     print -r -- "add '$work/runtime/aurora-j316s-install.cmd' '\\Windows\\System32\\aurora-j316s-install.cmd'"
     print -r -- "add '$work/nvme' '\\aurora\\drivers\\AppleNvme'"
+    [[ $have_spi3 -eq 1 ]] && print -r -- "add '$work/spi3' '\\aurora\\drivers\\AppleSpi3Diag'"
     [[ -f $test_cer ]] && print -r -- "add '$work/certs' '\\aurora\\certs'"
     [[ -n $certutil_bin && -f $certutil_bin ]] && print -r -- "add '$certutil_bin' '\\Windows\\System32\\certutil.exe'"
 } > "$work/runtime/wim-update.txt"
@@ -238,8 +251,7 @@ cmp -s "$work/runtime/winpeshl.ini" "$work/readback/Windows/System32/winpeshl.in
 cmp -s "$work/runtime/aurora-j316s-install.cmd" "$work/readback/Windows/System32/aurora-j316s-install.cmd"
 [[ -f $test_cer ]] && cmp -s "$test_cer" "$work/readback/aurora/certs/aurora-j316s-test.cer"
 
-# 4. Patch a copy of the WinPE BCD for testsigning=Yes (16000049) and
-#    nointegritychecks=Yes (16000048).
+# 4. Patch a copy of the WinPE BCD for testsigning=Yes (16000049) and nointegritychecks=Yes (16000048).
 print "[3/4] Patching WinPE BCD with testsigning=Yes and nointegritychecks=Yes..."
 bcd_file="$work/bcd/bcd"
 cp "$iso_boot_tree/efi/microsoft/boot/bcd" "$bcd_file"
@@ -270,6 +282,20 @@ print -r -- "$bcd_ts" | grep -Fq '"Element"=hex(3):01' || {
     exit 3
 }
 
+# Always export standalone WINESP WinPE tree.
+cp -f "$boot_wim" "$output_dir/winpe-esp/boot.wim"
+cp -f "$bcd_file" "$output_dir/winpe-esp/bcd-winpe"
+cp -f "$iso_boot_tree/boot/boot.sdi" "$output_dir/winpe-esp/boot.sdi"
+cp -f "$iso_boot_tree/efi/boot/bootaa64.efi" "$output_dir/winpe-esp/bootaa64.efi"
+
+if [[ $boot_wim_only -eq 1 ]]; then
+    rm -rf "$work"
+    print ""
+    print "=== J316s WinPE ESP Tree Ready (--boot-wim-only) ==="
+    shasum -a 256 "$output_dir/winpe-esp/boot.wim" "$output_dir/winpe-esp/bcd-winpe" "$output_dir/winpe-esp/boot.sdi" "$output_dir/winpe-esp/bootaa64.efi"
+    exit 0
+fi
+
 # 5. Build FAT32 image, GPT wrapper, and NTASIRDK v2 appended form.
 print "[4/4] Building the FAT RAMdisk (tools/build-winpe-fat-ramdisk.sh)..."
 gpt_img="$output_dir/winpe-gpt.img"
@@ -282,9 +308,7 @@ WINPE_APPENDED_OUTPUT="$appended_img" \
 WINPE_FAT_TOOL="${WINPE_FAT_TOOL:-mtools}" \
     "$fat_builder" "$boot_wim" "$gpt_img"
 
-# Clean bulky intermediate work directory.
 rm -rf "$work"
-
 print ""
 print "=== J316s WinPE RAMdisk Build Complete ==="
 shasum -a 256 "$boot_wim" "$gpt_img" "$appended_img"

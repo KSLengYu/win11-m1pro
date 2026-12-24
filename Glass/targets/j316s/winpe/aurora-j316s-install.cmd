@@ -16,6 +16,8 @@ set "ESP_PART="
 set "WIN_PART="
 set "WIM_INDEX=3"
 set "FORMAT_ESP=1"
+set "STAGE2_PROD_SWITCH=0"
+set "POST_INSTALL_ACTION=shutdown"
 set "ERR=0"
 
 echo ============================================================ >"%XLOG%"
@@ -34,7 +36,11 @@ if not "%RESDIR%"=="" (
 echo.
 echo ============================================================
 if "!ERR!"=="0" (
-    echo [AURORA] INSTALL SUCCEEDED ^(exit 0^). Shutting down...
+    if /I "!POST_INSTALL_ACTION!"=="reboot" (
+        echo [AURORA] INSTALL SUCCEEDED ^(exit 0^). Rebooting into Windows 11...
+    ) else (
+        echo [AURORA] INSTALL SUCCEEDED ^(exit 0^). Shutting down...
+    )
 ) else (
     echo [AURORA] INSTALL FAILED ^(exit !ERR!^). Log tail:
     type "%XLOG%"
@@ -42,7 +48,15 @@ if "!ERR!"=="0" (
     ping -n 21 127.0.0.1 >nul
 )
 echo ============================================================
-wpeutil shutdown
+if "!ERR!"=="0" (
+    if /I "!POST_INSTALL_ACTION!"=="reboot" (
+        wpeutil reboot
+    ) else (
+        wpeutil shutdown
+    )
+) else (
+    wpeutil shutdown
+)
 exit /b !ERR!
 
 :log
@@ -128,7 +142,7 @@ if "!WINDOWS_OFFSET_BYTES!"=="" (
 call :log Target DISK_GUID=!DISK_GUID!
 call :log Target ESP_GUID=!ESP_GUID! ^(offset=!ESP_OFFSET_BYTES!^)
 call :log Target WINDOWS_GUID=!WINDOWS_GUID! ^(offset=!WINDOWS_OFFSET_BYTES!^)
-call :log WIM_INDEX=!WIM_INDEX!
+call :log WIM_INDEX=!WIM_INDEX! FORMAT_ESP=!FORMAT_ESP! STAGE2_PROD_SWITCH=!STAGE2_PROD_SWITCH! POST_INSTALL_ACTION=!POST_INSTALL_ACTION!
 
 rem Step 1: Resolve exact disk index matching DISK_GUID.
 call :log Probing GPT disks for DISK_GUID=!DISK_GUID!...
@@ -154,7 +168,6 @@ if "!TARGET_DISK!"=="" (
 call :log Matched DISK_GUID on Disk !TARGET_DISK!
 
 rem Step 2: Resolve exact partition numbers by exact GPT byte offset on Disk !TARGET_DISK!.
-rem Uses locale-independent exact decimal byte offset matching (no English label dependency).
 call :log Probing partitions on Disk !TARGET_DISK! by byte offset...
 for /L %%P in (1,1,16) do (
     (
@@ -187,7 +200,7 @@ if "!ESP_PART!"=="!WIN_PART!" (
 )
 call :log Matched ESP_PART=!ESP_PART! ^(!ESP_DRV!^) and WIN_PART=!WIN_PART! ^(!WIN_DRV!^)
 
-rem Step 3: Prepare matched ESP (format only if FORMAT_ESP=1) and format WINDOWS partition.
+rem Step 3: Preserve or format ESP, and format WINDOWS partition.
 set "ESP_LTR=!ESP_DRV:~0,1!"
 set "WIN_LTR=!WIN_DRV:~0,1!"
 if "!FORMAT_ESP!"=="0" (
@@ -228,7 +241,7 @@ if not exist "!WIN_DRV!\" (
     exit /b 22
 )
 
-rem Step 4: Apply Windows 11 ARM64 image (default Index 3 = Windows 11 Pro zh-CN).
+rem Step 4: Apply Windows 11 ARM64 image.
 call :log Applying !INSTALL_IMG! ^(Index !WIM_INDEX!^) to !WIN_DRV!\ ...
 dism.exe /Apply-Image /ImageFile:"!INSTALL_IMG!" /Index:!WIM_INDEX! /ApplyDir:!WIN_DRV!\
 if errorlevel 1 (
@@ -241,7 +254,7 @@ if not exist "!WIN_DRV!\Windows\System32\winload.efi" (
     exit /b 31
 )
 
-rem Step 5: Inject AppleNvme (internal-boot SART3) offline into DriverStore.
+rem Step 5: Inject AppleNvme internal-boot SART3 driver offline into DriverStore.
 call :log Injecting AppleNvme internal-boot driver offline...
 dism.exe /Image:!WIN_DRV!\ /Add-Driver /Driver:"!SRC!\aurora\drivers\AppleNvme\AppleNvme.inf" /ForceUnsigned
 if errorlevel 1 (
@@ -249,12 +262,12 @@ if errorlevel 1 (
     exit /b 40
 )
 
-rem Step 6: Inject all remaining baseline PnP drivers offline.
+rem Step 6: Inject all offline PnP drivers.
 if exist "!SRC!\aurora\drivers\pnp" (
-    call :log Injecting baseline PnP drivers offline...
+    call :log Injecting offline PnP drivers...
     dism.exe /Image:!WIN_DRV!\ /Add-Driver /Driver:"!SRC!\aurora\drivers\pnp" /Recurse /ForceUnsigned
     if errorlevel 1 (
-        call :log ERROR: Failed to inject baseline PnP drivers offline
+        call :log ERROR: Failed to inject offline PnP drivers
         exit /b 41
     )
 )
@@ -286,7 +299,7 @@ if exist "!SRC!\aurora\drivers\AppleTso\AppleTso.sys" (
     )
 )
 
-rem Step 8: Patch offline SYSTEM hive (AicHal OSEDB, verify AppleNvmeSart3 Start=0, register AppleTso).
+rem Step 8: Patch offline SYSTEM hive (AicHal OSEDB, AppleNvmeSart3 Start=0, AppleTso, AppleSdHost, AppleKbdBacklight).
 call :log Patching offline SYSTEM hive...
 reg.exe load HKLM\OFFSYS "!WIN_DRV!\Windows\System32\config\SYSTEM"
 if errorlevel 1 (
@@ -301,7 +314,6 @@ if errorlevel 1 (
     exit /b 45
 )
 
-rem Enforce AppleNvmeSart3 Start=0 (BOOT_START) and verify readback.
 reg.exe add "HKLM\OFFSYS\ControlSet001\Services\AppleNvmeSart3" /v Start /t REG_DWORD /d 0 /f
 if errorlevel 1 (
     reg.exe unload HKLM\OFFSYS >nul 2>&1
@@ -316,7 +328,6 @@ if errorlevel 1 (
     exit /b 47
 )
 
-rem Register AppleTso legacy kernel service (AUTO_START = 2).
 if exist "!WIN_DRV!\Windows\System32\drivers\AppleTso.sys" (
     reg.exe add "HKLM\OFFSYS\ControlSet001\Services\AppleTso" /v Type /t REG_DWORD /d 1 /f
     reg.exe add "HKLM\OFFSYS\ControlSet001\Services\AppleTso" /v Start /t REG_DWORD /d 2 /f
@@ -324,6 +335,11 @@ if exist "!WIN_DRV!\Windows\System32\drivers\AppleTso.sys" (
     reg.exe add "HKLM\OFFSYS\ControlSet001\Services\AppleTso" /v ImagePath /t REG_EXPAND_SZ /d "\SystemRoot\System32\drivers\AppleTso.sys" /f
     reg.exe add "HKLM\OFFSYS\ControlSet001\Services\AppleTso" /v DisplayName /t REG_SZ /d "Apple Silicon Hardware TSO Control" /f
 )
+
+rem Required J316s offline service defaults (GL9755 PIO mode + keyboard backlight).
+reg.exe add "HKLM\OFFSYS\ControlSet001\Services\AppleSdHost\Parameters" /v NtasiSdHostDartMode /t REG_DWORD /d 2 /f
+reg.exe add "HKLM\OFFSYS\ControlSet001\Services\AppleKbdBacklight\Parameters" /v DefaultBrightness /t REG_DWORD /d 160 /f
+reg.exe add "HKLM\OFFSYS\ControlSet001\Services\AppleKbdBacklight\Parameters" /v IdleOffSeconds /t REG_DWORD /d 0 /f
 
 reg.exe query "HKLM\OFFSYS\ControlSet001\Control\OSExtensionDatabase\VEN_APPL&DEV_0008" /v HALExtension >"!RESDIR!\aichal-osedb.txt" 2>&1
 reg.exe unload HKLM\OFFSYS
@@ -343,8 +359,43 @@ if exist "!SRC!\aurora\certs\aurora-certs.reg" (
     )
 )
 
-rem Step 9: Stage unattend.xml, SetupComplete.cmd, and test certificates.
-rem J316s uses SPI3 (not RTKit MTP), so no tpmtfw firmware blob is staged here.
+rem Step 9: Stage extracted wireless firmware, calibration blobs, post-boot drivers, tools, unattend.xml, SetupComplete.cmd.
+if exist "!SRC!\aurora\wireless\manifest.json" (
+    call :log Staging BCM4387 wireless firmware to !WIN_DRV!\NTASI\wireless\ ...
+    if not exist "!WIN_DRV!\NTASI\wireless" mkdir "!WIN_DRV!\NTASI\wireless"
+    xcopy /e /y /i "!SRC!\aurora\wireless\*" "!WIN_DRV!\NTASI\wireless\"
+)
+if exist "!SRC!\aurora\firmware\apple" (
+    call :log Staging ISP and ALS calibration blobs to !WIN_DRV!\Windows\System32\drivers\aurora-firmware\apple\ ...
+    if not exist "!WIN_DRV!\Windows\System32\drivers\aurora-firmware\apple" mkdir "!WIN_DRV!\Windows\System32\drivers\aurora-firmware\apple"
+    xcopy /e /y /i "!SRC!\aurora\firmware\apple\*" "!WIN_DRV!\Windows\System32\drivers\aurora-firmware\apple\"
+)
+
+if not exist "!WIN_DRV!\Aurora\stage\drivers" mkdir "!WIN_DRV!\Aurora\stage\drivers"
+if exist "!SRC!\aurora\drivers\post-boot" (
+    xcopy /e /y /i "!SRC!\aurora\drivers\post-boot\*" "!WIN_DRV!\Aurora\stage\drivers\"
+)
+if exist "!SRC!\aurora\drivers\optional" (
+    xcopy /e /y /i "!SRC!\aurora\drivers\optional\*" "!WIN_DRV!\Aurora\stage\drivers\"
+)
+if exist "!SRC!\aurora\wireless" (
+    if not exist "!WIN_DRV!\Aurora\stage\wireless" mkdir "!WIN_DRV!\Aurora\stage\wireless"
+    xcopy /e /y /i "!SRC!\aurora\wireless\*" "!WIN_DRV!\Aurora\stage\wireless\"
+)
+if exist "!SRC!\aurora\firmware\apple" (
+    if not exist "!WIN_DRV!\Aurora\stage\firmware\apple" mkdir "!WIN_DRV!\Aurora\stage\firmware\apple"
+    xcopy /e /y /i "!SRC!\aurora\firmware\apple\*" "!WIN_DRV!\Aurora\stage\firmware\apple\"
+)
+if exist "!SRC!\aurora\tools" (
+    if not exist "!WIN_DRV!\Aurora\stage\tools" mkdir "!WIN_DRV!\Aurora\stage\tools"
+    xcopy /e /y /i "!SRC!\aurora\tools\*" "!WIN_DRV!\Aurora\stage\tools\"
+    if not exist "!WIN_DRV!\Program Files\Aurora" mkdir "!WIN_DRV!\Program Files\Aurora"
+    xcopy /e /y /i "!SRC!\aurora\tools\*" "!WIN_DRV!\Program Files\Aurora\"
+)
+if exist "!SRC!\aurora\post-boot\j316s-firstboot.ps1" (
+    copy /b /y "!SRC!\aurora\post-boot\j316s-firstboot.ps1" "!WIN_DRV!\Aurora\j316s-firstboot.ps1"
+)
+
 call :log Staging unattend.xml, SetupComplete.cmd, and test certificates...
 if not exist "!WIN_DRV!\Windows\Panther" mkdir "!WIN_DRV!\Windows\Panther"
 if exist "!SRC!\aurora\unattend.xml" (
@@ -382,6 +433,41 @@ bcdedit.exe /store "!BCD!" /set {default} nointegritychecks on
 if errorlevel 1 exit /b 52
 bcdedit.exe /store "!BCD!" /set {default} bootstatuspolicy ignoreallfailures
 bcdedit.exe /store "!BCD!" /set {default} recoveryenabled no
+
+rem Step 12: Atomically switch WINESP stage2.bin from install image to production image.
+if "!STAGE2_PROD_SWITCH!"=="1" (
+    if exist "!ESP_DRV!\aurora\stage2-prod.bin" (
+        call :log Switching !ESP_DRV!\aurora\stage2.bin to production stage2-prod.bin...
+        set "PROD_SZ=0"
+        set "ACT_SZ=0"
+        for %%A in ("!ESP_DRV!\aurora\stage2-prod.bin") do set "PROD_SZ=%%~zA"
+        if "!PROD_SZ!"=="0" (
+            call :log ERROR: stage2-prod.bin is empty
+            exit /b 53
+        )
+        if exist "!ESP_DRV!\aurora\stage2.bin" (
+            copy /b /y "!ESP_DRV!\aurora\stage2.bin" "!ESP_DRV!\aurora\stage2-install.bak" >nul 2>&1
+        )
+        copy /b /y "!ESP_DRV!\aurora\stage2-prod.bin" "!ESP_DRV!\aurora\stage2.bin"
+        if errorlevel 1 (
+            call :log ERROR: failed to copy stage2-prod.bin to stage2.bin
+            exit /b 54
+        )
+        if exist "!ESP_DRV!\aurora\stage2-prod.bin.json" (
+            copy /b /y "!ESP_DRV!\aurora\stage2-prod.bin.json" "!ESP_DRV!\aurora\stage2.bin.json" >nul 2>&1
+        )
+        for %%A in ("!ESP_DRV!\aurora\stage2.bin") do set "ACT_SZ=%%~zA"
+        if not "!ACT_SZ!"=="!PROD_SZ!" (
+            call :log ERROR: stage2.bin size mismatch after switch ^(expected !PROD_SZ!, got !ACT_SZ!^)
+            exit /b 55
+        )
+        call :log OK: stage2.bin switched to production ^(!ACT_SZ! bytes^)
+        if exist "!ESP_DRV!\sources\boot.wim" del /f /q "!ESP_DRV!\sources\boot.wim" >nul 2>&1
+        if exist "!ESP_DRV!\boot\boot.sdi" del /f /q "!ESP_DRV!\boot\boot.sdi" >nul 2>&1
+    ) else (
+        call :log WARNING: STAGE2_PROD_SWITCH=1 but !ESP_DRV!\aurora\stage2-prod.bin not found
+    )
+)
 
 rem Record final evidence snapshots onto WINSRC.
 bcdedit.exe /store "!BCD!" /enum all /v >"!RESDIR!\bcd-after.txt" 2>&1

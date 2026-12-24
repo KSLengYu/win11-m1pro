@@ -1,15 +1,16 @@
 #!/bin/zsh
 # SPDX-License-Identifier: MIT
-# Partition 52 GB of the internal SSD on a MacBook Pro 16" M1 Pro (MacBookPro18,1 / J316s)
-# for Windows 11 ARM64 (leaving 3 GB in the 55 GB budget for the APFS stub volume),
-# then stage install.wim, signed J316s drivers, unattend.xml, SetupComplete.cmd,
-# and 1TR recovery enrollment files onto WINSRC (and backup recovery files onto WINESP).
+# Partition internal SSD on MacBook Pro 16" M1 Pro (MacBookPro18,1 / J316s)
+# for Windows 11 ARM64, extract machine-specific firmware/calibration on macOS,
+# stage all manifest.j316s.json drivers/tools/WinPE/dual-stage2 onto WINESP & WINSRC,
+# and optionally stage the native AppKit 1TR recovery app onto the stub volume.
 #
 # Safety:
 #   - Defaults to --dry-run (no disk writes). Pass --apply to execute.
 #   - Refuses to run on non-MacBookPro18,1 hosts unless --force-model is passed.
 #   - Refuses to shrink below Apple's recommended APFS container minimum.
-#   - Never touches Apple_APFS_ISC, Apple_APFS_Recovery, NVRAM, bputil, csrutil, or kmutil.
+#   - Refuses leaked .pfx/.p12/.key/.pem files before writing anything to disk.
+#   - Never touches Apple_APFS_ISC or Apple_APFS_Recovery.
 set -euo pipefail
 
 usage() {
@@ -17,14 +18,25 @@ usage() {
 Usage: prepare-disk-j316s.sh [options]
 
 Options:
+  --bundle-dir PATH        Assembled offline bundle directory (auto-resolves drivers/aura/mu/tools/winpe/recovery-app)
   --iso PATH               Path to Windows 11 ARM64 ISO or pre-extracted install.wim
   --drivers-dir PATH       Directory containing signed J316s drivers and cert/
-  --aura-dir PATH          Directory containing aura-stage1-boot.macho and aura-stage1.bin
+  --aura-dir PATH          Directory containing aura-stage1-boot.macho, aura-stage1.bin, aura-windows-esp-stage2.bin
+  --mu-fd PATH             Path to MACBOOKPRO16LATE2021_EFI.fd
+  --tools-dir PATH         Optional directory containing compiled Windows helper executables
+  --firmware-dir PATH      Optional pre-extracted firmware directory (wireless/ + aurora-firmware/apple/)
+  --winpe-dir PATH         Optional directory containing boot.wim, bcd-winpe, boot.sdi, bootaa64.efi
+  --recovery-app PATH      Optional signed 1TR native AppKit app bundle (.app)
+  --stub-volume PATH       Optional mounted stub System volume to stage 1TR recovery app + .IAPhysicalMedia
   --enroll-script PATH     Path to aura/tools/recovery/enroll-stage1.sh
+  --manifest PATH          Path to manifest.j316s.json (default: repo tools/j316s-installer/manifest.j316s.json)
   --windows-total-mb N     Total MiB to carve from macOS APFS (default: 49592 ≈ 52.00 GB)
-  --esp-mib N              Size of WINESP FAT32 partition in MiB (default: 512)
+  --esp-mib N              Size of WINESP FAT32 partition in MiB (default: 512, or auto >=1024 with --winpe-dir)
   --src-mib N              Size of WINSRC ExFAT staging partition in MiB (default: 9216 = 9 GiB)
   --wim-index N            WIM image index inside install.wim (default: 3 = Windows 11 Pro)
+  --no-winsleep            Omit winsleep=1 from stage2-prod.bin
+  --no-touchid             Disable Touch ID flag note (caller supplies matching stage2 base)
+  --no-extract-firmware    Skip automatic macOS firmware/calibration extraction
   --apply                  Actually resize APFS, create partitions, and stage files
   --stage-only             Skip partitioning; only populate already-mounted WINSRC/WINESP
   --force-model            Allow running on a model other than MacBookPro18,1 (dangerous!)
@@ -34,36 +46,94 @@ EOF
 
 script_dir=${0:A:h}
 target_dir=${script_dir:h}
+repo_root=${target_dir:h:h:h}
 
+bundle_dir=""
 iso_path=""
 drivers_dir=""
 aura_dir=""
-enroll_script=""
+mu_fd=""
+tools_dir=""
+firmware_dir=""
+winpe_dir=""
+recovery_app=""
+stub_volume=""
+enroll_script="$repo_root/aura/tools/recovery/enroll-stage1.sh"
+manifest_path="$repo_root/tools/j316s-installer/manifest.j316s.json"
+installer_py="$repo_root/tools/j316s-installer/j316s-install.py"
 windows_total_mb=49592
-esp_mib=512
+esp_mib=""
 src_mib=9216
 wim_index=3
+use_winsleep=1
+use_touchid=1
+extract_fw=1
 do_apply=0
 stage_only=0
 force_model=0
 
 while (($# > 0)); do
     case "$1" in
-        --iso)               iso_path=${2:?missing --iso value}; shift 2 ;;
-        --drivers-dir)       drivers_dir=${2:?missing --drivers-dir value}; shift 2 ;;
-        --aura-dir)          aura_dir=${2:?missing --aura-dir value}; shift 2 ;;
-        --enroll-script)     enroll_script=${2:?missing --enroll-script value}; shift 2 ;;
-        --windows-total-mb)  windows_total_mb=${2:?missing --windows-total-mb value}; shift 2 ;;
-        --esp-mib)           esp_mib=${2:?missing --esp-mib value}; shift 2 ;;
-        --src-mib)           src_mib=${2:?missing --src-mib value}; shift 2 ;;
-        --wim-index)         wim_index=${2:?missing --wim-index value}; shift 2 ;;
-        --apply)             do_apply=1; shift ;;
-        --stage-only)        stage_only=1; shift ;;
-        --force-model)       force_model=1; shift ;;
-        -h|--help)           usage; exit 0 ;;
-        *)                   print -u2 "Unknown option: $1"; usage >&2; exit 2 ;;
+        --bundle-dir)          bundle_dir=${2:?missing --bundle-dir}; shift 2 ;;
+        --iso)                 iso_path=${2:?missing --iso value}; shift 2 ;;
+        --drivers-dir)         drivers_dir=${2:?missing --drivers-dir value}; shift 2 ;;
+        --aura-dir)            aura_dir=${2:?missing --aura-dir value}; shift 2 ;;
+        --mu-fd)               mu_fd=${2:?missing --mu-fd value}; shift 2 ;;
+        --tools-dir)           tools_dir=${2:?missing --tools-dir value}; shift 2 ;;
+        --firmware-dir)        firmware_dir=${2:?missing --firmware-dir value}; shift 2 ;;
+        --winpe-dir)           winpe_dir=${2:?missing --winpe-dir value}; shift 2 ;;
+        --recovery-app)        recovery_app=${2:?missing --recovery-app value}; shift 2 ;;
+        --stub-volume)         stub_volume=${2:?missing --stub-volume value}; shift 2 ;;
+        --enroll-script)       enroll_script=${2:?missing --enroll-script value}; shift 2 ;;
+        --manifest)            manifest_path=${2:?missing --manifest value}; shift 2 ;;
+        --windows-total-mb)    windows_total_mb=${2:?missing --windows-total-mb value}; shift 2 ;;
+        --esp-mib)             esp_mib=${2:?missing --esp-mib value}; shift 2 ;;
+        --src-mib)             src_mib=${2:?missing --src-mib value}; shift 2 ;;
+        --wim-index)           wim_index=${2:?missing --wim-index value}; shift 2 ;;
+        --no-winsleep)         use_winsleep=0; shift ;;
+        --no-touchid)          use_touchid=0; shift ;;
+        --no-extract-firmware) extract_fw=0; shift ;;
+        --apply)               do_apply=1; shift ;;
+        --stage-only)          stage_only=1; shift ;;
+        --force-model)         force_model=1; shift ;;
+        -h|--help)             usage; exit 0 ;;
+        *)                     print -u2 "Unknown option: $1"; usage >&2; exit 2 ;;
     esac
 done
+
+# Auto-resolve component directories from --bundle-dir.
+if [[ -n $bundle_dir ]]; then
+    [[ -d $bundle_dir ]] || { print -u2 "ERROR: --bundle-dir not found: $bundle_dir"; exit 2; }
+    [[ -n $drivers_dir ]]  || drivers_dir="$bundle_dir/drivers"
+    [[ -n $aura_dir ]]     || aura_dir="$bundle_dir/aura"
+    [[ -n $mu_fd ]]        || mu_fd="$bundle_dir/mu/MACBOOKPRO16LATE2021_EFI.fd"
+    [[ -n $tools_dir && -d $tools_dir ]] || { [[ -d "$bundle_dir/tools" ]] && tools_dir="$bundle_dir/tools"; }
+    [[ -n $winpe_dir && -d $winpe_dir ]] || { [[ -d "$bundle_dir/winpe" ]] && winpe_dir="$bundle_dir/winpe"; }
+    [[ -n $recovery_app ]] || {
+        cand_app="$bundle_dir/recovery-app/Aurora J316s 引导安装器.app"
+        [[ -d $cand_app ]] && recovery_app="$cand_app"
+    }
+    [[ -f "$bundle_dir/scripts/j316s-install.py" ]] && installer_py="$bundle_dir/scripts/j316s-install.py"
+    [[ -f "$bundle_dir/scripts/manifest.j316s.json" ]] && manifest_path="$bundle_dir/scripts/manifest.j316s.json"
+    [[ -f "$bundle_dir/scripts/enroll-stage1.sh" ]] && enroll_script="$bundle_dir/scripts/enroll-stage1.sh"
+fi
+
+# Resolve WINESP size dynamically when standalone WinPE is present.
+if [[ -z $esp_mib ]]; then
+    if [[ -n $winpe_dir && -f "$winpe_dir/boot.wim" ]]; then
+        esp_mib=$(python3 - "$winpe_dir/boot.wim" <<'PY'
+import math, sys
+from pathlib import Path
+size = Path(sys.argv[1]).stat().st_size
+print(max(1024, math.ceil(size / (1024 * 1024)) + 192))
+PY
+        )
+    elif [[ -n $winpe_dir ]]; then
+        esp_mib=1024
+    else
+        esp_mib=512
+    fi
+fi
 
 hw_model=$(sysctl -n hw.model 2>/dev/null || echo unknown)
 print "Host hardware model: $hw_model"
@@ -186,22 +256,19 @@ if [[ $do_apply -eq 0 ]]; then
     exit 0
 fi
 
-[[ -n $iso_path && -e $iso_path ]] || {
-    print -u2 "ERROR: --iso <windows-arm64.iso or install.wim> is required with --apply."
+[[ -n $iso_path && -e $iso_path ]] || { print -u2 "ERROR: --iso <windows-arm64.iso or install.wim> is required with --apply."; exit 2; }
+[[ -n $drivers_dir && -d $drivers_dir ]] || { print -u2 "ERROR: --drivers-dir <path> is required with --apply."; exit 2; }
+[[ -n $aura_dir && -d $aura_dir ]] || { print -u2 "ERROR: --aura-dir <path> is required with --apply."; exit 2; }
+[[ -f $manifest_path ]] || { print -u2 "ERROR: manifest not found: $manifest_path"; exit 2; }
+[[ -f $enroll_script ]] || { print -u2 "ERROR: enroll script not found: $enroll_script"; exit 2; }
+
+# Refuse leaked private keys before touching disk partitions.
+leaked_keys=$(find "$drivers_dir" "$aura_dir" ${bundle_dir:+"$bundle_dir"} -type f \( -iname '*.pfx' -o -iname '*.p12' -o -iname '*.key' -o -iname '*.pem' \) 2>/dev/null || true)
+if [[ -n $leaked_keys ]]; then
+    print -u2 "REFUSING: Private key/certificate file(s) detected in staging inputs:"
+    print -u2 "$leaked_keys"
     exit 2
-}
-[[ -n $drivers_dir && -d $drivers_dir ]] || {
-    print -u2 "ERROR: --drivers-dir <path> is required with --apply."
-    exit 2
-}
-[[ -n $aura_dir && -d $aura_dir ]] || {
-    print -u2 "ERROR: --aura-dir <path> is required with --apply."
-    exit 2
-}
-[[ -n $enroll_script && -f $enroll_script ]] || {
-    print -u2 "ERROR: --enroll-script <path> is required with --apply."
-    exit 2
-}
+fi
 
 if [[ $stage_only -eq 0 ]]; then
     if [[ -n $existing_winesp || -n $existing_winsrc || -n $existing_windows ]]; then
@@ -280,6 +347,7 @@ PY
 disk_guid=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["disk_guid"])' "$guid_json")
 esp_dev=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["winesp"]["dev"])' "$guid_json")
 esp_guid=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["winesp"]["uuid"])' "$guid_json")
+esp_guid_lower=${esp_guid:l}
 esp_offset=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["winesp"]["offset_bytes"])' "$guid_json")
 esp_mount=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["winesp"]["mount"])' "$guid_json")
 win_guid=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["windows"]["uuid"])' "$guid_json")
@@ -311,16 +379,30 @@ mkdir -p \
     "$stage_root/drivers/AppleTso" \
     "$stage_root/drivers/pnp" \
     "$stage_root/drivers/post-boot" \
+    "$stage_root/drivers/optional" \
+    "$stage_root/tools" \
     "$stage_root/post-boot" \
+    "$stage_root/wireless" \
+    "$stage_root/firmware/apple" \
     "$stage_root/certs" \
     "$stage_root/recovery" \
     "$stage_root/results"
 
+# Determine whether WINESP holds standalone WinPE + Mu FD + dual stage2.bin.
+format_esp=1
+stage2_prod_switch=0
+post_install_action="shutdown"
+if [[ -n $winpe_dir || -n $mu_fd ]]; then
+    format_esp=0
+    stage2_prod_switch=1
+    post_install_action="reboot"
+fi
+
 # Write CRLF config.cmd consumed by aurora-j316s-install.cmd.
-python3 - "$stage_root/config.cmd" "$disk_guid" "$esp_guid" "$esp_offset" "$win_guid" "$win_offset" "$wim_index" <<'PY'
+python3 - "$stage_root/config.cmd" "$disk_guid" "$esp_guid" "$esp_offset" "$win_guid" "$win_offset" "$wim_index" "$format_esp" "$stage2_prod_switch" "$post_install_action" <<'PY'
 from pathlib import Path
 import sys
-out, disk_guid, esp_guid, esp_offset, win_guid, win_offset, wim_index = sys.argv[1:]
+out, disk_guid, esp_guid, esp_offset, win_guid, win_offset, wim_index, fmt_esp, sw_prod, post_act = sys.argv[1:]
 lines = [
     "@echo off",
     f'set "DISK_GUID={disk_guid}"',
@@ -329,16 +411,23 @@ lines = [
     f'set "WINDOWS_GUID={win_guid}"',
     f'set "WINDOWS_OFFSET_BYTES={win_offset}"',
     f'set "WIM_INDEX={wim_index}"',
+    f'set "FORMAT_ESP={fmt_esp}"',
+    f'set "STAGE2_PROD_SWITCH={sw_prod}"',
+    f'set "POST_INSTALL_ACTION={post_act}"',
 ]
 Path(out).write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii"))
 PY
 
-# Copy install.wim (with progress for live dashboard).
+# Copy install.wim.
 iso_dev=""
-cleanup_iso() {
+tmp_fw_dir=""
+tmp_stage_dir=""
+cleanup_tmp() {
     [[ -z $iso_dev ]] || hdiutil detach "$iso_dev" >/dev/null 2>&1 || true
+    [[ -z $tmp_fw_dir ]] || rm -rf "$tmp_fw_dir" >/dev/null 2>&1 || true
+    [[ -z $tmp_stage_dir ]] || rm -rf "$tmp_stage_dir" >/dev/null 2>&1 || true
 }
-trap cleanup_iso EXIT
+trap cleanup_tmp EXIT
 
 if [[ ${iso_path:l} == *.wim ]]; then
     print "Copying install.wim ($iso_path) -> $stage_root/install.wim ..."
@@ -367,35 +456,79 @@ PY
     iso_dev=""
 fi
 
-print "Staging signed J316s drivers..."
+# Extract or copy machine-specific firmware & calibration (never enters git).
+if [[ -z $firmware_dir && $extract_fw -eq 1 && -f $installer_py ]]; then
+    tmp_fw_dir=$(mktemp -d /tmp/aurora-j316s-fw.XXXXXX)
+    print "Extracting machine-specific BCM4387 / ISP / ALS firmware -> $tmp_fw_dir ..."
+    python3 "$installer_py" extract-firmware --out "$tmp_fw_dir"
+    firmware_dir="$tmp_fw_dir"
+fi
+if [[ -n $firmware_dir && -d $firmware_dir ]]; then
+    if [[ -d "$firmware_dir/wireless" ]]; then
+        print "Staging extracted BCM4387 wireless firmware..."
+        rsync -rt --no-o --no-g --no-p "$firmware_dir/wireless/" "$stage_root/wireless/"
+    fi
+    if [[ -d "$firmware_dir/aurora-firmware/apple" ]]; then
+        print "Staging extracted ISP / ALS calibration blobs..."
+        rsync -rt --no-o --no-g --no-p "$firmware_dir/aurora-firmware/apple/" "$stage_root/firmware/apple/"
+    fi
+fi
+
+# Stage drivers strictly from manifest.j316s.json.
+print "Staging signed J316s drivers from manifest.j316s.json..."
 setopt local_options null_glob
 cp -f "$drivers_dir/AicHal/HalExtAppleInterruptController.dll" "$stage_root/drivers/AicHal/"
 for f in "$drivers_dir/AicHal/"*.inf "$drivers_dir/AicHal/"*.cat; do cp -f "$f" "$stage_root/drivers/AicHal/"; done
 cp -f "$drivers_dir/AppleNvme/"*.inf "$drivers_dir/AppleNvme/"*.sys "$stage_root/drivers/AppleNvme/"
 for f in "$drivers_dir/AppleNvme/"*.cat; do cp -f "$f" "$stage_root/drivers/AppleNvme/"; done
-cp -f "$drivers_dir/AppleTso/AppleTso.sys" "$stage_root/drivers/AppleTso/"
+[[ -f "$drivers_dir/AppleTso/AppleTso.sys" ]] && cp -f "$drivers_dir/AppleTso/AppleTso.sys" "$stage_root/drivers/AppleTso/"
 
-# Baseline safe PnP drivers injected offline by WinPE installer.
-for drv in AppleSerial AppleDart AppleSmcGpio AppleSmcBattery AppleSmcButtons AppleSmcSensors AppleKbdBacklight AppleTypeC; do
-    if [[ -d "$drivers_dir/$drv" ]]; then
-        mkdir -p "$stage_root/drivers/pnp/$drv"
-        for f in "$drivers_dir/$drv/"*.inf "$drivers_dir/$drv/"*.sys "$drivers_dir/$drv/"*.cat; do
-            cp -f "$f" "$stage_root/drivers/pnp/$drv/"
-        done
-    fi
+python3 - "$manifest_path" "$drivers_dir" "$stage_root/drivers" <<'PY'
+import json, shutil, sys
+from pathlib import Path
+
+manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+drv_root = Path(sys.argv[2])
+dst_root = Path(sys.argv[3])
+
+def copy_driver(name: str, bucket: str) -> None:
+    src_dir = drv_root / name
+    if not src_dir.is_dir():
+        return
+    dst_dir = dst_root / bucket / name
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for item in src_dir.iterdir():
+        if not item.is_file():
+            continue
+        if item.suffix.lower() in (".inf", ".sys", ".dll", ".cat"):
+            shutil.copyfile(item, dst_dir / item.name)
+
+for drv in manifest.get("offline_pnp_drivers", []):
+    copy_driver(drv, "pnp")
+for drv in manifest.get("postboot_drivers", []):
+    copy_driver(drv, "post-boot")
+for tier in manifest.get("tiers", []):
+    if tier.get("optional"):
+        for drv in tier.get("drivers", []):
+            copy_driver(drv, "optional")
+PY
+
+# Stage Windows helper tools and UI/font scripts.
+if [[ -n $tools_dir && -d $tools_dir ]]; then
+    print "Staging Aurora Windows helper tools..."
+    rsync -rt --no-o --no-g --no-p "$tools_dir/" "$stage_root/tools/"
+fi
+for ps_helper in \
+    "$repo_root/tools/NotchGuard.cs" \
+    "$repo_root/tools/fix-fonts.ps1" \
+    "$repo_root/tools/fix-notch-and-power.ps1" \
+    "$repo_root/tools/j316s-brightness-ctl.ps1"; do
+    [[ -f $ps_helper ]] && cp -f "$ps_helper" "$stage_root/tools/"
 done
 
-# Post-boot drivers staged separately so first boot uses BasicDisplay cleanly.
-for drv in AppleDisplay AppleBcmWifi AppleAgxWddm AppleCpuFreqPep; do
-    if [[ -d "$drivers_dir/$drv" ]]; then
-        mkdir -p "$stage_root/drivers/post-boot/$drv"
-        for f in "$drivers_dir/$drv/"*.sys "$drivers_dir/$drv/"*.inf "$drivers_dir/$drv/"*.cat; do
-            cp -f "$f" "$stage_root/drivers/post-boot/$drv/"
-        done
-    fi
-done
-if [[ -f "$target_dir/tools/stage-j316s-windows.ps1" ]]; then
-    cp -f "$target_dir/tools/stage-j316s-windows.ps1" "$stage_root/post-boot/"
+# Generate canonical two-phase first-boot finishing script.
+if [[ -f $installer_py ]]; then
+    python3 "$installer_py" --manifest "$manifest_path" generate-postboot --out "$stage_root/post-boot/j316s-firstboot.ps1"
 fi
 
 # Certificates, offline cert registry file, unattend.xml, and SetupComplete.cmd.
@@ -414,29 +547,112 @@ Path(sys.argv[2]).write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
 PY
 fi
 
+# Compose WINESP-bound Stage 1 Mach-O and dual Stage 2 images (install + prod).
+tmp_stage_dir=$(mktemp -d /tmp/aurora-j316s-stage12.XXXXXX)
+stage1_macho_out="$aura_dir/aura-stage1-boot.macho"
+fill_tool="$repo_root/aura/tools/fill_stage1_config.py"
+wrap_tool="$repo_root/aura/tools/macho_boot_object.py"
+compose_tool="$script_dir/compose-winmu-stage2.py"
+if [[ -n $bundle_dir ]]; then
+    [[ -f "$bundle_dir/scripts/fill_stage1_config.py" ]] && fill_tool="$bundle_dir/scripts/fill_stage1_config.py"
+    [[ -f "$bundle_dir/scripts/macho_boot_object.py" ]] && wrap_tool="$bundle_dir/scripts/macho_boot_object.py"
+    [[ -f "$bundle_dir/scripts/compose-winmu-stage2.py" ]] && compose_tool="$bundle_dir/scripts/compose-winmu-stage2.py"
+fi
+
+if [[ -f "$aura_dir/aura-stage1.bin" && -f $fill_tool && -f $wrap_tool ]]; then
+    print "Filling Stage 1 with ESP_GUID=$esp_guid_lower (3000ms proxy window) and wrapping Mach-O..."
+    python3 "$fill_tool" \
+        --input "$aura_dir/aura-stage1.bin" \
+        --output "$tmp_stage_dir/aura-stage1-filled.bin" \
+        --esp-partuuid "$esp_guid_lower" \
+        --stage2-path "aurora/stage2.bin" \
+        --window-ms 3000
+    python3 "$wrap_tool" \
+        "$tmp_stage_dir/aura-stage1-filled.bin" \
+        "$tmp_stage_dir/aura-stage1-boot.macho"
+    stage1_macho_out="$tmp_stage_dir/aura-stage1-boot.macho"
+fi
+
+if [[ -f "$aura_dir/aura-windows-esp-stage2.bin" && -f $compose_tool ]]; then
+    mkdir -p "$esp_mount/aurora"
+    print "Composing WINESP stage2-install.bin and stage2-prod.bin..."
+    python3 "$compose_tool" \
+        --aura-stage2 "$aura_dir/aura-windows-esp-stage2.bin" \
+        --esp-partuuid "$esp_guid_lower" \
+        --mu-path "EFI/Aurora/MACBOOKPRO16LATE2021_EFI.fd" \
+        --output "$tmp_stage_dir/stage2-install.bin"
+    prod_flags=(
+        --aura-stage2 "$aura_dir/aura-windows-esp-stage2.bin"
+        --esp-partuuid "$esp_guid_lower"
+        --mu-path "EFI/Aurora/MACBOOKPRO16LATE2021_EFI.fd"
+        --output "$tmp_stage_dir/stage2-prod.bin"
+    )
+    [[ $use_winsleep -eq 1 ]] && prod_flags+=(--winsleep)
+    python3 "$compose_tool" "${prod_flags[@]}"
+
+    cp -f "$tmp_stage_dir/stage2-install.bin" "$esp_mount/aurora/stage2-install.bin"
+    cp -f "$tmp_stage_dir/stage2-install.bin.json" "$esp_mount/aurora/stage2-install.bin.json"
+    cp -f "$tmp_stage_dir/stage2-prod.bin" "$esp_mount/aurora/stage2-prod.bin"
+    cp -f "$tmp_stage_dir/stage2-prod.bin.json" "$esp_mount/aurora/stage2-prod.bin.json"
+    # Active stage2.bin starts as install image; WinPE switches atomically to stage2-prod.bin.
+    cp -f "$tmp_stage_dir/stage2-install.bin" "$esp_mount/aurora/stage2.bin"
+    cp -f "$tmp_stage_dir/stage2-install.bin.json" "$esp_mount/aurora/stage2.bin.json"
+fi
+
+if [[ -n $mu_fd && -f $mu_fd ]]; then
+    print "Staging Mu FD -> $esp_mount/EFI/Aurora/MACBOOKPRO16LATE2021_EFI.fd..."
+    mkdir -p "$esp_mount/EFI/Aurora"
+    cp -f "$mu_fd" "$esp_mount/EFI/Aurora/MACBOOKPRO16LATE2021_EFI.fd"
+fi
+
+# Populate standalone WinPE boot tree on WINESP if supplied.
+if [[ -n $winpe_dir && -d $winpe_dir ]]; then
+    print "Staging standalone WinPE boot tree -> WINESP..."
+    mkdir -p "$esp_mount/EFI/BOOT" "$esp_mount/EFI/Microsoft/Boot" "$esp_mount/boot" "$esp_mount/sources"
+    [[ -f "$winpe_dir/bootaa64.efi" ]] && cp -f "$winpe_dir/bootaa64.efi" "$esp_mount/EFI/BOOT/BOOTAA64.EFI"
+    [[ -f "$winpe_dir/bootaa64.efi" ]] && cp -f "$winpe_dir/bootaa64.efi" "$esp_mount/EFI/Microsoft/Boot/bootmgfw.efi"
+    [[ -f "$winpe_dir/bcd-winpe" ]]    && cp -f "$winpe_dir/bcd-winpe" "$esp_mount/EFI/Microsoft/Boot/BCD"
+    [[ -f "$winpe_dir/boot.sdi" ]]     && cp -f "$winpe_dir/boot.sdi" "$esp_mount/boot/boot.sdi"
+    [[ -f "$winpe_dir/boot.wim" ]]     && cp -f "$winpe_dir/boot.wim" "$esp_mount/sources/boot.wim"
+fi
+
 # 1TR Recovery enrollment kit onto both WINSRC and WINESP (FAT32).
-stage_recovery() {
+stage_recovery_kit() {
     local dst="$1"
     mkdir -p "$dst"
     cp -f "$enroll_script" "$dst/enroll-stage1.sh"
-    cp -f "$aura_dir/aura-stage1-boot.macho" "$dst/aura-stage1-boot.macho"
-    cp -f "$aura_dir/aura-stage1.bin" "$dst/aura-stage1.bin"
+    cp -f "$stage1_macho_out" "$dst/aura-stage1-boot.macho"
+    [[ -f "$tmp_stage_dir/aura-stage1-filled.bin" ]] && cp -f "$tmp_stage_dir/aura-stage1-filled.bin" "$dst/aura-stage1.bin" \
+        || cp -f "$aura_dir/aura-stage1.bin" "$dst/aura-stage1.bin"
     (
         cd "$dst"
         md5 aura-stage1-boot.macho aura-stage1.bin > MD5SUMS.txt
     )
 }
-stage_recovery "$stage_root/recovery"
-stage_recovery "$esp_mount/aurora/recovery"
+stage_recovery_kit "$stage_root/recovery"
+stage_recovery_kit "$esp_mount/aurora/recovery"
+
+# Stage native AppKit 1TR recovery app onto stub volume if requested.
+if [[ -n $stub_volume && -n $recovery_app && -d $recovery_app && -f $installer_py ]]; then
+    print "Staging native AppKit 1TR recovery app onto $stub_volume..."
+    python3 "$installer_py" stage-recovery \
+        --stub-volume "$stub_volume" \
+        --recovery-app "$recovery_app" \
+        --stage1-macho "$stage1_macho_out" \
+        --esp-uuid "$esp_guid" \
+        --apply \
+        --set-boot
+fi
 
 # Strip macOS AppleDouble (._*) sidecar files so DISM /Add-Driver /Recurse never trips on them.
 find "$stage_root" "$esp_mount/aurora" -name '._*' -delete 2>/dev/null || true
 
 sync
 print ""
-print "=== J316s Disk Ready (WINSRC + WINESP Recovery Backup) ==="
+print "=== J316s Disk Ready (WINSRC + WINESP + Recovery) ==="
 print "  DISK_GUID:        $disk_guid"
-print "  ESP_GUID:         $esp_guid (offset $esp_offset)"
+print "  ESP_GUID:         $esp_guid (offset $esp_offset, size ${esp_mib} MiB)"
 print "  WINDOWS_GUID:     $win_guid (offset $win_offset)"
+print "  FORMAT_ESP:       $format_esp (STAGE2_PROD_SWITCH=$stage2_prod_switch, POST_INSTALL_ACTION=$post_install_action)"
 print "  Recovery MD5SUMS:"
 cat "$stage_root/recovery/MD5SUMS.txt"

@@ -11,6 +11,7 @@
     "min_windows_gib": 32,
     "default_windows_total_mb": 49592,
     "esp_mib": 512,
+    "winpe_esp_mib": 1024,
     "src_mib": 9216,
     "apfs_safety_margin_gib": 8,
     "forbidden_content_types": [
@@ -36,6 +37,7 @@
         "AppleCpuFreqPep",
         "ApplePmp",
         "AppleSepAttest",
+        "AppleDisplay",
         "AppleAgxWddm"
       ]
     },
@@ -66,6 +68,89 @@
         "AppleMesaBio"
       ]
     }
+  ],
+  "offline_pnp_drivers": [
+    "AppleSerial",
+    "AppleDart",
+    "AppleSpi3Diag",
+    "AppleSmcGpio",
+    "AppleSmcBattery",
+    "AppleSmcButtons",
+    "AppleSmcSensors",
+    "AppleKbdBacklight",
+    "ApplePmp",
+    "AppleSepAttest",
+    "AppleTypeC",
+    "AppleSdHost"
+  ],
+  "postboot_drivers": [
+    "AppleDisplay",
+    "AppleAgxWddm",
+    "AppleDisplayExt",
+    "AppleDisplayExtIdd",
+    "AppleBcmCommon",
+    "AppleBcmWifi",
+    "AppleBcmBluetooth",
+    "AppleMcaAudio",
+    "AppleAopAudio",
+    "AppleAopSensors",
+    "AppleUsb4",
+    "AppleCpuFreqPep",
+    "AppleAne",
+    "AppleIsp",
+    "AppleNvram"
+  ],
+  "root_pdos": [
+    {
+      "hardware_id": "ROOT\\AURORA_ISP",
+      "driver": "AppleIsp",
+      "tool": "isp-capture.exe",
+      "args": [
+        "--install-root",
+        "{inf}"
+      ]
+    },
+    {
+      "hardware_id": "ROOT\\AURORA_NVRAM",
+      "driver": "AppleNvram",
+      "tool": "aurora-bless.exe",
+      "args": [
+        "--install-root",
+        "{inf}"
+      ]
+    },
+    {
+      "hardware_id": "ROOT\\APPLEANE",
+      "driver": "AppleAne",
+      "tool": "ane-test.exe",
+      "args": [
+        "--install-root"
+      ],
+      "post_pnputil": true
+    },
+    {
+      "hardware_id": "ROOT\\AURA8156",
+      "driver": "AppleAopSensors",
+      "tool": "aop-sensors-ctl.exe",
+      "args": [
+        "install-root",
+        "{inf}"
+      ]
+    },
+    {
+      "hardware_id": "ROOT\\AURA6009",
+      "driver": "AppleUsb4",
+      "tool": "usb4-status.exe",
+      "args": [
+        "install-root",
+        "{inf}"
+      ]
+    }
+  ],
+  "protected_windows_paths": [
+    "C:\\Windows\\ServiceState\\AppleMesaBio",
+    "C:\\ProgramData\\Aurora\\AppleNvram",
+    "oem20.inf"
   ],
   "registry_settings": [
     {
@@ -140,11 +225,14 @@
     "SpeakerGuardJ316s",
     "NotchGuard",
     "fix-fonts.ps1",
+    "fix-notch-and-power.ps1",
     "smc-fan-ctl.exe",
     "mic-dsp-ctl.exe",
     "j316s-brightness-ctl.ps1",
     "isp-capture.exe",
     "ane-test.exe",
+    "aop-sensors-ctl.exe",
+    "usb4-status.exe",
     "aurora-bless.exe"
   ]
 }

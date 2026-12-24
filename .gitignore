@@ -15,6 +15,11 @@
 *.lib
 *.fd
 *.bin
+*.dat
+*.trx
+*.clmb
+*.txcb
+*.ptb
 *.macho
 *.wim
 *.iso
@@ -29,6 +34,9 @@ dist/
 __pycache__/
 *.pyc
 .DS_Store
+tools/j316s-installer/**/build/
+tools/j316s-installer/**/.build/
+tools/j316s-installer/**/*.app/
 
 # Upstream tracked source assets inside imported subtrees
 !aura/data/secboot/test-ed25519.key

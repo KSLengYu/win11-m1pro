@@ -1,3 +1,6 @@
+// Copyright (c) 2026 KSLengYu
+// SPDX-License-Identifier: MIT
+
 using System;
 using System.Drawing;
 using System.IO;

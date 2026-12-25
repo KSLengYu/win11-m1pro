@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 KSLengYu
+# SPDX-License-Identifier: MIT
 """One-shot LAN HTTP bootstrap server to install Win32-OpenSSH ARM64 on Windows."""
 from __future__ import annotations
 

@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: MIT */
+
 DefinitionBlock ("ACPITABL.DAT", "SSDT", 2, "Apple ", "J316MCA ", 1)
 {
     Scope (\_SB)

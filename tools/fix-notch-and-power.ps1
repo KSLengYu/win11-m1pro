@@ -1,3 +1,6 @@
+# Copyright (c) 2026 KSLengYu
+# SPDX-License-Identifier: MIT
+
 $ErrorActionPreference = 'Continue'
 
 Write-Host '=== 1. Recent System crash / sleep / shutdown events ==='

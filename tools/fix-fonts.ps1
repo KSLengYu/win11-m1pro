@@ -1,3 +1,6 @@
+# Copyright (c) 2026 KSLengYu
+# SPDX-License-Identifier: MIT
+
 param(
     [string]$UserName = $env:USERNAME
 )

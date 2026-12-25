@@ -83,15 +83,23 @@ done
     "$wdk_lib/libcntpr.lib" "$wdk_lib/bufferoverflowfastfailk.lib"
 
 rm -f "$out/AppleAve.sys"
-osslsigncode sign \
-    -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" \
-    -pass "" \
-    -ac "$certs/OEM_Intermediate_Cert_2017.cer" \
-    -h sha256 \
-    -n "Aurora AppleAve Driver" \
-    -in "$out/AppleAve.unsigned.sys" \
-    -out "$out/AppleAve.sys"
+if [[ "${SKIP_SIGN:-0}" != "1" ]] && command -v osslsigncode >/dev/null 2>&1; then
+    osslsigncode sign \
+        -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" \
+        -pass "" \
+        -ac "$certs/OEM_Intermediate_Cert_2017.cer" \
+        -h sha256 \
+        -n "Aurora AppleAve Driver" \
+        -in "$out/AppleAve.unsigned.sys" \
+        -out "$out/AppleAve.sys"
+else
+    cp "$out/AppleAve.unsigned.sys" "$out/AppleAve.sys"
+fi
 
 "$readobj" --file-headers "$out/AppleAve.sys" | grep -E "Machine:|Characteristics"
 shasum -a 256 "$out/AppleAve.sys"
-print "Built and signed: $out/AppleAve.sys"
+if [[ "${SKIP_SIGN:-0}" != "1" ]] && command -v osslsigncode >/dev/null 2>&1; then
+    print "Built and signed: $out/AppleAve.sys"
+else
+    print "Built (unsigned): $out/AppleAve.sys"
+fi

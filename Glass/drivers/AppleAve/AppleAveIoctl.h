@@ -69,6 +69,7 @@ typedef signed long long int64_t;
 #define APPLE_AVE_LAYOUT_9003_78_0 1u
 #define APPLE_AVE_LAYOUT_26A428    2u
 #define APPLE_AVE_LAYOUT_26B123    3u
+#define APPLE_AVE_LAYOUT_6070_11_1 4u
 
 /* Capabilities bitmask */
 #define APPLE_AVE_CAP_H264         (1u << 0)

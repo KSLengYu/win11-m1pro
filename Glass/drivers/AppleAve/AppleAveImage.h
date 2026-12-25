@@ -42,7 +42,9 @@ typedef struct _AVE_WORD_RUN {
 #define AVE_26B123_MAX_SLOTS         7u
 #define AVE_MAX_SLOTS_ALL            7u
 
-/* Known 26B123 firmware TEXT CRC32s */
+/* Known 26B123 and 6070.11.1 firmware TEXT CRC32s */
+#define AVE_FW_TEXT_CRC_T6000_6070   0x460c7a7cu
+#define AVE_FW_TEXT_CRC_T6000_26B123 0x3a8e1457u
 #define AVE_FW_TEXT_CRC_T6031_26B123 0xd9f7ebdfu
 #define AVE_FW_TEXT_CRC_T8122_26B123 0x918d70d3u
 #define AVE_FW_TEXT_CRC_T8132_26B123 0x99fc929au
@@ -500,5 +502,190 @@ static const uint8_t g_AveH264LevelIdc[17] = {
     10u, 9u, 11u, 12u, 13u, 20u, 21u, 22u, 30u,
     31u, 32u, 40u, 41u, 42u, 50u, 51u, 52u,
 };
+
+/* 6070.11.1 (22G74 / T6000) transport and command constants */
+#define AVE_6070_H264_START_BYTES     0x10e10u
+#define AVE_6070_H264_PROC_BYTES      0x1940u
+#define AVE_6070_HEVC_START_BYTES     0x32dc8u
+#define AVE_6070_HEVC_PROC_BYTES      0x6838u
+#define AVE_6070_HDR_BYTES            0x12c000u
+#define AVE_6070_META_BYTES           0x23000u
+#define AVE_6070_CLIENT_MEM_BYTES     0x100000u
+#define AVE_6070_PARAM_SETS_BYTES     0x1000u
+
+#define AVE_6070_IPC_BYTES            0x700000u
+#define AVE_6070_CMD_BYTES            0x34000u
+#define AVE_6070_SCALAR_OFF           0x74000u
+#define AVE_6070_PROC_OFF             0x78000u
+#define AVE_6070_SMALLOC_OFF          0x400000u
+#define AVE_6070_SMALLOC_BYTES        0x300000u
+#define AVE_6070_SMALLOC_GRANULE      0x1000u
+#define AVE_6070_SMALLOC_UNITS        (AVE_6070_SMALLOC_BYTES / AVE_6070_SMALLOC_GRANULE)
+#define AVE_6070_SMALLOC_MAX          32u
+
+#define AVE_6070_ENTROPY_SETS         4u
+#define AVE_6070_NEIGHBOUR_SETS       4u
+#define AVE_6070_LOWRES_RESULTS       4u
+#define AVE_6070_AVC_ENTROPY_TILES    2u
+
+#define AVE_6070_AVC_STATE_BYTES      0x984u
+#define AVE_6070_HEVC_SLICE_BYTES     0x5570u
+#define AVE_6070_HEVC_STATE_BYTES     0x5884u
+
+static __forceinline uint32_t
+Ave6070AlignUp32(uint32_t v, uint32_t a)
+{
+    return (v + a - 1u) & ~(a - 1u);
+}
+
+static __forceinline uint32_t
+Ave6070DivUp32(uint32_t v, uint32_t d)
+{
+    return (v + d - 1u) / d;
+}
+
+static __forceinline uint32_t
+Ave6070RoundUpPow2(uint32_t v)
+{
+    if (v <= 1u)
+        return 1u;
+    v--;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    return v + 1u;
+}
+
+typedef struct _AVE_6070_RECON_LAYOUT {
+    uint32_t LumaData;
+    uint32_t ChromaData;
+    uint32_t LumaMetadata;
+    uint32_t ChromaMetadata;
+    uint32_t LumaDataOffset;
+    uint32_t ChromaDataOffset;
+    uint32_t LumaMetadataOffset;
+    uint32_t ChromaMetadataOffset;
+    uint32_t Bytes;
+} AVE_6070_RECON_LAYOUT;
+
+static __forceinline AVE_6070_RECON_LAYOUT
+Ave6070ReconLayout(uint32_t width, uint32_t height, uint32_t bitDepth)
+{
+    AVE_6070_RECON_LAYOUT l = {0};
+    uint32_t codedW = Ave6070AlignUp32(width, 16u);
+    uint32_t codedH = Ave6070AlignUp32(height, 16u);
+    uint32_t lumaCols = Ave6070DivUp32(codedW, 32u);
+    uint32_t lumaRows = Ave6070DivUp32(codedH + 4u, 32u);
+    uint32_t chromaCols = Ave6070DivUp32(codedW / 2u, 16u);
+    uint32_t chromaRows = Ave6070DivUp32(codedH / 2u + 4u, 16u);
+    uint32_t dataSpan;
+
+    if (bitDepth != 10u)
+        bitDepth = 8u;
+    l.LumaData = (1024u * lumaCols * lumaRows * bitDepth) / 8u;
+    l.ChromaData = Ave6070AlignUp32((512u * chromaCols * chromaRows * bitDepth) / 8u, 128u);
+    l.LumaMetadata = Ave6070AlignUp32(
+        32u * Ave6070RoundUpPow2(lumaCols) * Ave6070RoundUpPow2(lumaRows), 128u);
+    l.ChromaMetadata = Ave6070AlignUp32(
+        8u * Ave6070RoundUpPow2(chromaCols) * Ave6070RoundUpPow2(chromaRows), 128u);
+
+    dataSpan = Ave6070AlignUp32(l.LumaData + l.ChromaData, 128u);
+    l.LumaDataOffset = 0u;
+    l.ChromaDataOffset = l.LumaData;
+    l.LumaMetadataOffset = dataSpan;
+    l.ChromaMetadataOffset = dataSpan + l.LumaMetadata;
+    l.Bytes = dataSpan + Ave6070AlignUp32(l.LumaMetadata + l.ChromaMetadata, 128u);
+    return l;
+}
+
+static __forceinline uint32_t
+Ave6070TranscodedSize(uint32_t codedBytes)
+{
+    return Ave6070AlignUp32(Ave6070DivUp32(codedBytes, 2u), 4096u);
+}
+
+static __forceinline uint32_t
+Ave6070ColocatedSize(uint32_t width, uint32_t height, uint32_t hevc)
+{
+    if (hevc)
+        return Ave6070AlignUp32(2u * width, 64u) *
+               Ave6070AlignUp32(Ave6070DivUp32(height, 32u), 2u);
+    return Ave6070AlignUp32(8u * width, 128u) * Ave6070DivUp32(height, 16u);
+}
+
+static __forceinline uint32_t
+Ave6070LowresResultSize(uint32_t width, uint32_t height)
+{
+    return Ave6070AlignUp32(4u * width, 128u) * Ave6070DivUp32(height, 64u) + 1024u;
+}
+
+static __forceinline uint32_t
+Ave6070SrcNeighborInfoSize(uint32_t width, uint32_t height, uint32_t hevc)
+{
+    uint32_t raw;
+    if (hevc) {
+        uint32_t rows = Ave6070DivUp32(Ave6070DivUp32(height, 32u), 2u);
+        raw = 192u * Ave6070DivUp32(width, 32u) * (rows ? rows - 1u : 0u);
+    } else {
+        raw = Ave6070AlignUp32(16u * width, 256u);
+    }
+    return Ave6070AlignUp32(raw > 16384u ? raw : 16384u, 16384u);
+}
+
+static __forceinline uint32_t
+Ave6070SrcNeighborPixelSize(uint32_t width, uint32_t height, uint32_t hevc)
+{
+    uint32_t raw;
+    if (hevc) {
+        uint32_t rows = Ave6070DivUp32(Ave6070DivUp32(height, 32u), 2u);
+        raw = 768u * Ave6070DivUp32(width, 32u) * (rows ? rows - 1u : 0u);
+    } else {
+        raw = Ave6070AlignUp32(64u * width, 1024u);
+    }
+    return Ave6070AlignUp32(raw > 16384u ? raw : 16384u, 16384u);
+}
+
+static __forceinline uint32_t
+Ave6070SrcNeighborDataSize(uint32_t width, uint32_t hevc)
+{
+    uint32_t raw = hevc
+        ? Ave6070AlignUp32(Ave6070AlignUp32(width, 32u) / 8u, 128u)
+        : Ave6070AlignUp32(56u * Ave6070DivUp32(width, 16u), 64u);
+    return Ave6070AlignUp32(raw > 16384u ? raw : 16384u, 16384u);
+}
+
+static __forceinline uint32_t
+Ave6070SrcNeighborFwSize(uint32_t width, uint32_t hevc)
+{
+    uint32_t raw = Ave6070AlignUp32((hevc ? 2u : 4u) * width, 128u);
+    return Ave6070AlignUp32(raw > 16384u ? raw : 16384u, 16384u);
+}
+
+static __forceinline uint32_t
+Ave6070EntropyChannelSize(uint32_t width, uint32_t height, uint32_t hevc)
+{
+    if (hevc)
+        return 2304u * Ave6070DivUp32(width, 32u) * Ave6070DivUp32(height, 64u);
+    uint32_t rows = Ave6070DivUp32(height, 64u);
+    return Ave6070AlignUp32(64u * width, 1024u) * (rows > 8u ? rows : 8u);
+}
+
+static __forceinline uint32_t
+Ave6070MbInputSize(uint32_t width, uint32_t height)
+{
+    return Ave6070AlignUp32(
+        Ave6070AlignUp32(width, 32u) * Ave6070DivUp32(height, 32u), 4096u);
+}
+
+static __forceinline uint32_t
+AveHevcLevelIdc(uint32_t level)
+{
+    static const uint8_t kIdc[9] = { 30u, 60u, 63u, 90u, 93u, 120u, 123u, 150u, 153u };
+    if (level >= 1u && level <= 9u)
+        return kIdc[level - 1u];
+    return 0u;
+}
 
 #endif /* APPLE_AVE_IMAGE_H_ */

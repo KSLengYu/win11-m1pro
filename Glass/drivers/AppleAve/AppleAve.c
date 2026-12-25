@@ -67,14 +67,23 @@ typedef struct _AVE_ENGINE_PROFILE {
     uint32_t SocId;
     uint32_t EngineIndex;
     const char *AdtNodeName;
+    const char *AdtAltNodeName;
     uint64_t PmgrBase;
     uint32_t PmgrSize;
+    uint64_t FabricPmgrBase;
+    uint32_t FabricPmgrSize;
     uint32_t FabricParentCount;
     uint32_t FabricParents[AVE_MAX_FABRIC_PARENTS];
     uint32_t PmgrDomains[6];
     uint64_t Dart0Base;
     uint64_t Dart1Base;
     uint32_t DartSize;
+    BOOLEAN UseT6000Dart;
+    uint64_t DapfBase;
+    uint32_t DapfSize;
+    uint64_t TextIova;
+    uint64_t IovaBase;
+    uint64_t IovaSize;
     uint64_t MboxBase;
     uint32_t MboxSize;
     uint32_t MboxIdleOff;
@@ -82,8 +91,14 @@ typedef struct _AVE_ENGINE_PROFILE {
     uint32_t CoprocSize;
     const AVE_COPROC_REGS *Regs;
     uint64_t VcbarMask;
+    BOOLEAN VcbarTextPhys;
     BOOLEAN RestoreDataFirst;
     uint32_t LfsRefScale;
+    uint32_t TimebaseMultiplier;
+    uint64_t Extra0Phys;
+    uint32_t Extra0Size;
+    uint32_t TextLinkCellOff;
+    uint32_t TextBootWordOff;
     uint64_t FallbackTextPhys;
     uint32_t FallbackTextSize;
     uint64_t FallbackDataPhys;
@@ -267,15 +282,113 @@ static const AVE_ENGINE_PROFILE g_AveProfT6030 = {
     },
 };
 
+/* T6000 (J316s / M1 Pro): single encoder /arm-io/ave0 (fallback ave),
+ * ave_coproc_6070, 2-level dart,t6000 + T8020 DAPF. */
+static const AVE_ENGINE_PROFILE g_AveProfT6000 = {
+    .SocId = 0x6000u,
+    .EngineIndex = 0u,
+    .AdtNodeName = "ave0",
+    .AdtAltNodeName = "ave",
+    .PmgrBase = 0x28E580000ULL,
+    .PmgrSize = 0xC000u,
+    .FabricPmgrBase = 0x28E080000ULL,
+    .FabricPmgrSize = 0x1000u,
+    .FabricParentCount = 1u,
+    /* ps_afr (enable-only; never power-gate) */
+    .FabricParents = { 0x1E8u, 0u, 0u, 0u },
+    /* VENC_SYS -> VENC_DMA -> PIPE4, PIPE5, ME0 -> ME1 */
+    .PmgrDomains = { 0x3B0u, 0x8000u, 0x8008u, 0x8010u, 0x8018u, 0x8020u },
+    .Dart0Base = 0x40D040000ULL,
+    .Dart1Base = 0x40D030000ULL,
+    .DartSize = 0x4000u,
+    .UseT6000Dart = TRUE,
+    .DapfBase = 0x40D044000ULL,
+    .DapfSize = 0x4000u,
+    .TextIova = 0ULL,
+    .IovaBase = 0x00400000ULL,
+    .IovaSize = 0xFFB00000ULL,
+    .MboxBase = 0x40D050000ULL,
+    .MboxSize = 0x8000u,
+    .MboxIdleOff = 0x38u,
+    .CoprocBase = 0x40D800000ULL,
+    .CoprocSize = 0x800000u,
+    .Regs = &g_AveCoproc6070,
+    .VcbarMask = 0x000003fffffff800ULL,
+    .VcbarTextPhys = TRUE,
+    .RestoreDataFirst = TRUE,
+    .LfsRefScale = 2u,
+    .TimebaseMultiplier = 1000000u,
+    .Extra0Phys = 0x28E588000ULL,
+    .Extra0Size = 0x24u,
+    .TextLinkCellOff = 0x423Cu,
+    .TextBootWordOff = 0x4224u,
+    .FallbackTextPhys = 0ULL,
+    .FallbackTextSize = 0u,
+    .FallbackDataPhys = 0ULL,
+    .FallbackDataSize = 0u,
+    .CandPairCount = 1u,
+    .CandPairs = {
+        { 14u, 11u },
+    },
+};
+
 #define AVE_DART_SID0                  0u
 #define AVE_DART_SID12                 12u
 #define AVE_DART_SID_MASK              ((1u << AVE_DART_SID0) | (1u << AVE_DART_SID12))
+#define AVE_T6000_DART_SID_MASK        (1u << AVE_DART_SID0)
 #define AVE_TEXT_IOVA                  0x10000000000ULL
 
 /* Dynamic IOVA arena inside the 4 GiB DART window (0x100_0040_0000..0x100_FFFF_0000) */
 #define AVE_IOVA_BASE                  0x10000400000ULL
 #define AVE_IOVA_SIZE                  0x000FFBF0000ULL
 #define AVE_MAX_IOVA_SPANS             1024u
+
+static __forceinline uint64_t
+AveProfTextIova(_In_ const AVE_ENGINE_PROFILE *P)
+{
+    return P->UseT6000Dart ? P->TextIova : AVE_TEXT_IOVA;
+}
+
+static __forceinline uint64_t
+AveProfIovaBase(_In_ const AVE_ENGINE_PROFILE *P)
+{
+    return (P->IovaBase != 0ULL) ? P->IovaBase : AVE_IOVA_BASE;
+}
+
+static __forceinline uint64_t
+AveProfIovaSize(_In_ const AVE_ENGINE_PROFILE *P)
+{
+    return (P->IovaSize != 0ULL) ? P->IovaSize : AVE_IOVA_SIZE;
+}
+
+/* T6000 2-level DART registers (dart,t6000) */
+#define AVE_T6000_DART_STREAM_CMD      0x0020u
+#define AVE_T6000_DART_CMD_BUSY        (1u << 2)
+#define AVE_T6000_DART_CMD_INVALIDATE  (1u << 20)
+#define AVE_T6000_DART_STREAM_SELECT   0x0034u
+#define AVE_T6000_DART_ERROR           0x0040u
+#define AVE_T6000_DART_ERROR_FLAG      (1u << 31)
+#define AVE_T6000_DART_ERROR_ADDR_LO   0x0050u
+#define AVE_T6000_DART_ERROR_ADDR_HI   0x0054u
+#define AVE_T6000_DART_CONFIG          0x0060u
+#define AVE_T6000_DART_CONFIG_LOCK     (1u << 15)
+#define AVE_T6000_DART_ENABLED_STREAMS 0x00fcu
+#define AVE_T6000_DART_TCR_BASE        0x0100u
+#define AVE_T6000_DART_TCR_TRANSLATE   (1u << 7)
+#define AVE_T6000_DART_TTBR_BASE       0x0200u
+#define AVE_T6000_DART_TTBR_VALID      (1u << 31)
+
+/* T8020/T6000 DAPF registers (stride 0x40, 16 slices) */
+#define AVE_T8020_DAPF_STRIDE          0x40u
+#define AVE_T8020_DAPF_CTRL0           0x00u
+#define AVE_T8020_DAPF_CTRL1           0x04u
+#define AVE_T8020_DAPF_START           0x08u
+#define AVE_T8020_DAPF_END             0x10u
+#define AVE_T8020_DAPF_MAX_ENTRIES     16u
+#define AVE_T8020_DAPF_EN_MASK         0x0fu
+
+/* M1/T6000 26B123 VCBAR loader bits */
+#define AVE_COPROC_VCBAR_M1_LOADER     ((1ULL << 56) | (1ULL << 49))
 
 /* T8110/T8142 DART registers */
 #define AVE_DART_PARAMS1               0x0000u
@@ -354,7 +467,7 @@ static const AVE_ENGINE_PROFILE g_AveProfT6030 = {
 #define AVE_RING_SLOT_BYTES            64u
 #define AVE_CHAN_DESC_STRIDE           0x100u
 
-/* 9003 command opcodes */
+/* Command opcodes (logical IDs) */
 #define AVE_OP_CONFIG                  1u
 #define AVE_OP_HALT                    2u
 #define AVE_OP_OPEN                    3u
@@ -364,7 +477,9 @@ static const AVE_ENGINE_PROFILE g_AveProfT6030 = {
 #define AVE_OP_PROCESS                 8u
 #define AVE_OP_COMPLETE                9u
 #define AVE_OP_PRIORITY                10u
-#define AVE_OP_MAX                     12u
+#define AVE_OP_RESET                   11u
+#define AVE_OP_FLUSH                   12u
+#define AVE_OP_MAX                     13u
 
 #define AVE_SESSION_UNIT               1u
 #define AVE_SESSION_ARG0               0xc8u
@@ -474,6 +589,10 @@ typedef struct _AVE_SESSION {
 
     /* Firmware working buffers */
     AVE_DMA_BUF Hdr;
+    AVE_DMA_BUF ClientMem;
+    AVE_DMA_BUF ParamSets;
+    uint8_t ParamSetsCache[256];
+    size_t ParamSetsCacheLen;
     AVE_DMA_BUF RefA[AVE_MAX_REFS];
     AVE_DMA_BUF RefB[AVE_MAX_REFS];
     AVE_DMA_BUF RefC[AVE_MAX_REFS];
@@ -485,9 +604,19 @@ typedef struct _AVE_SESSION {
     AVE_DMA_BUF RowA;
     AVE_DMA_BUF RowB;
     AVE_DMA_BUF Fixed;
+    AVE_DMA_BUF RowA6070[AVE_6070_NEIGHBOUR_SETS];
+    AVE_DMA_BUF RowB6070[AVE_6070_NEIGHBOUR_SETS];
+    AVE_DMA_BUF Fixed6070[AVE_6070_NEIGHBOUR_SETS];
+    AVE_DMA_BUF NeighbourFw[AVE_6070_NEIGHBOUR_SETS];
     AVE_DMA_BUF Tile[AVE_TILE_BUFS];
     AVE_DMA_BUF TileAux[AVE_TILE_BUFS];
+    AVE_DMA_BUF Tile6070[AVE_6070_ENTROPY_SETS][4];
+    AVE_DMA_BUF TileAux6070[AVE_6070_ENTROPY_SETS][4];
     AVE_DMA_BUF HevcExtra[2];
+    AVE_DMA_BUF HevcTranscoded[2];
+    uint8_t *CodecState;
+    size_t CodecStateBytes;
+    uint32_t GopPos;
     AVE_SLOT Slot[AVE_MAX_SLOTS_ALL];
 
     /* Caller-mapped zero-copy NV12 input & Annex-B output */
@@ -515,10 +644,12 @@ struct _AVE_DEVICE_STATE {
 
     /* Mapped MMIO apertures */
     PUCHAR Pmgr;
+    PUCHAR FabricPmgr;
     PUCHAR Pmgr0;
     PUCHAR PmgrSub;
     PUCHAR Dart0;
     PUCHAR Dart1;
+    PUCHAR Dapf;
     PUCHAR Mbox;
     PUCHAR Coproc;
 
@@ -527,10 +658,17 @@ struct _AVE_DEVICE_STATE {
     uint32_t TextSize;
     uint64_t DataPhys;
     uint32_t DataSize;
+    uint64_t DataAlias;
     uint32_t TextCrc32;
+    uint32_t RawTextCrc32;
+    uint32_t MaskedTextCrc32;
+    uint32_t MaskedBootTextCrc32;
     uint32_t DataCrc32;
+    uint32_t DapfCount;
+    BOOLEAN DapfAuditOk;
     PUCHAR DataPristine;
     BOOLEAN DataDirty;
+    char ProbeDiag[256];
 
     /* DART geometry & page tables */
     uint32_t DartVersion;
@@ -555,6 +693,10 @@ struct _AVE_DEVICE_STATE {
     AVE_DMA_BUF BootCfg;
     AVE_DMA_BUF Log;
     AVE_DMA_BUF Heap;
+    uint64_t Extra0Iova;
+    uint64_t Extra0MapIova;
+    uint64_t Extra0MapSize;
+    BOOLEAN Extra0Mapped;
 
     /* Firmware runtime state */
     BOOLEAN Powered;
@@ -572,6 +714,15 @@ struct _AVE_DEVICE_STATE {
     uint32_t ChannelBytes;
     AVE_RING RingIo;
     AVE_RING RingT2h;
+    AVE_RING RingSmalloc;
+    AVE_RING RingLog;
+    uint64_t SmallocBitmap[16];
+    struct {
+        uint32_t First;
+        uint32_t Units;
+    } Smalloc[AVE_6070_SMALLOC_MAX];
+    char TermLogTail[256];
+    uint32_t TermLogLen;
 
     uint32_t NextClient;
     uint32_t Unacked;
@@ -633,6 +784,12 @@ AveRead64(_In_ PUCHAR Base, _In_ uint32_t Off)
     uint32_t lo = READ_REGISTER_ULONG((volatile ULONG *)(Base + Off));
     uint32_t hi = READ_REGISTER_ULONG((volatile ULONG *)(Base + Off + 4u));
     return (uint64_t)lo | ((uint64_t)hi << 32);
+}
+
+static __forceinline void
+AveWrite64(_In_ PUCHAR Base, _In_ uint32_t Off, _In_ uint64_t Val)
+{
+    WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Base + Off), Val);
 }
 
 static __forceinline void
@@ -861,7 +1018,7 @@ AveDetectSocFromAdt(VOID)
     MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
     if (soc == 0x6034u)
         soc = 0x6031u;
-    if (soc != 0x6030u && soc != 0x6031u && soc != 0x8142u)
+    if (soc != 0x6000u && soc != 0x6030u && soc != 0x6031u && soc != 0x8142u)
         return 0u;
     return soc;
 }
@@ -869,6 +1026,7 @@ AveDetectSocFromAdt(VOID)
 static BOOLEAN
 AveLookupAdtSegments(_In_ uint32_t SocId,
                      _In_z_ const char *NodeName,
+                     _In_opt_z_ const char *AltNodeName,
                      _Out_ AVE_ADT_SEG_INFO *OutInfo)
 {
     RtlZeroMemory(OutInfo, sizeof(*OutInfo));
@@ -881,6 +1039,8 @@ AveLookupAdtSegments(_In_ uint32_t SocId,
 
     APPLE_ADT_SEG textSeg, dataSeg;
     int found = AppleAdtFindArmIoSegments(adt, mapBytes, NodeName, 1, &textSeg, &dataSeg);
+    if (!found && AltNodeName && AltNodeName[0] != '\0')
+        found = AppleAdtFindArmIoSegments(adt, mapBytes, AltNodeName, 1, &textSeg, &dataSeg);
     MmUnmapIoSpace((PVOID)adt, mapBytes);
     if (!found)
         return FALSE;
@@ -891,6 +1051,38 @@ AveLookupAdtSegments(_In_ uint32_t SocId,
     OutInfo->DataPhys = dataSeg.Phys;
     OutInfo->DataSize = dataSeg.Size;
     return TRUE;
+}
+
+static uint32_t
+AveLookupAdtDapf(_In_ uint32_t SocId,
+                 _Out_writes_(APPLE_ADT_MAX_DAPF_RANGES) APPLE_ADT_DAPF_RANGE *OutRanges)
+{
+    RtlZeroMemory(OutRanges, sizeof(APPLE_ADT_DAPF_RANGE) * APPLE_ADT_MAX_DAPF_RANGES);
+    APPLE_ADT_INFO *info = (APPLE_ADT_INFO *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(APPLE_ADT_INFO), AVE_POOL_TAG);
+    if (!info)
+        return 0u;
+
+    uint32_t mapBytes = AppleAdtMapBytesForChip(SocId);
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
+    const uint8_t *adt = (const uint8_t *)MmMapIoSpace(pa, mapBytes, MmCached);
+    if (!adt) {
+        ExFreePoolWithTag(info, AVE_POOL_TAG);
+        return 0u;
+    }
+
+    uint32_t count = 0u;
+    if (AppleAdtParseBuffer(adt, mapBytes, APPLE_ADT_AURA_EL2_PA, info) &&
+        info->AveDapfCount > 0u) {
+        count = info->AveDapfCount;
+        if (count > APPLE_ADT_MAX_DAPF_RANGES)
+            count = APPLE_ADT_MAX_DAPF_RANGES;
+        RtlCopyMemory(OutRanges, info->AveDapf, sizeof(APPLE_ADT_DAPF_RANGE) * count);
+    }
+    MmUnmapIoSpace((PVOID)adt, mapBytes);
+    ExFreePoolWithTag(info, AVE_POOL_TAG);
+    return count;
 }
 
 /* --------------------------------------------------------- PMGR (VENC Tree) */
@@ -968,8 +1160,9 @@ AvePmgrPowerOn(_Inout_ AVE_DEVICE_STATE *Dev)
         Dev->Powered = TRUE;
         return STATUS_SUCCESS;
     }
+    PUCHAR fabricBase = Dev->FabricPmgr ? Dev->FabricPmgr : Dev->Pmgr;
     for (uint32_t i = 0; i < Dev->Prof->FabricParentCount; ++i) {
-        NTSTATUS st = AvePmgrSetMode(Dev, Dev->Prof->FabricParents[i], APPLE_PMGR_PS_ACTIVE);
+        NTSTATUS st = AvePmgrSetModeAt(fabricBase, Dev->Prof->FabricParents[i], APPLE_PMGR_PS_ACTIVE);
         if (!NT_SUCCESS(st))
             return st;
     }
@@ -1017,8 +1210,8 @@ AvePmgrPowerOff(_Inout_ AVE_DEVICE_STATE *Dev)
 static void
 AveIovaInit(_Inout_ AVE_DEVICE_STATE *Dev)
 {
-    Dev->FreeSpans[0].Base = AVE_IOVA_BASE;
-    Dev->FreeSpans[0].Size = AVE_IOVA_SIZE;
+    Dev->FreeSpans[0].Base = AveProfIovaBase(Dev->Prof);
+    Dev->FreeSpans[0].Size = AveProfIovaSize(Dev->Prof);
     Dev->FreeSpanCount = 1u;
 }
 
@@ -1050,7 +1243,7 @@ AveIovaAllocLocked(_Inout_ AVE_DEVICE_STATE *Dev, _In_ uint64_t Size, _Out_ uint
 static void
 AveIovaFreeLocked(_Inout_ AVE_DEVICE_STATE *Dev, _In_ uint64_t Iova, _In_ uint64_t Size)
 {
-    if (Size == 0ULL || Iova < AVE_IOVA_BASE)
+    if (Size == 0ULL || Iova < AveProfIovaBase(Dev->Prof))
         return;
 
     uint32_t pos = 0;
@@ -1110,10 +1303,30 @@ AveDartFlushOne(_In_ PUCHAR Dart, _In_ uint32_t Version)
 }
 
 static void
+AveDartFlushOneT6000(_In_ PUCHAR Dart)
+{
+    AveWrite32(Dart, AVE_T6000_DART_STREAM_SELECT, AVE_T6000_DART_SID_MASK);
+    AveWrite32(Dart, AVE_T6000_DART_STREAM_CMD, AVE_T6000_DART_CMD_INVALIDATE);
+    for (uint32_t t = 0; t < 2000u; ++t) {
+        if ((AveRead32(Dart, AVE_T6000_DART_STREAM_CMD) & AVE_T6000_DART_CMD_BUSY) == 0u)
+            break;
+        KeStallExecutionProcessor(5);
+    }
+}
+
+static void
 AveDartFlushAllLocked(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     KeMemoryBarrier();
     __dsb(_ARM64_BARRIER_SY);
+    if (Dev->Prof->UseT6000Dart) {
+        if (Dev->Dart0)
+            AveDartFlushOneT6000(Dev->Dart0);
+        if (Dev->Dart1)
+            AveDartFlushOneT6000(Dev->Dart1);
+        __dsb(_ARM64_BARRIER_SY);
+        return;
+    }
     if (Dev->DartVersion >= 0x0300u) {
         /* Gen3 DART (T8152): +0x80 is translation query, not TLBI; use EL2 TLBI HVC for all 16 SIDs. */
         AveInvokeGen3TlbiHvc(0xFFFFu);
@@ -1126,10 +1339,31 @@ AveDartFlushAllLocked(_Inout_ AVE_DEVICE_STATE *Dev)
 }
 
 static void
+AveDartCaptureOneT6000(_In_ PUCHAR Dart, _In_ uint32_t DartIdx,
+                       _Inout_ AVE_DEVICE_STATE *Dev,
+                       _Out_ uint32_t *OutErr, _Out_ uint64_t *OutAddr)
+{
+    uint32_t err = AveRead32(Dart, AVE_T6000_DART_ERROR);
+    if ((err & AVE_T6000_DART_ERROR_FLAG) != 0u) {
+        uint64_t lo = AveRead32(Dart, AVE_T6000_DART_ERROR_ADDR_LO);
+        uint64_t hi = AveRead32(Dart, AVE_T6000_DART_ERROR_ADDR_HI);
+        *OutErr = err | (DartIdx << 28);
+        *OutAddr = lo | (hi << 32);
+        AveWrite32(Dart, AVE_T6000_DART_ERROR, err);
+        Dev->LastDartError = *OutErr;
+        Dev->LastDartFaultAddr = *OutAddr;
+    }
+}
+
+static void
 AveDartCaptureOne(_In_ PUCHAR Dart, _In_ uint32_t Version, _In_ uint32_t DartIdx,
                   _Inout_ AVE_DEVICE_STATE *Dev,
                   _Out_ uint32_t *OutErr, _Out_ uint64_t *OutAddr)
 {
+    if (Dev->Prof->UseT6000Dart) {
+        AveDartCaptureOneT6000(Dart, DartIdx, Dev, OutErr, OutAddr);
+        return;
+    }
     uint32_t err = AveRead32(Dart, AVE_DART_ERROR);
     if ((err & AVE_DART_ERROR_FLAG) != 0u) {
         uint64_t lo = AveRead32(Dart, AVE_DART_ERROR_ADDR_LO);
@@ -1272,7 +1506,10 @@ AveDartGetLeafTableLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     uint32_t l1Idx = (uint32_t)((Iova >> 25) & 0x7ffu);
     volatile uint64_t *l1Table = Dev->DartRoot;
 
-    if (Dev->DartFourLevel) {
+    if (Dev->Prof->UseT6000Dart) {
+        if (Iova >= (1ULL << 32) || l1Idx >= 128u)
+            return STATUS_INVALID_ADDRESS;
+    } else if (Dev->DartFourLevel) {
         l1Table = AveDartFindNodeLocked(Dev, 1u, l0Idx);
         if (!l1Table) {
             if (!Create)
@@ -1299,7 +1536,15 @@ AveDartGetLeafTableLocked(_Inout_ AVE_DEVICE_STATE *Dev,
         if (!NT_SUCCESS(st))
             return st;
         KeMemoryBarrier();
-        l1Table[l1Idx] = AveDartTableDesc(l2Phys);
+        if (Dev->Prof->UseT6000Dart) {
+            uint64_t l1Pte = 0ULL;
+            if (ntasi_dart_pte_encode(&ntasi_dart_params_t6000, l2Phys, 0ULL, &l1Pte) !=
+                NTASI_DART_OK)
+                return STATUS_INVALID_ADDRESS;
+            l1Table[l1Idx] = (l1Pte & ntasi_dart_params_t6000.offset_mask) | NTASI_DART_PTE_VALID;
+        } else {
+            l1Table[l1Idx] = AveDartTableDesc(l2Phys);
+        }
         KeMemoryBarrier();
     }
 
@@ -1318,6 +1563,8 @@ AveDartMapContigLocked(_Inout_ AVE_DEVICE_STATE *Dev,
         (Size & (AVE_PAGE_SIZE - 1ULL)) != 0ULL)
         return STATUS_INVALID_PARAMETER;
 
+    const struct ntasi_dart_params *params =
+        Dev->Prof->UseT6000Dart ? &ntasi_dart_params_t6000 : &ntasi_dart_params_t8110;
     uint32_t pageCount = (uint32_t)(Size >> AVE_PAGE_SHIFT);
     for (uint32_t i = 0; i < pageCount; ++i) {
         uint64_t curIova = Iova + ((uint64_t)i << AVE_PAGE_SHIFT);
@@ -1327,7 +1574,7 @@ AveDartMapContigLocked(_Inout_ AVE_DEVICE_STATE *Dev,
         if (!NT_SUCCESS(st))
             return st;
         uint64_t pte = 0ULL;
-        if (ntasi_dart_pte_encode(&ntasi_dart_params_t8110, curPhys, 0ULL, &pte) != NTASI_DART_OK)
+        if (ntasi_dart_pte_encode(params, curPhys, 0ULL, &pte) != NTASI_DART_OK)
             return STATUS_INVALID_ADDRESS;
         l2[(curIova >> AVE_PAGE_SHIFT) & 0x7ffu] = pte;
     }
@@ -1341,6 +1588,8 @@ AveDartMapPagesLocked(_Inout_ AVE_DEVICE_STATE *Dev,
                       _In_reads_(PageCount) const uint64_t *PhysArr,
                       _In_ uint32_t PageCount)
 {
+    const struct ntasi_dart_params *params =
+        Dev->Prof->UseT6000Dart ? &ntasi_dart_params_t6000 : &ntasi_dart_params_t8110;
     for (uint32_t i = 0; i < PageCount; ++i) {
         uint64_t curIova = Iova + ((uint64_t)i << AVE_PAGE_SHIFT);
         volatile uint64_t *l2 = NULL;
@@ -1348,7 +1597,7 @@ AveDartMapPagesLocked(_Inout_ AVE_DEVICE_STATE *Dev,
         if (!NT_SUCCESS(st))
             return st;
         uint64_t pte = 0ULL;
-        if (ntasi_dart_pte_encode(&ntasi_dart_params_t8110, PhysArr[i], 0ULL, &pte) != NTASI_DART_OK)
+        if (ntasi_dart_pte_encode(params, PhysArr[i], 0ULL, &pte) != NTASI_DART_OK)
             return STATUS_INVALID_ADDRESS;
         l2[(curIova >> AVE_PAGE_SHIFT) & 0x7ffu] = pte;
     }
@@ -1448,8 +1697,83 @@ AveDartAuditOne(_In_ PUCHAR Dart, _In_ uint32_t NumSids,
 }
 
 static NTSTATUS
+AveDartProgramOneT6000(_In_ PUCHAR Dart, _In_ uint32_t NumSids,
+                       _In_ uint64_t RootPhys, _In_ BOOLEAN DisableFirst)
+{
+    uint32_t cfg = AveRead32(Dart, AVE_T6000_DART_CONFIG);
+    if ((cfg & AVE_T6000_DART_CONFIG_LOCK) != 0u)
+        return STATUS_ACCESS_DENIED;
+
+    uint32_t ttbrVal = AVE_T6000_DART_TTBR_VALID | ((uint32_t)(RootPhys >> 12) & 0x7fffffffu);
+    if (DisableFirst) {
+        AveWrite32(Dart, AVE_T6000_DART_ENABLED_STREAMS, 0u);
+        KeMemoryBarrier();
+        for (uint32_t sid = 0; sid < NumSids; ++sid) {
+            AveWrite32(Dart, AVE_T6000_DART_TCR_BASE + sid * 4u, 0u);
+            for (uint32_t t = 0; t < 4u; ++t)
+                AveWrite32(Dart, AVE_T6000_DART_TTBR_BASE + sid * 16u + t * 4u, 0u);
+        }
+        KeMemoryBarrier();
+    }
+
+    /* T6000 AVE uses SID 0 only (iommus = <&ave_dart0 0>, <&ave_dart1 0>). */
+    AveWrite32(Dart, AVE_T6000_DART_TTBR_BASE + 4u, 0u);
+    AveWrite32(Dart, AVE_T6000_DART_TTBR_BASE + 8u, 0u);
+    AveWrite32(Dart, AVE_T6000_DART_TTBR_BASE + 12u, 0u);
+    AveWrite32(Dart, AVE_T6000_DART_TTBR_BASE + 0u, ttbrVal);
+    AveWrite32(Dart, AVE_T6000_DART_TCR_BASE + 0u, AVE_T6000_DART_TCR_TRANSLATE);
+    KeMemoryBarrier();
+    AveWrite32(Dart, AVE_T6000_DART_ENABLED_STREAMS, AVE_T6000_DART_SID_MASK);
+
+    uint32_t preErr = AveRead32(Dart, AVE_T6000_DART_ERROR);
+    if ((preErr & AVE_T6000_DART_ERROR_FLAG) != 0u)
+        AveWrite32(Dart, AVE_T6000_DART_ERROR, preErr);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AveDartAuditOneT6000(_In_ PUCHAR Dart, _In_ uint32_t NumSids, _In_ uint64_t ExpectedRootPhys)
+{
+    uint32_t expectTtbr =
+        AVE_T6000_DART_TTBR_VALID | ((uint32_t)(ExpectedRootPhys >> 12) & 0x7fffffffu);
+    if (AveRead32(Dart, AVE_T6000_DART_ENABLED_STREAMS) != AVE_T6000_DART_SID_MASK)
+        return STATUS_ACCESS_DENIED;
+    for (uint32_t sid = 0; sid < NumSids; ++sid) {
+        uint32_t tcr = AveRead32(Dart, AVE_T6000_DART_TCR_BASE + sid * 4u);
+        uint32_t ttbr0 = AveRead32(Dart, AVE_T6000_DART_TTBR_BASE + sid * 16u);
+        if (sid == AVE_DART_SID0) {
+            if (tcr != AVE_T6000_DART_TCR_TRANSLATE || ttbr0 != expectTtbr)
+                return STATUS_ACCESS_DENIED;
+            for (uint32_t t = 1u; t < 4u; ++t) {
+                if (AveRead32(Dart, AVE_T6000_DART_TTBR_BASE + t * 4u) != 0u)
+                    return STATUS_ACCESS_DENIED;
+            }
+        } else {
+            if (tcr != 0u)
+                return STATUS_ACCESS_DENIED;
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                if (AveRead32(Dart, AVE_T6000_DART_TTBR_BASE + sid * 16u + t * 4u) != 0u)
+                    return STATUS_ACCESS_DENIED;
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 AveDartAuditLocked(_In_ AVE_DEVICE_STATE *Dev)
 {
+    if (Dev->Prof->UseT6000Dart) {
+        if (!Dev->Dart0 || (Dev->Prof->Dart1Base != 0ULL && !Dev->Dart1) ||
+            !Dev->DartRootPhys || Dev->DartNumSids == 0u)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        NTSTATUS st = AveDartAuditOneT6000(Dev->Dart0, Dev->DartNumSids, Dev->DartRootPhys);
+        if (!NT_SUCCESS(st))
+            return st;
+        if (Dev->Dart1)
+            return AveDartAuditOneT6000(Dev->Dart1, Dev->DartNumSids, Dev->DartRootPhys);
+        return STATUS_SUCCESS;
+    }
     BOOLEAN allSids = (Dev->DartVersion >= 0x0300u);
     if (!Dev->Dart0 || (Dev->Prof->Dart1Base != 0ULL && !Dev->Dart1) ||
         !Dev->DartRootPhys || Dev->DartNumSids == 0u)
@@ -1462,43 +1786,69 @@ AveDartAuditLocked(_In_ AVE_DEVICE_STATE *Dev)
     return STATUS_SUCCESS;
 }
 
-static void
+static NTSTATUS
 AveDartAttachTableLocked(_Inout_ AVE_DEVICE_STATE *Dev, _In_ uint64_t RootPhys, _In_ BOOLEAN DisableFirst)
 {
+    if (Dev->Prof->UseT6000Dart) {
+        NTSTATUS st = STATUS_SUCCESS;
+        if (Dev->Dart0) {
+            st = AveDartProgramOneT6000(Dev->Dart0, Dev->DartNumSids, RootPhys, DisableFirst);
+            if (!NT_SUCCESS(st))
+                return st;
+        }
+        if (Dev->Dart1) {
+            st = AveDartProgramOneT6000(Dev->Dart1, Dev->DartNumSids, RootPhys, DisableFirst);
+            if (!NT_SUCCESS(st))
+                return st;
+        }
+        AveDartFlushAllLocked(Dev);
+        return STATUS_SUCCESS;
+    }
     BOOLEAN allSids = (Dev->DartVersion >= 0x0300u);
     if (Dev->Dart0)
         AveDartProgramOne(Dev->Dart0, Dev->DartNumSids, RootPhys, Dev->DartFourLevel, DisableFirst, allSids);
     if (Dev->Dart1)
         AveDartProgramOne(Dev->Dart1, Dev->DartNumSids, RootPhys, Dev->DartFourLevel, DisableFirst, allSids);
     AveDartFlushAllLocked(Dev);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 AveDartInit(_Inout_ AVE_DEVICE_STATE *Dev)
 {
-    uint32_t p1 = AveRead32(Dev->Dart0, AVE_DART_PARAMS1);
-    uint32_t p3 = AveRead32(Dev->Dart0, AVE_DART_PARAMS3);
-    uint32_t p4 = AveRead32(Dev->Dart0, AVE_DART_PARAMS4);
+    if (Dev->Prof->UseT6000Dart) {
+        Dev->DartPageSize = AVE_PAGE_SIZE;
+        Dev->DartPaWidth = 42u;
+        Dev->DartVaWidth = 32u;
+        Dev->DartVersion = 0x0600u;
+        Dev->DartNumSids = 16u;
+        Dev->DartFourLevel = FALSE;
+        Dev->DartPaLimit = 1ULL << 42;
+    } else {
+        uint32_t p1 = AveRead32(Dev->Dart0, AVE_DART_PARAMS1);
+        uint32_t p3 = AveRead32(Dev->Dart0, AVE_DART_PARAMS3);
+        uint32_t p4 = AveRead32(Dev->Dart0, AVE_DART_PARAMS4);
 
-    uint32_t pageShift = (p1 >> 24) & 0xfu;
-    uint32_t paWidth = (p3 >> 24) & 0x3fu;
-    uint32_t vaWidth = (p3 >> 16) & 0x3fu;
-    uint32_t version = p3 & 0xffffu;
-    uint32_t numSids = p4 & 0x1ffu;
+        uint32_t pageShift = (p1 >> 24) & 0xfu;
+        uint32_t paWidth = (p3 >> 24) & 0x3fu;
+        uint32_t vaWidth = (p3 >> 16) & 0x3fu;
+        uint32_t version = p3 & 0xffffu;
+        uint32_t numSids = p4 & 0x1ffu;
 
-    if (pageShift != AVE_PAGE_SHIFT || paWidth < 36u || paWidth > 42u ||
-        vaWidth < 41u || vaWidth > 42u || numSids <= AVE_DART_SID12)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    if (numSids > 256u)
-        numSids = 256u;
+        if (pageShift != AVE_PAGE_SHIFT || paWidth < 36u || paWidth > 42u ||
+            vaWidth < 41u || vaWidth > 42u || numSids <= AVE_DART_SID12)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        if (numSids > 256u)
+            numSids = 256u;
 
-    Dev->DartPageSize = 1u << pageShift;
-    Dev->DartPaWidth = paWidth;
-    Dev->DartVaWidth = vaWidth;
-    Dev->DartVersion = version;
-    Dev->DartNumSids = numSids;
-    Dev->DartFourLevel = TRUE;
-    Dev->DartPaLimit = 1ULL << paWidth;
+        Dev->DartPageSize = 1u << pageShift;
+        Dev->DartPaWidth = paWidth;
+        Dev->DartVaWidth = vaWidth;
+        Dev->DartVersion = version;
+        Dev->DartNumSids = numSids;
+        Dev->DartFourLevel = TRUE;
+        Dev->DartPaLimit = 1ULL << paWidth;
+    }
 
     PHYSICAL_ADDRESS low, high, boundary;
     low.QuadPart = 0;
@@ -1527,24 +1877,175 @@ AveDartInit(_Inout_ AVE_DEVICE_STATE *Dev)
 
     AveIovaInit(Dev);
 
-    /* Map preloaded __TEXT at 0x100_0000_0000 and __DATA right after it. */
-    NTSTATUS st = AveDartMapContigLocked(Dev, AVE_TEXT_IOVA, Dev->TextPhys, Dev->TextSize);
+    /* Map preloaded __TEXT and __DATA (T6000: 0x0 and AlignUp(TextSize, 16K)). */
+    uint64_t textIova = AveProfTextIova(Dev->Prof);
+    uint64_t textMapSize = AveAlignUp64(Dev->TextSize, AVE_PAGE_SIZE);
+    uint64_t dataMapSize = AveAlignUp64(Dev->DataSize, AVE_PAGE_SIZE);
+    NTSTATUS st = AveDartMapContigLocked(Dev, textIova, Dev->TextPhys, textMapSize);
     if (NT_SUCCESS(st)) {
-        st = AveDartMapContigLocked(Dev, AVE_TEXT_IOVA + Dev->TextSize,
-                                    Dev->DataPhys, Dev->DataSize);
+        st = AveDartMapContigLocked(Dev, textIova + textMapSize,
+                                    Dev->DataPhys, dataMapSize);
     }
     if (!NT_SUCCESS(st))
         return st;
 
-    AveDartAttachTableLocked(Dev, Dev->DartRootPhys, TRUE);
-    return STATUS_SUCCESS;
+    return AveDartAttachTableLocked(Dev, Dev->DartRootPhys, TRUE);
+}
+
+static void
+AveDiagAppendStr(_Inout_updates_(Cap) char *Dst, _In_ size_t Cap, _Inout_ size_t *Pos,
+                 _In_z_ const char *Src)
+{
+    while (*Src && *Pos + 1u < Cap)
+        Dst[(*Pos)++] = *Src++;
+    Dst[*Pos] = '\0';
+}
+
+static void
+AveDiagAppendHex(_Inout_updates_(Cap) char *Dst, _In_ size_t Cap, _Inout_ size_t *Pos,
+                 _In_ uint64_t Val, _In_ BOOLEAN Full64)
+{
+    static const char kHex[] = "0123456789abcdef";
+    int startShift = Full64 ? 60 : 28;
+    BOOLEAN started = FALSE;
+    for (int sh = startShift; sh >= 0; sh -= 4) {
+        uint32_t nib = (uint32_t)((Val >> sh) & 0xfu);
+        if (nib != 0u || started || sh == 0) {
+            started = TRUE;
+            if (*Pos + 1u < Cap)
+                Dst[(*Pos)++] = kHex[nib];
+        }
+    }
+    Dst[*Pos] = '\0';
+}
+
+static BOOLEAN
+AveT8020DapfSliceAdmits(_In_ PUCHAR Dapf, _In_ uint32_t Idx, _In_ uint64_t Start, _In_ uint64_t End)
+{
+    uint32_t off = Idx * AVE_T8020_DAPF_STRIDE;
+    uint32_t r0 = AveRead32(Dapf, off + AVE_T8020_DAPF_CTRL0);
+    if ((r0 & AVE_T8020_DAPF_EN_MASK) == 0u)
+        return FALSE;
+    uint64_t s = AveRead64(Dapf, off + AVE_T8020_DAPF_START);
+    uint64_t e = AveRead64(Dapf, off + AVE_T8020_DAPF_END);
+    /* Hardware drops the low 2 bits of END on readback. */
+    return (s <= Start && (e | 3ULL) >= End);
+}
+
+static BOOLEAN
+AveT6000AuditDapfOnly(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    Dev->DapfCount = 0u;
+    Dev->DapfAuditOk = FALSE;
+    if (!Dev->Dapf || Dev->TextPhys == 0ULL || Dev->TextSize < 4u || Dev->DataSize == 0u)
+        return FALSE;
+
+    uint32_t active = 0u;
+    uint64_t textStart = Dev->TextPhys;
+    uint64_t textEnd = Dev->TextPhys + (uint64_t)Dev->TextSize - 1ULL;
+    uint64_t aliasStart = Dev->DataAlias;
+    uint64_t aliasEnd = aliasStart + (uint64_t)Dev->DataSize - 1ULL;
+    BOOLEAN textOk = FALSE;
+    BOOLEAN aliasOk = FALSE;
+    BOOLEAN aliasValid = (aliasStart != 0ULL &&
+                          aliasEnd > aliasStart &&
+                          (uint32_t)(aliasStart & 0xffffffffULL) == Dev->TextSize);
+
+    for (uint32_t i = 0u; i < AVE_T8020_DAPF_MAX_ENTRIES; ++i) {
+        uint32_t off = i * AVE_T8020_DAPF_STRIDE;
+        uint32_t r0 = AveRead32(Dev->Dapf, off + AVE_T8020_DAPF_CTRL0);
+        if ((r0 & AVE_T8020_DAPF_EN_MASK) == 0u)
+            continue;
+        active++;
+        if (AveT8020DapfSliceAdmits(Dev->Dapf, i, textStart, textEnd))
+            textOk = TRUE;
+        if (aliasValid && AveT8020DapfSliceAdmits(Dev->Dapf, i, aliasStart, aliasEnd))
+            aliasOk = TRUE;
+    }
+
+    Dev->DapfCount = active;
+    Dev->DapfAuditOk = (textOk && aliasOk);
+    return Dev->DapfAuditOk;
+}
+
+static BOOLEAN
+AveT6000ProgramAndAuditDapf(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    if (AveT6000AuditDapfOnly(Dev))
+        return TRUE;
+    if (!Dev->Dapf || Dev->TextPhys == 0ULL || Dev->TextSize < 4u)
+        return FALSE;
+
+    APPLE_ADT_DAPF_RANGE ranges[APPLE_ADT_MAX_DAPF_RANGES];
+    uint32_t count = AveLookupAdtDapf(Dev->Prof->SocId, ranges);
+    if (count == 0u)
+        return FALSE;
+
+    uint64_t textStart = Dev->TextPhys;
+    uint64_t textEnd = Dev->TextPhys + (uint64_t)(Dev->TextSize & ~3u) - 4ULL;
+    BOOLEAN needText = TRUE;
+
+    for (uint32_t i = 0u; i < count && i < AVE_T8020_DAPF_MAX_ENTRIES; ++i) {
+        uint32_t off = i * AVE_T8020_DAPF_STRIDE;
+        uint32_t r0 = ranges[i].R0 ? ranges[i].R0 : 0x31u;
+        AveWrite32(Dev->Dapf, off + AVE_T8020_DAPF_CTRL1, ranges[i].R4);
+        AveWrite64(Dev->Dapf, off + AVE_T8020_DAPF_START, ranges[i].Start);
+        AveWrite64(Dev->Dapf, off + AVE_T8020_DAPF_END, ranges[i].End);
+        AveWrite32(Dev->Dapf, off + AVE_T8020_DAPF_CTRL0, r0);
+        if (ranges[i].Start <= textStart && ranges[i].End >= textEnd)
+            needText = FALSE;
+    }
+
+    if (needText && count < AVE_T8020_DAPF_MAX_ENTRIES) {
+        uint32_t off = count * AVE_T8020_DAPF_STRIDE;
+        AveWrite32(Dev->Dapf, off + AVE_T8020_DAPF_CTRL1, 1u);
+        AveWrite64(Dev->Dapf, off + AVE_T8020_DAPF_START, textStart);
+        AveWrite64(Dev->Dapf, off + AVE_T8020_DAPF_END, textEnd);
+        AveWrite32(Dev->Dapf, off + AVE_T8020_DAPF_CTRL0, 0x11u);
+    }
+    __dsb(_ARM64_BARRIER_SY);
+    return AveT6000AuditDapfOnly(Dev);
+}
+
+static void
+AveFormatT6000ProbeDiag(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    char *d = Dev->ProbeDiag;
+    size_t pos = 0u;
+    const size_t cap = sizeof(Dev->ProbeDiag);
+    d[0] = '\0';
+
+    AveDiagAppendStr(d, cap, &pos, "T6000 tp=");
+    AveDiagAppendHex(d, cap, &pos, Dev->TextPhys, TRUE);
+    AveDiagAppendStr(d, cap, &pos, " ts=");
+    AveDiagAppendHex(d, cap, &pos, Dev->TextSize, FALSE);
+    AveDiagAppendStr(d, cap, &pos, " dp=");
+    AveDiagAppendHex(d, cap, &pos, Dev->DataPhys, TRUE);
+    AveDiagAppendStr(d, cap, &pos, " ds=");
+    AveDiagAppendHex(d, cap, &pos, Dev->DataSize, FALSE);
+    AveDiagAppendStr(d, cap, &pos, " rc=");
+    AveDiagAppendHex(d, cap, &pos, Dev->RawTextCrc32, FALSE);
+    AveDiagAppendStr(d, cap, &pos, " mc=");
+    AveDiagAppendHex(d, cap, &pos, Dev->MaskedTextCrc32, FALSE);
+    AveDiagAppendStr(d, cap, &pos, " bc=");
+    AveDiagAppendHex(d, cap, &pos, Dev->MaskedBootTextCrc32, FALSE);
+    AveDiagAppendStr(d, cap, &pos, " da=");
+    AveDiagAppendHex(d, cap, &pos, Dev->DataAlias, TRUE);
+    AveDiagAppendStr(d, cap, &pos, " vc=");
+    AveDiagAppendHex(d, cap, &pos, Dev->Vcbar, TRUE);
+    AveDiagAppendStr(d, cap, &pos, " dapf=");
+    if (Dev->DapfCount >= 10u && pos + 1u < cap)
+        d[pos++] = (char)('0' + (Dev->DapfCount / 10u));
+    if (pos + 1u < cap)
+        d[pos++] = (char)('0' + (Dev->DapfCount % 10u));
+    AveDiagAppendStr(d, cap, &pos, Dev->DapfAuditOk ? "/1" : "/0");
 }
 
 static void
 AveDartTeardown(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     if (Dev->Dart0 && Dev->DartEmptyRootPhys)
-        AveDartAttachTableLocked(Dev, Dev->DartEmptyRootPhys, FALSE);
+        (void)AveDartAttachTableLocked(Dev, Dev->DartEmptyRootPhys, FALSE);
     AVE_PT_NODE *n = Dev->PtNodes;
     while (n) {
         AVE_PT_NODE *next = n->Next;
@@ -1798,6 +2299,24 @@ AveIsCounted(_In_ const AVE_DEVICE_STATE *Dev)
             Dev->LayoutId == APPLE_AVE_LAYOUT_26A428);
 }
 
+static __forceinline BOOLEAN
+AveIs6070(_In_ const AVE_DEVICE_STATE *Dev)
+{
+    return (Dev->LayoutId == APPLE_AVE_LAYOUT_6070_11_1);
+}
+
+static __forceinline uint32_t
+AveBootArgValue(_In_ const AVE_DEVICE_STATE *Dev)
+{
+    return AveIs6070(Dev) ? 0x400u : AVE_COPROC_BOOT_ARG_VALUE;
+}
+
+static __forceinline uint32_t
+AveLfsRefScale(_In_ const AVE_DEVICE_STATE *Dev)
+{
+    return AveIs6070(Dev) ? 1u : Dev->Prof->LfsRefScale;
+}
+
 static __forceinline uint32_t
 AveProcSubtype(_In_ const AVE_DEVICE_STATE *Dev)
 {
@@ -1809,8 +2328,54 @@ AveIopTimeUs(_In_ AVE_DEVICE_STATE *Dev)
 {
     uint64_t ticks = AveRead64(Dev->Coproc, Dev->Prof->Regs->Timebase);
     uint64_t freq = AveRead32(Dev->Coproc, Dev->Prof->Regs->TimebaseFreq);
+    uint64_t mult = Dev->Prof->TimebaseMultiplier ? (uint64_t)Dev->Prof->TimebaseMultiplier : 1ULL;
+    freq *= mult;
     uint64_t mhz = (freq >= 1000000ULL) ? (freq / 1000000ULL) : 24ULL;
     return ticks / mhz;
+}
+
+static NTSTATUS
+AveMapExtra0Locked(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    if (Dev->Extra0Mapped || !Dev->Prof->Extra0Phys || !Dev->Prof->Extra0Size)
+        return STATUS_SUCCESS;
+
+    uint64_t basePhys = Dev->Prof->Extra0Phys & ~(uint64_t)(AVE_PAGE_SIZE - 1u);
+    uint64_t pageOff = Dev->Prof->Extra0Phys & (uint64_t)(AVE_PAGE_SIZE - 1u);
+    uint64_t mapSize = AveAlignUp64(pageOff + Dev->Prof->Extra0Size, AVE_PAGE_SIZE);
+
+    ExAcquireFastMutex(&Dev->DartLock);
+    uint64_t iova = 0ULL;
+    NTSTATUS st = AveIovaAllocLocked(Dev, mapSize, &iova);
+    if (NT_SUCCESS(st)) {
+        st = AveDartMapContigLocked(Dev, iova, basePhys, mapSize);
+        if (!NT_SUCCESS(st))
+            AveIovaFreeLocked(Dev, iova, mapSize);
+    }
+    ExReleaseFastMutex(&Dev->DartLock);
+    if (!NT_SUCCESS(st))
+        return st;
+
+    Dev->Extra0MapIova = iova;
+    Dev->Extra0MapSize = mapSize;
+    Dev->Extra0Iova = iova + pageOff;
+    Dev->Extra0Mapped = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static void
+AveUnmapExtra0Locked(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    if (!Dev->Extra0Mapped)
+        return;
+    ExAcquireFastMutex(&Dev->DartLock);
+    AveDartUnmapLocked(Dev, Dev->Extra0MapIova, Dev->Extra0MapSize);
+    AveIovaFreeLocked(Dev, Dev->Extra0MapIova, Dev->Extra0MapSize);
+    ExReleaseFastMutex(&Dev->DartLock);
+    Dev->Extra0Mapped = FALSE;
+    Dev->Extra0Iova = 0ULL;
+    Dev->Extra0MapIova = 0ULL;
+    Dev->Extra0MapSize = 0ULL;
 }
 
 static NTSTATUS
@@ -1862,18 +2427,25 @@ AveRingRecv(_In_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_RING *R,
 }
 
 static uint32_t
-AveIpcBufOffset(_In_ uint32_t Buf, _Out_ uint32_t *OutMax)
+AveIpcBufOffset(_In_ const AVE_DEVICE_STATE *Dev, _In_ uint32_t Buf, _Out_ uint32_t *OutMax)
 {
+    BOOLEAN fw6070 = AveIs6070(Dev);
+    uint32_t cmdOff = AVE_IPC_CMD_OFF;
+    uint32_t cmdBytes = fw6070 ? AVE_6070_CMD_BYTES : AVE_IPC_CMD_BYTES;
+    uint32_t scalarOff = fw6070 ? AVE_6070_SCALAR_OFF : AVE_IPC_SCALAR_OFF;
+    uint32_t procOff = fw6070 ? AVE_6070_PROC_OFF : AVE_IPC_PROC_OFF;
+    uint32_t procBytes = AVE_IPC_PROC_BYTES;
+
     if (Buf == AVE_BUF_CMD) {
-        *OutMax = AVE_IPC_CMD_BYTES;
-        return AVE_IPC_CMD_OFF;
+        *OutMax = cmdBytes;
+        return cmdOff;
     }
     if (Buf < AVE_BUF_PROC(0u)) {
         *OutMax = AVE_IPC_SCALAR_BYTES;
-        return AVE_IPC_SCALAR_OFF + (Buf - AVE_BUF_SCALAR(0u)) * AVE_IPC_SCALAR_BYTES;
+        return scalarOff + (Buf - AVE_BUF_SCALAR(0u)) * AVE_IPC_SCALAR_BYTES;
     }
-    *OutMax = AVE_IPC_PROC_BYTES;
-    return AVE_IPC_PROC_OFF + (Buf - AVE_BUF_PROC(0u)) * AVE_IPC_PROC_BYTES;
+    *OutMax = procBytes;
+    return procOff + (Buf - AVE_BUF_PROC(0u)) * procBytes;
 }
 
 static int32_t
@@ -1884,10 +2456,230 @@ AveIpcBufOf(_In_ AVE_DEVICE_STATE *Dev, _In_ uint64_t Addr)
     uint64_t off = Addr - Dev->IpcFwBase;
     for (uint32_t b = 0; b < AVE_BUF_COUNT; ++b) {
         uint32_t maxLen = 0;
-        if (AveIpcBufOffset(b, &maxLen) == off)
+        if (AveIpcBufOffset(Dev, b, &maxLen) == off)
             return (int32_t)b;
     }
     return -1;
+}
+
+static void
+AveIpcDrainLog(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    if (Dev->RingLog.Slots == 0u || !Dev->Ipc.Cpu)
+        return;
+
+    for (uint32_t n = 0; n < Dev->RingLog.Slots; ++n) {
+        volatile uint64_t *slot = (volatile uint64_t *)(Dev->Ipc.Cpu + Dev->RingLog.Offset +
+                                                        (uint32_t)Dev->RingLog.Consumer * AVE_RING_SLOT_BYTES);
+        uint64_t word = slot[0];
+        if ((word & 1ULL) != 0ULL)
+            break;
+        KeMemoryBarrier();
+        __dsb(_ARM64_BARRIER_SY);
+        uint64_t addr = word & ~3ULL;
+        uint64_t rawLen = slot[1];
+        uint32_t len = (rawLen > 0x200ULL) ? 0x200u : (uint32_t)rawLen;
+        uint32_t off = 0u;
+        if (addr && len && AveFwOffset(Dev, addr, len, &off)) {
+            const char *src = (const char *)(Dev->Ipc.Cpu + off);
+            if (Dev->TermLogLen > 0u && Dev->TermLogLen + 1u < sizeof(Dev->TermLogTail))
+                Dev->TermLogTail[Dev->TermLogLen++] = ' ';
+            for (uint32_t i = 0; i < len && src[i] != '\0'; ++i) {
+                char c = src[i];
+                if (c == '\r' || c == '\n')
+                    continue;
+                if (c < 0x20 || c > 0x7e)
+                    c = '.';
+                if (Dev->TermLogLen + 1u >= sizeof(Dev->TermLogTail)) {
+                    /* Slide tail window to retain newest firmware diagnostics */
+                    size_t drop = sizeof(Dev->TermLogTail) / 2u;
+                    RtlMoveMemory(Dev->TermLogTail, Dev->TermLogTail + drop, Dev->TermLogLen - drop);
+                    Dev->TermLogLen -= (uint32_t)drop;
+                }
+                Dev->TermLogTail[Dev->TermLogLen++] = c;
+            }
+            Dev->TermLogTail[Dev->TermLogLen] = '\0';
+        }
+        slot[0] = 3ULL; /* AVE_LOG_SLOT_FREE */
+        Dev->RingLog.Consumer = (Dev->RingLog.Consumer + 1) % (int32_t)Dev->RingLog.Slots;
+    }
+    KeMemoryBarrier();
+    __dsb(_ARM64_BARRIER_SY);
+}
+
+static NTSTATUS
+AveSmallocGet(_Inout_ AVE_DEVICE_STATE *Dev, _In_ uint32_t Bytes, _Out_ uint64_t *OutAddr)
+{
+    *OutAddr = 0ULL;
+    if (AVE_6070_SMALLOC_OFF >= Dev->Ipc.Size)
+        return STATUS_INVALID_PARAMETER;
+    uint32_t poolBytes = (uint32_t)(((Dev->Ipc.Size - AVE_6070_SMALLOC_OFF) < AVE_6070_SMALLOC_BYTES)
+        ? (Dev->Ipc.Size - AVE_6070_SMALLOC_OFF) : AVE_6070_SMALLOC_BYTES);
+    uint32_t total = poolBytes / AVE_6070_SMALLOC_GRANULE;
+    if (total > 1024u)
+        total = 1024u;
+    uint64_t units64 = ((uint64_t)Bytes + AVE_6070_SMALLOC_GRANULE - 1ULL) / AVE_6070_SMALLOC_GRANULE;
+    if (Bytes == 0u || units64 > total)
+        return STATUS_INVALID_PARAMETER;
+    uint32_t units = (uint32_t)units64;
+
+    uint32_t slotIdx = AVE_6070_SMALLOC_MAX;
+    for (uint32_t i = 0; i < AVE_6070_SMALLOC_MAX; ++i) {
+        if (Dev->Smalloc[i].Units == 0u) {
+            slotIdx = i;
+            break;
+        }
+    }
+    if (slotIdx >= AVE_6070_SMALLOC_MAX)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    uint32_t run = 0u, first = 0u;
+    for (uint32_t u = 0; u < total; ++u) {
+        BOOLEAN used = (Dev->SmallocBitmap[u >> 6] & (1ULL << (u & 63u))) != 0ULL;
+        if (!used) {
+            if (run == 0u)
+                first = u;
+            if (++run == units)
+                break;
+        } else {
+            run = 0u;
+        }
+    }
+    if (run != units)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    for (uint32_t u = first; u < first + units; ++u)
+        Dev->SmallocBitmap[u >> 6] |= (1ULL << (u & 63u));
+    Dev->Smalloc[slotIdx].First = first;
+    Dev->Smalloc[slotIdx].Units = units;
+    RtlZeroMemory(Dev->Ipc.Cpu + AVE_6070_SMALLOC_OFF + (size_t)first * AVE_6070_SMALLOC_GRANULE,
+                  (size_t)units * AVE_6070_SMALLOC_GRANULE);
+    *OutAddr = Dev->IpcFwBase + AVE_6070_SMALLOC_OFF + (uint64_t)first * AVE_6070_SMALLOC_GRANULE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AveSmallocPut(_Inout_ AVE_DEVICE_STATE *Dev, _In_ uint64_t Addr)
+{
+    uint64_t start = Dev->IpcFwBase + AVE_6070_SMALLOC_OFF;
+    if (Addr < start || Addr - start >= AVE_6070_SMALLOC_BYTES ||
+        ((Addr - start) & (AVE_6070_SMALLOC_GRANULE - 1ULL)) != 0ULL)
+        return STATUS_INVALID_PARAMETER;
+    uint32_t first = (uint32_t)((Addr - start) / AVE_6070_SMALLOC_GRANULE);
+    for (uint32_t i = 0; i < AVE_6070_SMALLOC_MAX; ++i) {
+        if (Dev->Smalloc[i].Units == 0u || Dev->Smalloc[i].First != first)
+            continue;
+        for (uint32_t u = first; u < first + Dev->Smalloc[i].Units; ++u)
+            Dev->SmallocBitmap[u >> 6] &= ~(1ULL << (u & 63u));
+        Dev->Smalloc[i].Units = 0u;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_NOT_FOUND;
+}
+
+static int32_t
+AveIpcServeSmalloc(_Inout_ AVE_DEVICE_STATE *Dev)
+{
+    if (Dev->RingSmalloc.Slots == 0u)
+        return 0;
+    int32_t served = 0;
+    for (uint32_t n = 0; n < Dev->RingSmalloc.Slots; ++n) {
+        uint64_t addr = 0ULL;
+        uint32_t len = 0u;
+        NTSTATUS st = AveRingRecv(Dev, &Dev->RingSmalloc, &addr, &len);
+        if (st == STATUS_RETRY)
+            return served;
+        if (!NT_SUCCESS(st))
+            return -1;
+        uint64_t block = addr;
+        uint32_t bytes = 0u;
+        if (addr != 0ULL) {
+            (void)AveSmallocPut(Dev, addr);
+        } else {
+            st = AveSmallocGet(Dev, len, &block);
+            if (!NT_SUCCESS(st))
+                return -1;
+            bytes = len;
+        }
+        st = AveRingSend(Dev, &Dev->RingSmalloc, block, bytes);
+        if (!NT_SUCCESS(st))
+            return -1;
+        served = 1;
+    }
+    return served;
+}
+
+static uint16_t
+AveWireId6070(_In_ uint32_t Op, _In_ uint32_t Codec)
+{
+    BOOLEAN hevc = (Codec == APPLE_AVE_CODEC_HEVC);
+    switch (Op) {
+    case AVE_OP_CONFIG:   return 1u;
+    case AVE_OP_OPEN:     return 2u;
+    case AVE_OP_RESET:    return 3u;
+    case AVE_OP_START:    return hevc ? 5u : 4u;
+    case AVE_OP_STOP:     return 6u;
+    case AVE_OP_PROCESS:  return hevc ? 8u : 7u;
+    case AVE_OP_FLUSH:    return 11u;
+    case AVE_OP_CLOSE:    return 12u;
+    case AVE_OP_COMPLETE: return 13u;
+    case AVE_OP_HALT:     return 14u;
+    default:              return 0u;
+    }
+}
+
+static uint32_t
+AveOpFromWireId6070(_In_ uint16_t WireId)
+{
+    switch (WireId) {
+    case 1u:  return AVE_OP_CONFIG;
+    case 2u:  return AVE_OP_OPEN;
+    case 3u:  return AVE_OP_RESET;
+    case 4u:
+    case 5u:  return AVE_OP_START;
+    case 6u:  return AVE_OP_STOP;
+    case 7u:
+    case 8u:  return AVE_OP_PROCESS;
+    case 11u: return AVE_OP_FLUSH;
+    case 12u: return AVE_OP_CLOSE;
+    case 13u: return AVE_OP_COMPLETE;
+    case 14u: return AVE_OP_HALT;
+    default:  return 0u;
+    }
+}
+
+static uint32_t
+AveSemantic6070(_In_ uint32_t Op)
+{
+    switch (Op) {
+    case AVE_OP_CONFIG:   return 0xffffffffu;
+    case AVE_OP_OPEN:     return 3u;
+    case AVE_OP_RESET:    return 11u;
+    case AVE_OP_START:    return 6u;
+    case AVE_OP_STOP:     return 7u;
+    case AVE_OP_FLUSH:    return 10u;
+    case AVE_OP_CLOSE:    return 4u;
+    case AVE_OP_COMPLETE: return 9u;
+    case AVE_OP_HALT:     return 0xffffffffu;
+    default:              return 0u;
+    }
+}
+
+static uint32_t
+AveOpFromReplyId6070(_In_ uint16_t ReplyId)
+{
+    switch (ReplyId) {
+    case 0xe01u: return AVE_OP_CONFIG;
+    case 0xe02u: return AVE_OP_OPEN;
+    case 0xe03u: return AVE_OP_RESET;
+    case 0xe04u: return AVE_OP_START;
+    case 0xe05u: return AVE_OP_STOP;
+    case 0xe06u: return AVE_OP_PROCESS;
+    case 0xe09u: return AVE_OP_FLUSH;
+    case 0xe0au: return AVE_OP_CLOSE;
+    case 0xe0bu: return AVE_OP_COMPLETE;
+    default:     return 0u;
+    }
 }
 
 static int32_t
@@ -1908,14 +2700,21 @@ AveIpcPollOnce(_Inout_ AVE_DEVICE_STATE *Dev)
         return 1;
     }
 
+    AveIpcDrainLog(Dev);
+    int32_t sm = AveIpcServeSmalloc(Dev);
+    if (sm != 0)
+        return sm;
+
     st = AveRingRecv(Dev, &Dev->RingT2h, &addr, &len);
     if (st == STATUS_RETRY)
         return 0;
     if (!NT_SUCCESS(st))
         return -1;
 
+    BOOLEAN fw6070 = AveIs6070(Dev);
+    uint32_t minLen = fw6070 ? 0x40u : 0x48u;
     uint32_t off = 0;
-    if (len < 0x48u || len > sizeof(Dev->MsgBuf) || !AveFwOffset(Dev, addr, len, &off))
+    if (len < minLen || len > sizeof(Dev->MsgBuf) || !AveFwOffset(Dev, addr, len, &off))
         return -1;
 
     RtlCopyMemory(Dev->MsgBuf, Dev->Ipc.Cpu + off, len);
@@ -1923,15 +2722,30 @@ AveIpcPollOnce(_Inout_ AVE_DEVICE_STATE *Dev)
     if (!NT_SUCCESS(st))
         return -1;
 
-    uint32_t op = AveGet16(Dev->MsgBuf);
-    uint64_t client = AveGet64(Dev->MsgBuf + 0x10u);
-    uint32_t subtype = AveGet32(Dev->MsgBuf + 0x20u);
-    uint32_t status = AveGet32(Dev->MsgBuf + 0x40u);
+    uint32_t op = 0u;
+    uint64_t client = 0ULL;
+    uint32_t subtype = 0u;
+    uint32_t status = 0u;
+    if (fw6070) {
+        uint16_t rid = AveGet16(Dev->MsgBuf);
+        op = AveOpFromReplyId6070(rid);
+        if (op == 0u || len != ((op == AVE_OP_PROCESS) ? 0x48u : 0x40u))
+            return -1;
+        client = (uint64_t)AveGet32(Dev->MsgBuf + 0x10u);
+        subtype = AveGet32(Dev->MsgBuf + 0x1cu);
+        uint32_t rawStatus = AveGet32(Dev->MsgBuf + 0x38u);
+        status = (rawStatus == 0x00ee0000u) ? 0u : (rawStatus == 0u ? 0xffffffffu : rawStatus);
+    } else {
+        op = AveGet16(Dev->MsgBuf);
+        client = AveGet64(Dev->MsgBuf + 0x10u);
+        subtype = AveGet32(Dev->MsgBuf + 0x20u);
+        status = AveGet32(Dev->MsgBuf + 0x40u);
+    }
     Dev->LastReplyOp = op;
     Dev->LastReplyStatus = status;
 
     if (op == AVE_OP_PROCESS) {
-        if (len >= 0x50u) {
+        if (len >= (fw6070 ? 0x48u : 0x50u)) {
             uint32_t procSub = AveProcSubtype(Dev);
             for (uint32_t i = 0; i < AVE_MAX_SESSIONS; ++i) {
                 AVE_SESSION *s = Dev->Sessions[i];
@@ -2067,7 +2881,7 @@ AveIpcGetCmd(_Inout_ AVE_DEVICE_STATE *Dev, _In_ uint32_t Buf, _In_ uint32_t Len
     uint32_t maxLen = 0;
     if (Buf >= AVE_BUF_COUNT || (Dev->Unacked & (1u << Buf)) != 0u)
         return NULL;
-    uint32_t off = AveIpcBufOffset(Buf, &maxLen);
+    uint32_t off = AveIpcBufOffset(Dev, Buf, &maxLen);
     if (Len > maxLen || off + Len > Dev->Ipc.Size)
         return NULL;
     RtlZeroMemory(Dev->Ipc.Cpu + off, Len);
@@ -2079,19 +2893,27 @@ AveIpcSubmit(_Inout_ AVE_DEVICE_STATE *Dev, _In_ uint32_t Buf, _In_ uint32_t Len
              _In_ uint64_t TimeoutUs, _In_ BOOLEAN ExpectReply)
 {
     uint32_t maxLen = 0;
+    BOOLEAN fw6070 = AveIs6070(Dev);
+    uint32_t hdrBytes = fw6070 ? 0x40u : 0x48u;
     if (Dev->FwState != APPLE_AVE_FW_RUNNING || Buf >= AVE_BUF_COUNT)
         return STATUS_DEVICE_NOT_READY;
-    uint32_t off = AveIpcBufOffset(Buf, &maxLen);
-    if (Len < 0x48u || Len > maxLen || (Dev->Unacked & (1u << Buf)) != 0u)
+    uint32_t off = AveIpcBufOffset(Dev, Buf, &maxLen);
+    if (Len < hdrBytes || Len > maxLen || (Dev->Unacked & (1u << Buf)) != 0u)
         return STATUS_INVALID_PARAMETER;
 
     uint8_t *cmd = Dev->Ipc.Cpu + off;
-    uint32_t op = AveGet16(cmd);
+    uint16_t wireId = AveGet16(cmd);
+    uint32_t op = fw6070 ? AveOpFromWireId6070(wireId) : (uint32_t)wireId;
     if (op == 0u || op >= AVE_OP_MAX)
         return STATUS_INVALID_PARAMETER;
 
-    AvePut64(cmd + 0x30u, TimeoutUs);
-    AvePut64(cmd + 0x38u, AveNowUs());
+    if (fw6070) {
+        AvePut64(cmd + 0x28u, TimeoutUs);
+        AvePut64(cmd + 0x30u, AveIopTimeUs(Dev));
+    } else {
+        AvePut64(cmd + 0x30u, TimeoutUs);
+        AvePut64(cmd + 0x38u, AveNowUs());
+    }
 
     NTSTATUS st = AveRingSend(Dev, &Dev->RingIo, Dev->IpcFwBase + off, Len);
     if (!NT_SUCCESS(st)) {
@@ -2105,6 +2927,13 @@ AveIpcSubmit(_Inout_ AVE_DEVICE_STATE *Dev, _In_ uint32_t Buf, _In_ uint32_t Len
 }
 
 /* --------------------------------------------------------- Firmware Commands */
+
+static __forceinline void
+AvePut16(_Out_writes_bytes_(2) uint8_t *P, _In_ uint16_t V)
+{
+    P[0] = (uint8_t)(V & 0xffu);
+    P[1] = (uint8_t)((V >> 8) & 0xffu);
+}
 
 static void
 AveWriteHeader9003(_Out_writes_bytes_(0x48) uint8_t *Cmd,
@@ -2125,20 +2954,55 @@ AveWriteHeader9003(_Out_writes_bytes_(0x48) uint8_t *Cmd,
     AvePut32(Cmd + 0x20u, Subtype);
 }
 
+static void
+AveWriteHeader6070(_Out_writes_bytes_(0x40) uint8_t *Cmd,
+                   _In_ uint32_t Op, _In_ uint32_t Codec, _In_ uint64_t Token,
+                   _In_ uint32_t Client, _In_ uint32_t Subtype)
+{
+    BOOLEAN global = (Op == AVE_OP_CONFIG || Op == AVE_OP_HALT);
+    AvePut16(Cmd + 0x00u, AveWireId6070(Op, Codec));
+    AvePut64(Cmd + 0x08u, Token);
+    if (!global) {
+        AvePut32(Cmd + 0x10u, Client);
+        AvePut32(Cmd + 0x18u, Codec - 1u);
+    }
+    AvePut32(Cmd + 0x1cu, (Op == AVE_OP_PROCESS) ? Subtype : AveSemantic6070(Op));
+    AvePut32(Cmd + 0x20u, global ? 0u : 0xc8u);
+}
+
+static void
+AveWriteCmdHeader(_In_ const AVE_DEVICE_STATE *Dev,
+                  _Out_ uint8_t *Cmd,
+                  _In_ uint32_t Op, _In_ uint32_t Codec, _In_ uint64_t Token,
+                  _In_ uint64_t Client, _In_ uint32_t Subtype,
+                  _In_ uint32_t Arg0, _In_ uint32_t Arg2)
+{
+    if (AveIs6070(Dev))
+        AveWriteHeader6070(Cmd, Op, Codec, Token, (uint32_t)Client, Subtype);
+    else
+        AveWriteHeader9003(Cmd, Op, Codec, Token, Client, Subtype, Arg0, Arg2);
+}
+
 static NTSTATUS
 AveCmdConfig(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     int32_t buf = AveIpcAllocScalarBuf(Dev);
     if (buf < 0)
         return STATUS_DEVICE_BUSY;
-    uint8_t *cmd = AveIpcGetCmd(Dev, (uint32_t)buf, 0x78u);
+    uint32_t len = AveIs6070(Dev) ? 0x70u : 0x78u;
+    uint8_t *cmd = AveIpcGetCmd(Dev, (uint32_t)buf, len);
     if (!cmd)
         return STATUS_DEVICE_BUSY;
-    AveWriteHeader9003(cmd, AVE_OP_CONFIG, APPLE_AVE_CODEC_H264, 0ULL, 0ULL, 0xffffffffu, 0u, 0u);
-    cmd[0x49u] = 1u;
-    cmd[0x4au] = 1u;
-    AvePut32(cmd + 0x60u, AVE_9003_MCC_DSID);
-    NTSTATUS st = AveIpcSubmit(Dev, (uint32_t)buf, 0x78u, AVE_CMD_GLOBAL_TIMEOUT_US, TRUE);
+    AveWriteCmdHeader(Dev, cmd, AVE_OP_CONFIG, APPLE_AVE_CODEC_H264, 0ULL, 0ULL, 0xffffffffu, 0u, 0u);
+    if (AveIs6070(Dev)) {
+        cmd[0x41u] = 1u;
+        AvePut64(cmd + 0x48u, Dev->Extra0Iova);
+    } else {
+        cmd[0x49u] = 1u;
+        cmd[0x4au] = 1u;
+        AvePut32(cmd + 0x60u, AVE_9003_MCC_DSID);
+    }
+    NTSTATUS st = AveIpcSubmit(Dev, (uint32_t)buf, len, AVE_CMD_GLOBAL_TIMEOUT_US, TRUE);
     if (!NT_SUCCESS(st))
         return st;
     return AveIpcSettle(Dev, 5000u);
@@ -2150,11 +3014,12 @@ AveCmdHalt(_Inout_ AVE_DEVICE_STATE *Dev)
     int32_t buf = AveIpcAllocScalarBuf(Dev);
     if (buf < 0)
         return STATUS_DEVICE_BUSY;
-    uint8_t *cmd = AveIpcGetCmd(Dev, (uint32_t)buf, 0x48u);
+    uint32_t len = AveIs6070(Dev) ? 0x40u : 0x48u;
+    uint8_t *cmd = AveIpcGetCmd(Dev, (uint32_t)buf, len);
     if (!cmd)
         return STATUS_DEVICE_BUSY;
-    AveWriteHeader9003(cmd, AVE_OP_HALT, APPLE_AVE_CODEC_H264, 0ULL, 0ULL, 0xffffffffu, 0u, 0u);
-    return AveIpcSubmit(Dev, (uint32_t)buf, 0x48u, AVE_CMD_GLOBAL_TIMEOUT_US, FALSE);
+    AveWriteCmdHeader(Dev, cmd, AVE_OP_HALT, APPLE_AVE_CODEC_H264, 0ULL, 0ULL, 0xffffffffu, 0u, 0u);
+    return AveIpcSubmit(Dev, (uint32_t)buf, len, AVE_CMD_GLOBAL_TIMEOUT_US, FALSE);
 }
 
 static BOOLEAN
@@ -2190,12 +3055,15 @@ AveCmdSessionScalar(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S,
     int32_t buf = AveIpcAllocScalarBuf(Dev);
     if (buf < 0)
         return STATUS_DEVICE_BUSY;
-    uint8_t *cmd = AveIpcGetCmd(Dev, (uint32_t)buf, 0x48u);
+    uint32_t len = AveIs6070(Dev)
+        ? ((Op == AVE_OP_CLOSE) ? 0x48u : 0x40u)
+        : 0x48u;
+    uint8_t *cmd = AveIpcGetCmd(Dev, (uint32_t)buf, len);
     if (!cmd)
         return STATUS_DEVICE_BUSY;
     S->Token += 100ULL;
-    AveWriteHeader9003(cmd, Op, S->Codec, S->Token, (uint64_t)S->Client, Op, Arg0, Arg2);
-    return AveIpcSubmit(Dev, (uint32_t)buf, 0x48u, AVE_CMD_SESSION_TIMEOUT_US, TRUE);
+    AveWriteCmdHeader(Dev, cmd, Op, S->Codec, S->Token, (uint64_t)S->Client, Op, Arg0, Arg2);
+    return AveIpcSubmit(Dev, (uint32_t)buf, len, AVE_CMD_SESSION_TIMEOUT_US, TRUE);
 }
 
 /* --------------------------------------------------------- Firmware Boot / Halt */
@@ -2251,15 +3119,41 @@ AveRestorePristineData(_Inout_ AVE_DEVICE_STATE *Dev)
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN
+AveSpansOverlap(_In_ uint32_t OffA, _In_ uint32_t SlotsA, _In_ uint32_t OffB, _In_ uint32_t SlotsB)
+{
+    uint64_t endA = (uint64_t)OffA + (uint64_t)SlotsA * AVE_RING_SLOT_BYTES;
+    uint64_t endB = (uint64_t)OffB + (uint64_t)SlotsB * AVE_RING_SLOT_BYTES;
+    return (SlotsA != 0u && SlotsB != 0u && OffA < endB && OffB < endA);
+}
+
 static NTSTATUS
 AveParseChannels(_Inout_ AVE_DEVICE_STATE *Dev)
 {
+    BOOLEAN fw6070 = AveIs6070(Dev);
+    uint32_t numDesc = fw6070 ? 7u : 2u;
+
     RtlZeroMemory(&Dev->RingIo, sizeof(Dev->RingIo));
     RtlZeroMemory(&Dev->RingT2h, sizeof(Dev->RingT2h));
-    BOOLEAN gotIo = FALSE, gotT2h = FALSE;
+    RtlZeroMemory(&Dev->RingSmalloc, sizeof(Dev->RingSmalloc));
+    RtlZeroMemory(&Dev->RingLog, sizeof(Dev->RingLog));
+    BOOLEAN gotIo = FALSE, gotT2h = FALSE, gotSmalloc = FALSE, gotLog = FALSE;
 
-    for (uint32_t i = 0; i < 2u; ++i) {
-        const uint8_t *desc = Dev->Ipc.Cpu + AVE_IPC_CHANNEL_OFF + i * AVE_CHAN_DESC_STRIDE;
+    if (Dev->Ipc.Size < AVE_IPC_CHANNEL_OFF ||
+        Dev->ChannelBytes > Dev->Ipc.Size - AVE_IPC_CHANNEL_OFF ||
+        numDesc * AVE_CHAN_DESC_STRIDE > Dev->ChannelBytes)
+        return STATUS_DATA_ERROR;
+
+    struct {
+        uint32_t Slots;
+        uint32_t Offset;
+        BOOLEAN H2t;
+    } chans[8];
+    RtlZeroMemory(chans, sizeof(chans));
+
+    for (uint32_t i = 0; i < numDesc; ++i) {
+        uint8_t desc[0x54];
+        RtlCopyMemory(desc, Dev->Ipc.Cpu + AVE_IPC_CHANNEL_OFF + i * AVE_CHAN_DESC_STRIDE, sizeof(desc));
         uint32_t dir = AveGet32(desc + 0x40u);
         uint32_t db = AveGet32(desc + 0x44u);
         uint32_t slots = AveGet32(desc + 0x48u);
@@ -2267,11 +3161,20 @@ AveParseChannels(_Inout_ AVE_DEVICE_STATE *Dev)
         uint32_t off = 0;
 
         if (slots == 0u || slots > Dev->ChannelBytes / AVE_RING_SLOT_BYTES ||
-            (addr & (AVE_RING_SLOT_BYTES - 1ULL)) != 0ULL || db == 0u || db >= 32u ||
-            !AveFwOffset(Dev, addr, (size_t)slots * AVE_RING_SLOT_BYTES, &off))
+            (addr & (AVE_RING_SLOT_BYTES - 1ULL)) != 0ULL || db >= 32u ||
+            !AveFwOffset(Dev, addr, (size_t)slots * AVE_RING_SLOT_BYTES, &off) ||
+            off < AVE_IPC_CHANNEL_OFF + numDesc * AVE_CHAN_DESC_STRIDE ||
+            (uint64_t)off + (uint64_t)slots * AVE_RING_SLOT_BYTES >
+                (uint64_t)AVE_IPC_CHANNEL_OFF + Dev->ChannelBytes)
             return STATUS_DATA_ERROR;
 
-        if (strcmp((const char *)desc, "IO") == 0 && dir == 0u && !gotIo) {
+        chans[i].Slots = slots;
+        chans[i].Offset = off;
+        chans[i].H2t = (dir == 0u);
+
+        if (strcmp((const char *)desc, "IO") == 0 && dir == 0u && !gotIo && db != 0u) {
+            if (fw6070 && (i != 1u || slots != 32u || db != 1u || off != AVE_IPC_CHANNEL_OFF + 0x8700u))
+                return STATUS_DATA_ERROR;
             Dev->RingIo.Mode = 1u;
             Dev->RingIo.Doorbell = db;
             Dev->RingIo.Slots = slots;
@@ -2279,15 +3182,9 @@ AveParseChannels(_Inout_ AVE_DEVICE_STATE *Dev)
             Dev->RingIo.Consumer = -1;
             Dev->RingIo.Producer = 0;
             gotIo = TRUE;
-
-            /* Mark all host->fw ring slots host-owned (bit 0 = 1). */
-            for (uint32_t n = 0; n < slots; ++n) {
-                volatile uint64_t *sl = (volatile uint64_t *)(Dev->Ipc.Cpu + off + n * AVE_RING_SLOT_BYTES);
-                sl[0] = 1ULL;
-                sl[1] = 0ULL;
-                sl[2] = 0ULL;
-            }
-        } else if (strcmp((const char *)desc, "IO_T2H") == 0 && dir == 1u && !gotT2h) {
+        } else if (strcmp((const char *)desc, "IO_T2H") == 0 && dir == 1u && !gotT2h && db != 0u) {
+            if (fw6070 && (i != 6u || slots != 32u || db != 3u || off != AVE_IPC_CHANNEL_OFF + 0x9380u))
+                return STATUS_DATA_ERROR;
             Dev->RingT2h.Mode = 0u;
             Dev->RingT2h.Doorbell = db;
             Dev->RingT2h.Slots = slots;
@@ -2295,11 +3192,49 @@ AveParseChannels(_Inout_ AVE_DEVICE_STATE *Dev)
             Dev->RingT2h.Consumer = 0;
             Dev->RingT2h.Producer = -1;
             gotT2h = TRUE;
+        } else if (fw6070 && strcmp((const char *)desc, "SHAREDMALLOC") == 0 && dir == 1u && !gotSmalloc) {
+            Dev->RingSmalloc.Mode = 0u;
+            Dev->RingSmalloc.Doorbell = db;
+            Dev->RingSmalloc.Slots = slots;
+            Dev->RingSmalloc.Offset = off;
+            Dev->RingSmalloc.Consumer = 0;
+            Dev->RingSmalloc.Producer = -1;
+            gotSmalloc = TRUE;
+        } else if (fw6070 && strcmp((const char *)desc, "TERMINAL") == 0 && dir == 2u && !gotLog) {
+            Dev->RingLog.Mode = 0u;
+            Dev->RingLog.Doorbell = db;
+            Dev->RingLog.Slots = slots;
+            Dev->RingLog.Offset = off;
+            Dev->RingLog.Consumer = 0;
+            Dev->RingLog.Producer = -1;
+            gotLog = TRUE;
+        }
+    }
+
+    if (!gotIo || !gotT2h)
+        return STATUS_DATA_ERROR;
+    for (uint32_t a = 0; a < numDesc; ++a) {
+        for (uint32_t b = a + 1u; b < numDesc; ++b) {
+            if (AveSpansOverlap(chans[a].Offset, chans[a].Slots, chans[b].Offset, chans[b].Slots))
+                return STATUS_DATA_ERROR;
+        }
+    }
+
+    /* Mark EVERY host->fw ring's slots host-owned (bit 0 = 1). */
+    for (uint32_t i = 0; i < numDesc; ++i) {
+        if (!chans[i].H2t)
+            continue;
+        for (uint32_t n = 0; n < chans[i].Slots; ++n) {
+            volatile uint64_t *sl = (volatile uint64_t *)(Dev->Ipc.Cpu + chans[i].Offset +
+                                                            n * AVE_RING_SLOT_BYTES);
+            sl[0] = 1ULL;
+            sl[1] = 0ULL;
+            sl[2] = 0ULL;
         }
     }
     KeMemoryBarrier();
     __dsb(_ARM64_BARRIER_SY);
-    return (gotIo && gotT2h) ? STATUS_SUCCESS : STATUS_DATA_ERROR;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -2309,23 +3244,36 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
 {
     if (!Dev->Powered)
         return STATUS_DEVICE_POWER_FAILURE;
+    BOOLEAN fw6070 = AveIs6070(Dev);
+    uint32_t ipcBytes = fw6070 ? AVE_6070_IPC_BYTES : AVE_IPC_BYTES;
+    uint32_t bootArg = AveBootArgValue(Dev);
+
     Dev->BootStage = 1u;
     Dev->BootDeviceId = BootDevId;
     Dev->DeviceType = DevType;
     Dev->Ready = FALSE;
+    Dev->TermLogLen = 0u;
+    Dev->TermLogTail[0] = '\0';
+    RtlZeroMemory(Dev->SmallocBitmap, sizeof(Dev->SmallocBitmap));
+    RtlZeroMemory(Dev->Smalloc, sizeof(Dev->Smalloc));
 
     if (!Dev->Ipc.Cpu) {
-        NTSTATUS st = AveDmaAlloc(Dev, &Dev->Ipc, AVE_IPC_BYTES, AVE_IPC_BYTES, TRUE, FALSE);
+        NTSTATUS st = AveDmaAlloc(Dev, &Dev->Ipc, ipcBytes, ipcBytes, TRUE, FALSE);
         if (!NT_SUCCESS(st))
             return st;
     }
-    if (!Dev->BootCfg.Cpu) {
+    if (!fw6070 && !Dev->BootCfg.Cpu) {
         NTSTATUS st = AveDmaAlloc(Dev, &Dev->BootCfg, AVE_PAGE_SIZE, AVE_PAGE_SIZE, TRUE, FALSE);
         if (!NT_SUCCESS(st))
             return st;
     }
-    if (!Dev->Log.Cpu) {
+    if (!fw6070 && !Dev->Log.Cpu) {
         NTSTATUS st = AveDmaAlloc(Dev, &Dev->Log, AVE_LOG_BYTES, AVE_LOG_BYTES, TRUE, FALSE);
+        if (!NT_SUCCESS(st))
+            return st;
+    }
+    if (fw6070) {
+        NTSTATUS st = AveMapExtra0Locked(Dev);
         if (!NT_SUCCESS(st))
             return st;
     }
@@ -2333,8 +3281,11 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     Dev->BootStage = 2u;
     Dev->Vcbar = AveRead64(Dev->Coproc, Dev->Prof->Regs->Vcbar);
     {
+        uint64_t expectedBase = Dev->Prof->VcbarTextPhys
+            ? Dev->TextPhys
+            : AveProfTextIova(Dev->Prof);
         uint64_t mask = Dev->Prof->VcbarMask | AVE_COPROC_VCBAR_VALID;
-        uint64_t want = (AVE_TEXT_IOVA & Dev->Prof->VcbarMask) | AVE_COPROC_VCBAR_VALID;
+        uint64_t want = (expectedBase & Dev->Prof->VcbarMask) | AVE_COPROC_VCBAR_VALID;
         if ((Dev->Vcbar & mask) != want)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -2346,7 +3297,7 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     for (uint32_t i = 0; i < 8u; ++i)
         AveWrite32(Dev->Mbox, AVE_MBOX_SCRATCH(i), 0u);
 
-    /* Clear SVE idle register (clock gating: +0x118 on T8142, +0x38 on T6031) */
+    /* Clear SVE idle register (clock gating: +0x118 on T8142, +0x38 on T6000/T6031) */
     Dev->BootStage = 3u;
     AveWrite32(Dev->Mbox, Dev->Prof->MboxIdleOff, 0u);
     if (AveRead32(Dev->Mbox, Dev->Prof->MboxIdleOff) != 0u)
@@ -2360,39 +3311,64 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     NTSTATUS st = AveRestorePristineData(Dev);
     if (!NT_SUCCESS(st))
         return st;
+    if (fw6070) {
+        PHYSICAL_ADDRESS dpa;
+        dpa.QuadPart = (LONGLONG)Dev->DataPhys;
+        PVOID dva = MmMapIoSpace(dpa, Dev->DataSize, MmCached);
+        if (!dva)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        uint32_t verifyCrc = AveCrc32((const uint8_t *)dva, Dev->DataSize);
+        MmUnmapIoSpace(dva, Dev->DataSize);
+        if (verifyCrc != Dev->DataCrc32)
+            return STATUS_DATA_ERROR;
+    }
     RtlZeroMemory(Dev->Ipc.Cpu, (size_t)Dev->Ipc.AllocSize);
     if (Dev->Heap.Cpu)
         RtlZeroMemory(Dev->Heap.Cpu, (size_t)Dev->Heap.AllocSize);
-    RtlZeroMemory(Dev->BootCfg.Cpu, 0x40u);
-    RtlZeroMemory(Dev->Log.Cpu, AVE_LOG_BYTES);
+    if (!fw6070) {
+        RtlZeroMemory(Dev->BootCfg.Cpu, 0x40u);
+        RtlZeroMemory(Dev->Log.Cpu, AVE_LOG_BYTES);
+    }
 
     Dev->Unacked = 0u;
     RtlZeroMemory(Dev->Want, sizeof(Dev->Want));
     Dev->ReplyErr = STATUS_SUCCESS;
     Dev->ScalarNext = 0u;
 
-    /* Fill boot_cfg (64 bytes) and log header */
-    AvePut32(Dev->BootCfg.Cpu + 0x04u, BootDevId);
-    AvePut32(Dev->BootCfg.Cpu + 0x08u, 1u);
-    AvePut32(Dev->BootCfg.Cpu + 0x0cu, 1u);
-    AvePut32(Dev->BootCfg.Cpu + 0x10u, 1u);
-    AvePut32(Dev->BootCfg.Cpu + 0x20u, (uint32_t)(Dev->Log.Iova & 0xffffffffULL));
-    AvePut32(Dev->BootCfg.Cpu + 0x24u, (uint32_t)(Dev->Log.Iova >> 32));
-    AvePut32(Dev->BootCfg.Cpu + 0x28u, AVE_LOG_BYTES);
-    AvePut32(Dev->BootCfg.Cpu + 0x30u, 0x77u);
+    if (fw6070) {
+        AveWrite32(Dev->Mbox, AVE_MBOX_SCRATCH(0u), AVE_BOOT_MAGIC);
+        AveWrite32(Dev->Mbox, AVE_MBOX_SCRATCH(1u), 0u);
+        AveWrite32(Dev->Mbox, AVE_MBOX_SCRATCH(2u), BootDevId);
+    } else {
+        /* Fill boot_cfg (64 bytes) and log header */
+        AvePut32(Dev->BootCfg.Cpu + 0x04u, BootDevId);
+        AvePut32(Dev->BootCfg.Cpu + 0x08u, 1u);
+        AvePut32(Dev->BootCfg.Cpu + 0x0cu, 1u);
+        AvePut32(Dev->BootCfg.Cpu + 0x10u, 1u);
+        AvePut32(Dev->BootCfg.Cpu + 0x20u, (uint32_t)(Dev->Log.Iova & 0xffffffffULL));
+        AvePut32(Dev->BootCfg.Cpu + 0x24u, (uint32_t)(Dev->Log.Iova >> 32));
+        AvePut32(Dev->BootCfg.Cpu + 0x28u, AVE_LOG_BYTES);
+        AvePut32(Dev->BootCfg.Cpu + 0x30u, 0x77u);
 
-    AvePut32(Dev->Log.Cpu + 0x00u, AVE_LOG_HDR_USED);
-    AvePut32(Dev->Log.Cpu + 0x04u, AVE_LOG_HDR_BYTES);
-    AvePut32(Dev->Log.Cpu + 0x08u, AVE_LOG_RING_BYTES);
-    KeMemoryBarrier();
-    __dsb(_ARM64_BARRIER_SY);
+        AvePut32(Dev->Log.Cpu + 0x00u, AVE_LOG_HDR_USED);
+        AvePut32(Dev->Log.Cpu + 0x04u, AVE_LOG_HDR_BYTES);
+        AvePut32(Dev->Log.Cpu + 0x08u, AVE_LOG_RING_BYTES);
+        KeMemoryBarrier();
+        __dsb(_ARM64_BARRIER_SY);
 
-    /* Write boot request to mailbox scratch (no doorbell) */
-    AveWrite32(Dev->Mbox, AVE_MBOX_SCRATCH(0u), AVE_BOOT_MAGIC);
-    AveWrite32(Dev->Mbox, AVE_MBOX_SCRATCH(1u), (uint32_t)(Dev->BootCfg.Iova & 0xffffffffULL));
-    AveWrite32(Dev->Mbox, AVE_MBOX_SCRATCH(2u), (uint32_t)(Dev->BootCfg.Iova >> 32));
+        /* Write boot request to mailbox scratch (no doorbell) */
+        AveWrite32(Dev->Mbox, AVE_MBOX_SCRATCH(0u), AVE_BOOT_MAGIC);
+        AveWrite32(Dev->Mbox, AVE_MBOX_SCRATCH(1u), (uint32_t)(Dev->BootCfg.Iova & 0xffffffffULL));
+        AveWrite32(Dev->Mbox, AVE_MBOX_SCRATCH(2u), (uint32_t)(Dev->BootCfg.Iova >> 32));
+    }
 
-    /* Mandatory DART stream safety audit before ever releasing the coprocessor! */
+    /* Mandatory DART (and T6000 DAPF/layout) safety audit before releasing coprocessor! */
+    if (Dev->Prof->UseT6000Dart) {
+        if (Dev->LayoutId == APPLE_AVE_LAYOUT_UNKNOWN)
+            return STATUS_REVISION_MISMATCH;
+        if (!Dev->DapfAuditOk || !AveT6000AuditDapfOnly(Dev))
+            return STATUS_ACCESS_DENIED;
+    }
     ExAcquireFastMutex(&Dev->DartLock);
     st = AveDartAuditLocked(Dev);
     if (NT_SUCCESS(st))
@@ -2401,13 +3377,13 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     if (!NT_SUCCESS(st))
         return st;
 
-    /* Start ASC coprocessor */
+    /* Start ASC coprocessor (never write Vcbar!) */
     Dev->BootStage = 4u;
     Dev->DataDirty = TRUE;
     Dev->ColdBoots++;
     AveWrite32(Dev->Coproc, Dev->Prof->Regs->KeepMappings, 1u);
     AveWrite32(Dev->Coproc, Dev->Prof->Regs->Ctrl, 0u);
-    AveWrite32(Dev->Coproc, Dev->Prof->Regs->BootArg, AVE_COPROC_BOOT_ARG_VALUE);
+    AveWrite32(Dev->Coproc, Dev->Prof->Regs->BootArg, bootArg);
     AveWrite32(Dev->Coproc, Dev->Prof->Regs->Ctrl, AVE_COPROC_CTRL_RUN);
 
     /* Poll MBOX_STATUS bit 0 (do NOT W1C yet — matches Linux ave-fw.c:838-848) */
@@ -2434,32 +3410,42 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
 
     /* Validate hello[0..3] */
     Dev->BootStage = 6u;
-    if (Dev->Hello[0] != 2u || Dev->Hello[2] != 0x100u ||
-        Dev->Hello[1] < 0x200u || Dev->Hello[1] > (AVE_IPC_HANDSHAKE_OFF - AVE_IPC_CHANNEL_OFF) ||
-        Dev->Hello[3] == 0u || Dev->Hello[3] > (4u * 1024u * 1024u))
-        return STATUS_REVISION_MISMATCH;
-
-    Dev->ChannelBytes = Dev->Hello[1];
-    uint64_t heapNeed = AveAlignUp64(Dev->Hello[3], AVE_PAGE_SIZE);
-    if (!Dev->Heap.Cpu || Dev->Heap.AllocSize != heapNeed) {
-        if (Dev->Heap.Cpu)
-            AveDmaFree(Dev, &Dev->Heap, FALSE);
-        st = AveDmaAlloc(Dev, &Dev->Heap, heapNeed, heapNeed, TRUE, FALSE);
-        if (!NT_SUCCESS(st))
-            return st;
+    if (fw6070) {
+        if (Dev->Hello[0] != 7u || Dev->Hello[1] != 0x9bc0u || Dev->Hello[2] != 0x100u ||
+            Dev->Hello[3] > (4u * 1024u * 1024u))
+            return STATUS_REVISION_MISMATCH;
     } else {
-        RtlZeroMemory(Dev->Heap.Cpu, (size_t)Dev->Heap.AllocSize);
+        if (Dev->Hello[0] != 2u || Dev->Hello[2] != 0x100u ||
+            Dev->Hello[1] < 0x200u || Dev->Hello[1] > (AVE_IPC_HANDSHAKE_OFF - AVE_IPC_CHANNEL_OFF) ||
+            Dev->Hello[3] == 0u || Dev->Hello[3] > (4u * 1024u * 1024u))
+            return STATUS_REVISION_MISMATCH;
     }
 
-    /* Ack hello + sync host clock offset */
+    Dev->ChannelBytes = Dev->Hello[1];
+    if (Dev->Hello[3] != 0u) {
+        uint64_t heapNeed = AveAlignUp64(Dev->Hello[3], AVE_PAGE_SIZE);
+        if (!Dev->Heap.Cpu || Dev->Heap.AllocSize != heapNeed) {
+            if (Dev->Heap.Cpu)
+                AveDmaFree(Dev, &Dev->Heap, FALSE);
+            st = AveDmaAlloc(Dev, &Dev->Heap, heapNeed, heapNeed, TRUE, FALSE);
+            if (!NT_SUCCESS(st))
+                return st;
+        } else {
+            RtlZeroMemory(Dev->Heap.Cpu, (size_t)Dev->Heap.AllocSize);
+        }
+    }
+
+    /* Ack hello + (9003 only) sync host clock offset */
     Dev->BootStage = 7u;
     AveWrite32(Dev->Mbox, AVE_MBOX_STATUS, AVE_MBOX_STATUS_PENDING);
-    uint64_t iopUs = AveIopTimeUs(Dev);
-    uint64_t offUs = AveNowUs() - iopUs;
-    AveWrite32(Dev->Mbox, AVE_MBOX_TIME_LO, (uint32_t)(offUs & 0xffffffffULL));
-    AveWrite32(Dev->Mbox, AVE_MBOX_TIME_HI, (uint32_t)(offUs >> 32));
+    if (!fw6070) {
+        uint64_t iopUs = AveIopTimeUs(Dev);
+        uint64_t offUs = AveNowUs() - iopUs;
+        AveWrite32(Dev->Mbox, AVE_MBOX_TIME_LO, (uint32_t)(offUs & 0xffffffffULL));
+        AveWrite32(Dev->Mbox, AVE_MBOX_TIME_HI, (uint32_t)(offUs >> 32));
+    }
 
-    /* Register 20 MiB IPC window */
+    /* Register IPC window */
     uint32_t reply[4] = {0};
     AveMboxSend(Dev,
                 (uint32_t)(Dev->Ipc.Iova & 0xffffffffULL),
@@ -2482,10 +3468,14 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     RtlZeroMemory(Dev->Ipc.Cpu + AVE_IPC_SHARED_OFF, AVE_IPC_SHARED_BYTES);
 
     AvePut64(hs + 0x08u, Dev->IpcFwBase + AVE_IPC_CHANNEL_OFF);
-    AvePut64(hs + 0x10u, Dev->IpcFwBase + AVE_IPC_SHARED_OFF);
-    AvePut32(hs + 0x18u, AVE_IPC_SHARED_BYTES);
-    AvePut64(hs + 0x1cu, Dev->Heap.Iova);
-    AvePut32(hs + 0x24u, Dev->Hello[3]);
+    if (!fw6070) {
+        AvePut64(hs + 0x10u, Dev->IpcFwBase + AVE_IPC_SHARED_OFF);
+        AvePut32(hs + 0x18u, AVE_IPC_SHARED_BYTES);
+    }
+    if (Dev->Hello[3] != 0u) {
+        AvePut64(hs + 0x1cu, Dev->Heap.Iova);
+        AvePut32(hs + 0x24u, Dev->Hello[3]);
+    }
     AvePut32(hs + 0x28u, DevType);
     KeMemoryBarrier();
     __dsb(_ARM64_BARRIER_SY);
@@ -2501,7 +3491,7 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     if (!AveFwOffset(Dev, chAddr, Dev->ChannelBytes, &chOff) || chOff != AVE_IPC_CHANNEL_OFF)
         return STATUS_DATA_ERROR;
 
-    /* Parse IO & IO_T2H ring descriptors */
+    /* Parse ring descriptors */
     Dev->BootStage = 9u;
     st = AveParseChannels(Dev);
     if (!NT_SUCCESS(st))
@@ -2511,10 +3501,23 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     Dev->BootStage = 10u;
     AveWrite32(Dev->Mbox, AVE_MBOX_READY, AVE_BOOT_MAGIC);
     deadline = AveNowUs() + 5000000ULL;
-    while (AveRead32(Dev->Mbox, AVE_MBOX_READY) != 0u) {
-        if (AveNowUs() >= deadline)
-            return STATUS_IO_TIMEOUT;
-        KeStallExecutionProcessor(50);
+    for (;;) {
+        if (AveRead32(Dev->Mbox, AVE_MBOX_READY) == 0u)
+            break;
+        if (fw6070) {
+            int32_t sm = AveIpcServeSmalloc(Dev);
+            if (sm < 0)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            AveIpcDrainLog(Dev);
+            if (AveNowUs() >= deadline)
+                return STATUS_IO_TIMEOUT;
+            if (sm == 0)
+                KeStallExecutionProcessor(50);
+        } else {
+            if (AveNowUs() >= deadline)
+                return STATUS_IO_TIMEOUT;
+            KeStallExecutionProcessor(50);
+        }
     }
 
     Dev->FwState = APPLE_AVE_FW_RUNNING;
@@ -2536,11 +3539,35 @@ AveFwBootOnceLocked(_Inout_ AVE_DEVICE_STATE *Dev,
 static void
 AveFwColdResetLocked(_Inout_ AVE_DEVICE_STATE *Dev)
 {
+    BOOLEAN fw6070 = AveIs6070(Dev);
     if (Dev->FwState == APPLE_AVE_FW_RUNNING && Dev->IpcFwBase != 0ULL && Dev->RingIo.Slots != 0u) {
-        (void)AveCmdHalt(Dev);
-        AveDelayMs(25u);
+        if (fw6070) {
+            AveWrite32(Dev->Mbox, AVE_MBOX_SCRATCH(0u), 0u);
+            if (NT_SUCCESS(AveCmdHalt(Dev))) {
+                uint64_t deadline = AveNowUs() + 5000000ULL;
+                while (AveRead32(Dev->Mbox, AVE_MBOX_SCRATCH(0u)) != AVE_BOOT_MAGIC) {
+                    (void)AveIpcServeSmalloc(Dev);
+                    AveIpcDrainLog(Dev);
+                    if (AveNowUs() >= deadline)
+                        break;
+                    KeStallExecutionProcessor(100);
+                }
+            }
+            if (Dev->Powered && Dev->Coproc) {
+                AveWrite32(Dev->Coproc, Dev->Prof->Regs->Ctrl, 0u);
+                uint64_t deadline = AveNowUs() + 5000000ULL;
+                while (AveRead32(Dev->Coproc, Dev->Prof->Regs->Ctrl) != 0u) {
+                    if (AveNowUs() >= deadline)
+                        break;
+                    KeStallExecutionProcessor(100);
+                }
+            }
+        } else {
+            (void)AveCmdHalt(Dev);
+            AveDelayMs(25u);
+        }
     }
-    if (Dev->Powered && Dev->Coproc) {
+    if (!fw6070 && Dev->Powered && Dev->Coproc) {
         AveWrite32(Dev->Coproc, Dev->Prof->Regs->Ctrl, 0u);
         KeMemoryBarrier();
     }
@@ -2557,7 +3584,7 @@ AveFwColdResetLocked(_Inout_ AVE_DEVICE_STATE *Dev)
             KeMemoryBarrier();
             AveDartFlushAllLocked(Dev);
         } else if (Dev->DartEmptyRootPhys) {
-            AveDartAttachTableLocked(Dev, Dev->DartEmptyRootPhys, FALSE);
+            (void)AveDartAttachTableLocked(Dev, Dev->DartEmptyRootPhys, FALSE);
         }
     }
     ExReleaseFastMutex(&Dev->DartLock);
@@ -2567,10 +3594,13 @@ AveFwColdResetLocked(_Inout_ AVE_DEVICE_STATE *Dev)
     /* Restore pristine __DATA while VENC is powered off so unload/reload always sees clean FW data */
     (void)AveRestorePristineData(Dev);
     if (NT_SUCCESS(AvePmgrPowerOn(Dev))) {
+        /* Power-cycling ps_venc_sys resets T6000 ave_dart0 DAPF: re-program and audit it. */
+        if (Dev->Prof->UseT6000Dart)
+            (void)AveT6000ProgramAndAuditDapf(Dev);
         /* Re-attach normal DART tables after VENC power cycle */
         ExAcquireFastMutex(&Dev->DartLock);
         if (Dev->DartRootPhys)
-            AveDartAttachTableLocked(Dev, Dev->DartRootPhys, TRUE);
+            (void)AveDartAttachTableLocked(Dev, Dev->DartRootPhys, TRUE);
         ExReleaseFastMutex(&Dev->DartLock);
     }
 
@@ -2579,6 +3609,8 @@ AveFwColdResetLocked(_Inout_ AVE_DEVICE_STATE *Dev)
     Dev->IpcFwBase = 0ULL;
     RtlZeroMemory(&Dev->RingIo, sizeof(Dev->RingIo));
     RtlZeroMemory(&Dev->RingT2h, sizeof(Dev->RingT2h));
+    RtlZeroMemory(&Dev->RingSmalloc, sizeof(Dev->RingSmalloc));
+    RtlZeroMemory(&Dev->RingLog, sizeof(Dev->RingLog));
 }
 
 static NTSTATUS
@@ -2589,6 +3621,12 @@ AveFwBootWithFallbackLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     if (OverrideDevId != 0u && OverrideDevType != 0u) {
         NTSTATUS st = AveFwBootOnceLocked(Dev, OverrideDevId, OverrideDevType);
         Dev->LastError = (uint32_t)st;
+        return st;
+    }
+
+    if (AveIs6070(Dev)) {
+        NTSTATUS st = AveFwBootOnceLocked(Dev, 14u, 11u);
+        Dev->LastError = NT_SUCCESS(st) ? 0u : (uint32_t)st;
         return st;
     }
 
@@ -2900,13 +3938,6 @@ AveBuildProcess9003(_In_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S,
     }
 }
 
-static __forceinline void
-AvePut16(_Out_writes_bytes_(2) uint8_t *P, _In_ uint16_t V)
-{
-    P[0] = (uint8_t)(V & 0xffu);
-    P[1] = (uint8_t)((V >> 8) & 0xffu);
-}
-
 static void
 AveBuildStart26B123(_In_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S,
                     _Out_writes_bytes_(Len) uint8_t *Cmd, _In_ uint32_t Len)
@@ -3165,6 +4196,542 @@ AveBuildProcess26B123(_In_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S,
     }
 }
 
+/* --------------------------------------------------------- 6070.11.1 Command Builders */
+
+static uint32_t
+Ave6070ScaleRate(_In_ uint32_t Rate, _In_ uint32_t FpsInt, _In_ uint32_t FpsNum, _In_ uint32_t FpsDen)
+{
+    if (!FpsNum || !FpsDen || (uint64_t)FpsInt * FpsDen == FpsNum)
+        return Rate;
+    uint64_t scaled = ((uint64_t)Rate * FpsInt * FpsDen) / FpsNum;
+    return (scaled > 0xffffffffULL) ? 0xffffffffu : (uint32_t)scaled;
+}
+
+typedef struct _AVE_6070_PIC {
+    uint32_t Type; /* 0=I, 1=P, 2=B, 3=IDR */
+    uint32_t FrameNum;
+    uint32_t PocLsb;
+    uint32_t CurrentRef;
+    uint32_t List0;
+} AVE_6070_PIC;
+
+static AVE_6070_PIC
+Ave6070GetPicture(_In_ const AVE_SESSION *S, _In_ uint32_t Ordinal, _In_ BOOLEAN ForceKey)
+{
+    AVE_6070_PIC pic;
+    pic.CurrentRef = Ordinal % S->Refs;
+    pic.List0 = 0xffffffffu;
+    pic.FrameNum = 0u;
+    pic.PocLsb = 0u;
+
+    uint32_t period = S->Gop ? S->Gop : 1u;
+    uint32_t pos = Ordinal % period;
+    if (Ordinal == 0u || ForceKey || pos == 0u) {
+        pic.Type = 3u; /* IDR */
+    } else {
+        pic.Type = 1u; /* P (low-delay IPPP) */
+        pic.FrameNum = pos;
+        pic.PocLsb = 2u * pos;
+        pic.List0 = (Ordinal - 1u) % S->Refs;
+    }
+    return pic;
+}
+
+static NTSTATUS
+AveInitCodecState6070(_Inout_ AVE_SESSION *S)
+{
+    if (!S->CodecState)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(S->CodecState, S->CodecStateBytes);
+    if (S->Codec == APPLE_AVE_CODEC_H264) {
+        if (S->CodecStateBytes != AVE_6070_AVC_STATE_BYTES)
+            return STATUS_INVALID_PARAMETER;
+        AvePut32(S->CodecState + 0x000u, AVE_6070_AVC_STATE_BYTES);
+        AvePut32(S->CodecState + 0x004u, 1u); /* nal_ref_idc */
+        AvePut32(S->CodecState + 0x010u, 2u); /* slice_type = I */
+        AvePut32(S->CodecState + 0x024u, 1u); /* idr_pic_id */
+        S->CodecState[0x03cu] = 1u;           /* direct_spatial_mv_pred_flag */
+        AvePut32(S->CodecState + 0x980u, 0xffffffffu);
+        return STATUS_SUCCESS;
+    }
+    if (S->CodecStateBytes != AVE_6070_HEVC_STATE_BYTES)
+        return STATUS_INVALID_PARAMETER;
+    AvePut32(S->CodecState + 0x000u, AVE_6070_HEVC_SLICE_BYTES);
+    S->CodecState[0x00cu] = 1u;           /* first_slice_segment_in_pic_flag */
+    AvePut32(S->CodecState + 0x010u, 0u); /* slice_pic_parameter_set_id */
+    S->CodecState[0x11cu] = 0u;           /* slice_temporal_mvp_enabled_flag */
+    S->CodecState[0x11fu] = 0u;           /* num_ref_idx_active_override_flag */
+    S->CodecState[0x1aau] = 1u;           /* collocated_from_l0_flag */
+    AvePut32(S->CodecState + 0x3d4u, 3u); /* five_minus_max_num_merge_cand */
+    S->CodecState[0x43cu] = 0u;           /* slice_loop_filter_across_slices_enabled_flag */
+    AvePut32(S->CodecState + 0x54cu, 0xffffffffu);
+    AvePut32(S->CodecState + 0x550u, 0xffffffffu);
+    return STATUS_SUCCESS;
+}
+
+static void
+Ave6070WriteAddrBank(_Out_ uint8_t *Cmd, _In_ uint32_t BaseOff,
+                     _In_ uint32_t EntryStride, _In_ uint32_t BankStride,
+                     _In_ uint32_t Values, _In_ uint32_t Index,
+                     _In_ uint64_t First, _In_ uint64_t Second)
+{
+    for (uint32_t bank = 0; bank < 2u; ++bank) {
+        for (uint32_t val = 0; val < Values; ++val) {
+            AvePut64(Cmd + BaseOff + bank * BankStride + Index * EntryStride + val * 8u,
+                     val ? Second : First);
+        }
+    }
+}
+
+static void
+Ave6070WriteReconSel(_Out_ uint8_t *Cmd,
+                     _In_ uint32_t LdOff, _In_ uint32_t LmOff,
+                     _In_ uint32_t CdOff, _In_ uint32_t CmOff,
+                     _In_ uint64_t BaseIova, _In_ const AVE_6070_RECON_LAYOUT *R)
+{
+    AvePut64(Cmd + LdOff, BaseIova + R->LumaDataOffset);
+    AvePut64(Cmd + LmOff, BaseIova + R->LumaMetadataOffset);
+    AvePut64(Cmd + CdOff, BaseIova + R->ChromaDataOffset);
+    AvePut64(Cmd + CmOff, BaseIova + R->ChromaMetadataOffset);
+}
+
+static void
+Ave6070AvcSlice(_Inout_ uint8_t *State, _In_ const AVE_SESSION *S,
+                _In_ const AVE_6070_PIC *Pic, _In_ uint32_t Ordinal)
+{
+    uint32_t qp = (S->RcMode == APPLE_AVE_RC_CQ) ? S->InitialQp : 26u;
+    BOOLEAN idr = (Pic->Type == 3u);
+    uint32_t period = S->Gop ? S->Gop : 1u;
+
+    RtlZeroMemory(State + 0x074u, 0x500u);
+    AvePut32(State + 0x004u, 1u);               /* nal_ref_idc (no B frames) */
+    AvePut32(State + 0x008u, idr ? 5u : 1u);    /* NAL_IDR_SLICE / NAL_SLICE */
+    AvePut32(State + 0x010u, (Pic->Type == 1u) ? 0u : 2u); /* P / I */
+    AvePut32(State + 0x01cu, Pic->FrameNum & 0xfu);
+    State[0x022u] = idr ? 1u : 0u;
+    AvePut32(State + 0x024u, 1u ^ ((Ordinal / period) & 1u));
+    AvePut32(State + 0x028u, Pic->PocLsb & 0xffu);
+    State[0x03cu] = 1u;                         /* direct_spatial_mv_pred_flag */
+    AvePut32(State + 0x040u, (Pic->Type == 1u) ? 1u : 0u);
+    AvePut32(State + 0x044u, 0u);
+    AvePut32(State + 0x048u, 0u);
+    AvePut32(State + 0x050u, (uint32_t)((int32_t)qp - 26));
+}
+
+static void
+Ave6070HevcRpsLowDelay(_Out_ uint8_t *Cmd, _In_ uint32_t RpsBase)
+{
+    /* 4 low-delay short-term RPS sets: delta_poc_s0 = -1 */
+    AvePut32(Cmd + RpsBase, 4u);
+    Cmd[RpsBase + 0x5a68u] = 0u; /* long_term_ref_pics_present_flag */
+    for (uint32_t i = 0; i < 4u; ++i) {
+        uint32_t entry = RpsBase + 4u + i * 0x164u;
+        AvePut32(Cmd + entry + 0x030u, 1u);          /* num_negative_pics */
+        AvePut32(Cmd + entry + 0x034u, 0u);          /* num_positive_pics */
+        AvePut16(Cmd + entry + 0x038u, 0u);          /* delta_poc_s0_minus1 = 0 */
+        Cmd[entry + 0x058u] = 1u;                    /* used_by_curr_pic_s0_flag */
+        AvePut32(Cmd + entry + 0x0b8u, 1u);          /* NumNegativePics */
+        AvePut32(Cmd + entry + 0x0bcu, 0u);          /* NumPositivePics */
+        Cmd[entry + 0x0c0u] = 1u;                    /* UsedByCurrPicS0 */
+        AvePut32(Cmd + entry + 0x0e0u, 0xffffffffu); /* DeltaPocS0 = -1 */
+        AvePut32(Cmd + entry + 0x160u, 1u);          /* NumDeltaPocs */
+    }
+}
+
+static void
+AveBuildStart6070(_In_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S,
+                  _Out_writes_bytes_(Len) uint8_t *Cmd, _In_ uint32_t Len)
+{
+    UNREFERENCED_PARAMETER(Len);
+    BOOLEAN hevc = (S->Codec == APPLE_AVE_CODEC_HEVC);
+    BOOLEAN cq = (S->RcMode == APPLE_AVE_RC_CQ);
+    uint32_t tiles = hevc ? 4u : AVE_6070_AVC_ENTROPY_TILES;
+    uint32_t cropR = (S->CodedW - S->Width) / 2u;
+    uint32_t cropB = (S->CodedH - S->Height) / 2u;
+    BOOLEAN crop = (cropR != 0u || cropB != 0u);
+    AVE_6070_RECON_LAYOUT recon = Ave6070ReconLayout(S->Width, S->Height, 8u);
+
+    /* 1. Header */
+    S->Token += 100ULL;
+    AveWriteCmdHeader(Dev, Cmd, AVE_OP_START, S->Codec, S->Token,
+                      (uint64_t)S->Client, AVE_OP_START, AVE_SESSION_ARG0, 0u);
+
+    /* 2. Surfaces */
+    AvePut64(Cmd + 0x40u, S->Hdr.Iova);
+    AvePut32(Cmd + 0x48u, AVE_6070_HDR_BYTES);
+    AvePut64(Cmd + 0x50u, S->ClientMem.Iova);
+    AvePut32(Cmd + 0x58u, AVE_6070_CLIENT_MEM_BYTES);
+    AvePut64(Cmd + 0xfb30u, S->ParamSets.Iova);
+    AvePut32(Cmd + 0xfb38u, (uint32_t)S->ParamSets.Size);
+
+    for (uint32_t i = 0; i < S->Refs; ++i) {
+        Ave6070WriteAddrBank(Cmd, 0x88u, 0x10u, 0x110u, 2u, i,
+                             S->RefA[i].Iova + recon.LumaDataOffset,
+                             S->RefA[i].Iova + recon.LumaMetadataOffset);
+        Ave6070WriteAddrBank(Cmd, 0xf6b0u, 8u, 0x88u, 1u, i, S->RefB[i].Iova, 0ULL);
+        Ave6070WriteAddrBank(Cmd, 0x2a8u, 8u, 0x88u, 1u, i, S->RefC[i].Iova, 0ULL);
+    }
+    for (uint32_t i = 0; i < AVE_6070_LOWRES_RESULTS; ++i)
+        Ave6070WriteAddrBank(Cmd, 0x3b8u, 8u, 0x88u, 1u, i, S->RefD[i].Iova, 0ULL);
+
+    for (uint32_t sl = 0; sl < S->Slots; ++sl) {
+        AvePut64(Cmd + 0x4b8u + sl * 8u, S->Slot[sl].Coded.Iova);
+        AvePut32(Cmd + 0x558u + sl * 4u, S->CodedCap);
+        AvePut64(Cmd + 0x5c0u + sl * 8u, S->Slot[sl].Meta.Iova);
+        AvePut32(Cmd + 0x660u + sl * 4u, (uint32_t)S->Slot[sl].Meta.Size);
+    }
+
+    for (uint32_t set = 0; set < AVE_6070_NEIGHBOUR_SETS; ++set) {
+        AvePut64(Cmd + 0xf7d0u + set * 8u, S->RowA6070[set].Iova);
+        AvePut64(Cmd + 0xf7f0u + set * 8u, S->RowB6070[set].Iova);
+        AvePut64(Cmd + 0xf810u + set * 8u, S->Fixed6070[set].Iova);
+        AvePut64(Cmd + 0xfed0u + set * 8u, S->NeighbourFw[set].Iova);
+    }
+
+    for (uint32_t set = 0; set < (hevc ? 2u : AVE_6070_ENTROPY_SETS); ++set) {
+        for (uint32_t t = 0; t < tiles; ++t) {
+            uint32_t mainIdx = 2u * t, auxIdx = mainIdx + 1u;
+            AvePut64(Cmd + 0xf830u + mainIdx * 0x20u + set * 8u, S->Tile6070[set][t].Iova);
+            AvePut32(Cmd + 0xfa30u + mainIdx * 0x10u + set * 4u, (uint32_t)S->Tile6070[set][t].Size);
+            AvePut64(Cmd + 0xf830u + auxIdx * 0x20u + set * 8u, S->TileAux6070[set][t].Iova);
+            AvePut32(Cmd + 0xfa30u + auxIdx * 0x10u + set * 4u, (uint32_t)S->TileAux6070[set][t].Size);
+        }
+    }
+
+    if (hevc) {
+        for (uint32_t i = 0; i < 2u; ++i) {
+            AvePut64(Cmd + 0xfcc8u + i * 8u, S->HevcExtra[i].Iova);
+            AvePut64(Cmd + 0x5a8u + i * 8u, S->HevcTranscoded[i].Iova);
+            if (i == 0u)
+                AvePut32(Cmd + 0x5b8u, (uint32_t)S->HevcTranscoded[0].Size);
+        }
+    }
+
+    /* 3. Config & Rate Control */
+    if (cq) {
+        AvePut32(Cmd + 0xff48u, S->FpsDen);
+        AvePut32(Cmd + 0xff4cu, S->FpsNum);
+    } else {
+        AvePut32(Cmd + 0xff48u, 1u);
+        AvePut32(Cmd + 0xff4cu, S->FpsInt);
+    }
+    AvePut32(Cmd + 0xff50u, cq ? 2u : 1u); /* 6070: CQ=2, CBR/VBR=1 */
+    AvePut32(Cmd + 0xff30u, cq ? 0u : Ave6070ScaleRate(S->Bitrate, S->FpsInt, S->FpsNum, S->FpsDen));
+    for (uint32_t i = 0; i < 3u; ++i)
+        AvePut32(Cmd + 0xffb4u + 4u * i, cq ? S->InitialQp : 26u);
+    AvePut32(Cmd + 0x105a8u, S->LimitBytes ? 1u : 0u);
+    if (S->LimitBytes) {
+        uint32_t lim = cq ? S->LimitBytes
+                          : Ave6070ScaleRate(S->LimitBytes, S->FpsInt, S->FpsNum, S->FpsDen);
+        AvePut64(Cmd + 0x10588u, AveF64(lim, 1ULL));
+        AvePut64(Cmd + 0x10590u, AveF64(1ULL, 1ULL));
+    }
+    uint32_t minQp = cq ? 0u : (uint32_t)S->MinQp;
+    uint32_t maxQp = cq ? 51u : S->MaxQp;
+    AvePut32(Cmd + 0xff88u, minQp);
+    AvePut32(Cmd + 0xff8cu, maxQp);
+    AvePut32(Cmd + 0xff90u, minQp);
+    AvePut32(Cmd + 0xff94u, maxQp);
+    AvePut32(Cmd + 0xfcd8u, cq ? 0u : (hevc ? 0x736u : 0x8202u));
+    AvePut32(Cmd + 0xfcecu, cq ? 0u : 30u);
+    AvePut32(Cmd + 0x78u, 0u); /* max_b = 0 */
+    AvePut32(Cmd + 0xff34u, S->Gop);
+    AvePut32(Cmd + 0x60u, S->CodedW);
+    AvePut32(Cmd + 0x64u, S->CodedH);
+    Cmd[0xfd7du] = 1u; /* ref_compression */
+    Cmd[0xfce8u] = 1u; /* pixel_packing */
+    AvePut16(Cmd + 0xfcebu - 1u, 0u); /* multi_me = 0 */
+
+    if (!hevc) {
+        uint32_t profileIdc = S->High ? 100u : ((S->Profile == APPLE_AVE_H264_BASELINE) ? 66u : 77u);
+        uint32_t levelIdc = (S->Level >= 1u && S->Level <= 17u) ? g_AveH264LevelIdc[S->Level - 1u] : 40u;
+        uint32_t maxMvs = (levelIdc >= 31u) ? 16u : ((levelIdc == 30u) ? 32u : 64u);
+
+        AvePut32(Cmd + 0x70u, maxMvs);
+        Cmd[0x7du] = 0u; /* adapt_b = 0 */
+        AvePut32(Cmd + 0xfcecu, S->High ? 2u : 0u); /* h264_transform_mode */
+        AvePut16(Cmd + 0xfcf0u, 3u);                /* AVE_AVC_RECON_SKIP_MODE */
+        /* H.264 motion lambdas (critical for inter prediction on 6070.11.1) */
+        AvePut32(Cmd + 0xff98u, 64u);
+        AvePut32(Cmd + 0xffa4u, 256u);
+        AvePut32(Cmd + 0xffa8u, 64u);
+        AvePut32(Cmd + 0xfd20u, 8u);
+        AvePut32(Cmd + 0xfda4u, 1u);
+        AvePut32(Cmd + 0xfdacu, 1u);
+        AvePut32(Cmd + 0xfdb4u, S->Height);
+        AvePut32(Cmd + 0xfeb4u, 16u);
+        for (uint32_t i = 0; i < 4u; ++i)
+            AvePut32(Cmd + 0xff04u + 4u * i, 0xffffffffu);
+        AvePut32(Cmd + 0xff24u, 1u);
+        AvePut32(Cmd + 0xff28u, 1u);
+        Cmd[0xff40u] = 0u;
+        for (uint32_t i = 0; i < 6u * 16u; ++i)
+            AvePut16(Cmd + 0x1060au + 2u * i, 16u);
+        for (uint32_t i = 0; i < 6u * 64u; ++i)
+            AvePut16(Cmd + 0x106cau + 2u * i, 16u);
+        AvePut32(Cmd + 0x10de8u, 1u); /* h264_sve_count */
+        AvePut32(Cmd + 0x105b4u, profileIdc);
+        AvePut32(Cmd + 0x105d0u, levelIdc);
+        AvePut32(Cmd + 0x105d4u, 0u);
+        AvePut32(Cmd + 0x105d8u, 1u);
+        AvePut32(Cmd + 0x105e0u, 0u);
+        AvePut32(Cmd + 0x105e4u, 0u);
+        AvePut32(Cmd + 0x109ccu, 0u); /* log2_max_frame_num_minus4 */
+        AvePut32(Cmd + 0x109d0u, 2u); /* poc_type = 2 (low delay) */
+        AvePut32(Cmd + 0x109d4u, 0u);
+        AvePut32(Cmd + 0x109dcu, S->Refs - 1u);
+        Cmd[0x109e0u] = 0u;
+        AvePut32(Cmd + 0x109e4u, S->CodedW / 16u - 1u);
+        AvePut32(Cmd + 0x109e8u, S->CodedH / 16u - 1u);
+        AvePut32(Cmd + 0x109ecu, 1u);
+        AvePut32(Cmd + 0x109f0u, 1u);
+        Cmd[0x109f4u] = 0u; /* vui = 0 */
+        Cmd[0x10a40u] = crop ? 1u : 0u;
+        AvePut32(Cmd + 0x10a44u, 0u);
+        AvePut32(Cmd + 0x10a48u, cropR);
+        AvePut32(Cmd + 0x10a4cu, 0u);
+        AvePut32(Cmd + 0x10a50u, cropB);
+        Cmd[0x10a54u] = 1u; /* fw_header */
+        AvePut32(Cmd + 0x10a58u, 0u);
+        AvePut32(Cmd + 0x10c60u, 0u);
+        AvePut32(Cmd + 0x10c64u, 0u);
+        AvePut32(Cmd + 0x10c68u, (S->Profile != APPLE_AVE_H264_BASELINE) ? 1u : 0u);
+        AvePut32(Cmd + 0x10c70u, 0u);
+        AvePut32(Cmd + 0x10c88u, 0u);
+        Cmd[0x10cb0u] = 1u; /* deblock */
+        Cmd[0x10cb1u] = 0u;
+        Cmd[0x10cb2u] = 0u;
+        Cmd[0x10cb3u] = S->High ? 1u : 0u;
+        Cmd[0x10cd8u] = 1u; /* pps_fw_header */
+    } else {
+        uint32_t levelIdc = AveHevcLevelIdc(S->Level);
+        AvePut32(Cmd + 0xfd2cu, S->Refs - 1u);
+        AvePut32(Cmd + 0x105d0u, S->Profile);
+        AvePut32(Cmd + 0x246acu, S->Profile);
+        Cmd[0x105d5u] = 1u; Cmd[0x105d6u] = 1u;
+        Cmd[0x246b1u] = 1u; Cmd[0x246b2u] = 1u;
+        Cmd[0x105f4u] = 1u; Cmd[0x105f6u] = 1u; Cmd[0x105f7u] = 1u;
+        Cmd[0x246d0u] = 1u; Cmd[0x246d2u] = 1u; Cmd[0x246d3u] = 1u;
+        AvePut32(Cmd + 0x10604u, levelIdc);
+        AvePut32(Cmd + 0x246e0u, levelIdc);
+        AvePut32(Cmd + 0x248d0u, S->CodedW);
+        AvePut32(Cmd + 0x248d4u, S->CodedH);
+        AvePut32(Cmd + 0x248d8u, AveDivUp32(S->CodedW, 32u));
+        AvePut32(Cmd + 0x248dcu, AveDivUp32(S->CodedH, 32u));
+        AvePut32(Cmd + 0x248e0u, crop ? 1u : 0u);
+        AvePut32(Cmd + 0x248e4u, 0u);
+        AvePut32(Cmd + 0x248e8u, cropR);
+        AvePut32(Cmd + 0x248ecu, 0u);
+        AvePut32(Cmd + 0x248f0u, cropB);
+        AvePut32(Cmd + 0x248c8u, 1u); /* chroma 4:2:0 */
+        AvePut32(Cmd + 0x248f4u, 0u);
+        AvePut32(Cmd + 0x248f8u, 0u);
+        AvePut32(Cmd + 0x248fcu, 4u); /* log2_max_poc_lsb_minus4 */
+        AvePut32(Cmd + 0x24904u, S->Refs - 1u);
+        AvePut32(Cmd + 0x24920u, 0u); /* reorder */
+        AvePut32(Cmd + 0x10c4cu, 0u); /* reorder_copy */
+        AvePut32(Cmd + 0xfeb4u, 16u); /* hevc_input_format */
+        AvePut32(Cmd + 0xfda4u, 1u);
+        AvePut32(Cmd + 0xfdacu, 1u);
+        AvePut32(Cmd + 0xfdb4u, S->CodedH);
+        AvePut32(Cmd + 0xfd10u, 0xffffu);
+        AvePut32(Cmd + 0xfd1cu, 0xffffffffu);
+        AvePut32(Cmd + 0xfd20u, 8u);
+        AvePut32(Cmd + 0xff24u, 1u);
+        AvePut32(Cmd + 0xff28u, 1u);
+        AvePut32(Cmd + 0x32d9cu, 1u);
+        AvePut32(Cmd + 0x32dc0u, 0u);
+        Cmd[0x105b8u] = 1u; Cmd[0x105b9u] = 1u;
+        Cmd[0x105c4u] = 1u; Cmd[0x10c28u] = 1u;
+        AvePut32(Cmd + 0x10c2cu, S->Refs - 1u);
+        AvePut32(Cmd + 0x10c6cu, 0u);
+        Cmd[0x246a0u] = 1u; Cmd[0x24900u] = 1u;
+        AvePut32(Cmd + 0x2493cu, 0u);
+        AvePut32(Cmd + 0x24958u, 0u);
+        AvePut32(Cmd + 0x2495cu, 2u);
+        AvePut32(Cmd + 0x24960u, 0u);
+        AvePut32(Cmd + 0x24964u, 3u);
+        AvePut32(Cmd + 0x24968u, 1u);
+        AvePut32(Cmd + 0x2496cu, 0u);
+        Cmd[0x24970u] = 0u;
+        Cmd[0x2621du] = 1u; /* sao */
+        Cmd[0x262b8u] = 0u; /* tmvp */
+        Cmd[0x26375u] = 1u; /* sps_fw_header */
+        AvePut32(Cmd + 0x26378u, 0u);
+        AvePut32(Cmd + 0x2848cu, 0u);
+        AvePut32(Cmd + 0x28494u, 0u);
+        AvePut32(Cmd + 0x28498u, 0u);
+        AvePut32(Cmd + 0x2849cu, 0u);
+        Cmd[0x284a2u] = 0u;
+        AvePut32(Cmd + 0x284a4u, 0u);
+        Cmd[0x284edu] = 1u; /* wpp */
+        Cmd[0x28cfeu] = 1u; /* deblock_present */
+        Cmd[0x2a60cu] = 1u; /* pps_fw_header */
+        AvePut32(Cmd + 0x2a610u, 0u);
+        Ave6070HevcRpsLowDelay(Cmd, 0x2cfbcu);
+    }
+}
+
+static void
+AveBuildProcess6070(_In_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S,
+                    _Out_writes_bytes_(Len) uint8_t *Cmd, _In_ uint32_t Len,
+                    _In_ uint32_t SlotIdx, _In_ uint32_t Bitrate, _In_ BOOLEAN ForceKey)
+{
+    UNREFERENCED_PARAMETER(Len);
+    BOOLEAN hevc = (S->Codec == APPLE_AVE_CODEC_HEVC);
+    BOOLEAN cq = (S->RcMode == APPLE_AVE_RC_CQ);
+    AVE_SLOT *sl = &S->Slot[SlotIdx];
+    AVE_6070_RECON_LAYOUT recon = Ave6070ReconLayout(S->Width, S->Height, 8u);
+    AVE_6070_PIC pic = Ave6070GetPicture(S, S->Frames, ForceKey);
+
+    uint64_t yIova = S->InputBuf.Iova;
+    uint64_t uvIova = yIova + (uint64_t)S->Stride * S->Height;
+    uint64_t pts = ((uint64_t)S->Frames * S->FpsDen * AVE_PROC_TIMESCALE) / S->FpsNum;
+
+    if (!hevc) {
+        RtlCopyMemory(Cmd + 0x40u, S->CodecState, AVE_6070_AVC_STATE_BYTES);
+        Ave6070AvcSlice(Cmd + 0x40u, S, &pic, S->Frames);
+        AvePut32(Cmd + 0x9c8u, 0xf68u);
+        Ave6070WriteReconSel(Cmd, 0x1260u, 0x1268u, 0x1270u, 0x1278u,
+                             S->RefA[pic.CurrentRef].Iova, &recon);
+        AvePut64(Cmd + 0x1280u, S->RefB[pic.CurrentRef].Iova);
+        AvePut64(Cmd + 0x15e8u, S->RefC[pic.CurrentRef].Iova);
+        for (uint32_t i = 0; i < AVE_6070_LOWRES_RESULTS; ++i)
+            AvePut64(Cmd + 0x15f0u + i * 8u, S->RefD[i].Iova);
+        if (pic.List0 != 0xffffffffu) {
+            Ave6070WriteReconSel(Cmd, 0x10c0u, 0x10e0u, 0x1100u, 0x1120u,
+                                 S->RefA[pic.List0].Iova, &recon);
+            AvePut64(Cmd + 0x1140u, S->RefC[pic.List0].Iova);
+        }
+
+        S->Token += 100ULL;
+        AveWriteCmdHeader(Dev, Cmd, AVE_OP_PROCESS, S->Codec, S->Token,
+                          (uint64_t)S->Client, AVE_9003_PROC_SUBTYPE + SlotIdx, 0u, 0u);
+
+        AvePut64(Cmd + 0x1288u, yIova);
+        AvePut32(Cmd + 0x1290u, S->Stride);
+        AvePut32(Cmd + 0x1294u, 0u);
+        AvePut64(Cmd + 0x1298u, uvIova);
+        AvePut32(Cmd + 0x12a0u, S->Stride);
+        AvePut32(Cmd + 0x12a4u, 0u);
+        AvePut32(Cmd + 0x132cu, S->Width);
+        AvePut32(Cmd + 0x1330u, S->Height);
+        for (uint32_t set = 0; set < AVE_6070_NEIGHBOUR_SETS; ++set) {
+            AvePut64(Cmd + 0x1348u + set * 8u, S->RowA6070[set].Iova);
+            AvePut64(Cmd + 0x1368u + set * 8u, S->RowB6070[set].Iova);
+            AvePut64(Cmd + 0x1388u + set * 8u, S->Fixed6070[set].Iova);
+            AvePut64(Cmd + 0x13a8u + set * 8u, S->NeighbourFw[set].Iova);
+        }
+        AvePut32(Cmd + 0x15e0u, S->CodedCap);
+        AvePut32(Cmd + 0x9d4u, S->FpsInt);
+        AvePut32(Cmd + 0x9d0u, cq ? 0u : Ave6070ScaleRate(Bitrate, S->FpsInt, S->FpsNum, S->FpsDen));
+        if (S->RcMode == APPLE_AVE_RC_VBR) {
+            uint32_t lim = Ave6070ScaleRate((uint32_t)((2ULL * Bitrate) / 8ULL),
+                                            S->FpsInt, S->FpsNum, S->FpsDen);
+            AvePut32(Cmd + 0x9d8u, 1u);
+            AvePut64(Cmd + 0x9e0u, AveF64(lim, 1ULL));
+            AvePut64(Cmd + 0x9e8u, AveF64(1ULL, 1ULL));
+        } else {
+            AvePut32(Cmd + 0x9d8u, S->LimitBytes ? 1u : 0u);
+            if (S->LimitBytes) {
+                AvePut64(Cmd + 0x9e0u, AveF64(S->LimitBytes, 1ULL));
+                AvePut64(Cmd + 0x9e8u, AveF64(1ULL, 1ULL));
+            }
+        }
+        AvePut32(Cmd + 0x1674u, pic.Type);
+        AvePut64(Cmd + 0x9f0u, AveF64(S->FpsNum, S->FpsDen));
+        /* Critical for 6070.11.1 H.264: timescale = 0 keeps P pictures as references! */
+        AvePut64(Cmd + 0x1688u, 0ULL);
+        Cmd[0x10a0u] = (S->Frames == 0u) ? 1u : 0u;
+        AvePut32(Cmd + 0x1000u, 0xffffffffu);
+        AvePut32(Cmd + 0x108cu, 0xffffu);
+        AvePut32(Cmd + 0x1098u, 100u);
+        AvePut32(Cmd + 0x15ccu, SlotIdx);
+        AvePut64(Cmd + 0x15d0u, sl->Coded.Iova);
+        AvePut64(Cmd + 0x15d8u, sl->Meta.Iova);
+        AvePut64(Cmd + 0x12b8u, sl->Aux.Iova); /* lrme_stats */
+        AvePut32(Cmd + 0x1670u, S->Frames);
+        AvePut64(Cmd + 0x1680u, pts);
+        AvePut32(Cmd + 0x10b4u, ForceKey ? 1u : 0u);
+    } else {
+        RtlCopyMemory(Cmd + 0x40u, S->CodecState, 0x5570u);
+        RtlCopyMemory(Cmd + 0x6524u, S->CodecState + 0x5570u, 0x16cu);
+        RtlCopyMemory(Cmd + 0x6690u, S->CodecState + 0x56dcu, 0x1a8u);
+
+        uint8_t *slice = Cmd + 0x40u;
+        uint8_t *stRps = Cmd + 0x6524u;
+        Cmd[0x6515u] = 1u; /* hevc_single_transcoder */
+        AvePut32(slice + 0x028u, pic.PocLsb & 0xffu);
+        slice[0x11du] = 1u; /* sao_luma */
+        slice[0x11eu] = 1u; /* sao_chroma */
+        AvePut32(Cmd + 0x6504u, 0u); /* hevc_use_explicit_rps = 0 */
+        if (pic.Type == 1u) {
+            stRps[0x000u] = 1u;
+            AvePut32(stRps + 0x004u, 0u);
+        }
+
+        AvePut32(Cmd + 0x55b0u, 0xf68u);
+        Ave6070WriteReconSel(Cmd, 0x5e48u, 0x5e50u, 0x5e58u, 0x5e60u,
+                             S->RefA[pic.CurrentRef].Iova, &recon);
+        AvePut64(Cmd + 0x5e68u, S->RefB[pic.CurrentRef].Iova);
+        AvePut64(Cmd + 0x61d0u, S->RefC[pic.CurrentRef].Iova);
+        for (uint32_t i = 0; i < AVE_6070_LOWRES_RESULTS; ++i)
+            AvePut64(Cmd + 0x61d8u + i * 8u, S->RefD[i].Iova);
+        if (pic.List0 != 0xffffffffu) {
+            Ave6070WriteReconSel(Cmd, 0x5ca8u, 0x5cc8u, 0x5ce8u, 0x5d08u,
+                                 S->RefA[pic.List0].Iova, &recon);
+            AvePut64(Cmd + 0x5d28u, S->RefC[pic.List0].Iova);
+        }
+
+        S->Token += 100ULL;
+        AveWriteCmdHeader(Dev, Cmd, AVE_OP_PROCESS, S->Codec, S->Token,
+                          (uint64_t)S->Client, AVE_9003_PROC_SUBTYPE + SlotIdx, 0u, 0u);
+
+        AvePut64(Cmd + 0x5e70u, yIova);
+        AvePut32(Cmd + 0x5e78u, S->Stride);
+        AvePut32(Cmd + 0x5e7cu, 0u);
+        AvePut64(Cmd + 0x5e80u, uvIova);
+        AvePut32(Cmd + 0x5e88u, S->Stride);
+        AvePut32(Cmd + 0x5e8cu, 0u);
+        AvePut32(Cmd + 0x5f14u, S->Width);
+        AvePut32(Cmd + 0x5f18u, S->Height);
+        for (uint32_t set = 0; set < AVE_6070_NEIGHBOUR_SETS; ++set) {
+            AvePut64(Cmd + 0x5f30u + set * 8u, S->RowA6070[set].Iova);
+            AvePut64(Cmd + 0x5f50u + set * 8u, S->RowB6070[set].Iova);
+            AvePut64(Cmd + 0x5f70u + set * 8u, S->Fixed6070[set].Iova);
+            AvePut64(Cmd + 0x5f90u + set * 8u, S->NeighbourFw[set].Iova);
+        }
+        AvePut32(Cmd + 0x61c8u, S->CodedCap);
+        AvePut32(Cmd + 0x55bcu, S->FpsInt);
+        AvePut32(Cmd + 0x55b8u, cq ? 0u : Ave6070ScaleRate(Bitrate, S->FpsInt, S->FpsNum, S->FpsDen));
+        if (S->RcMode == APPLE_AVE_RC_VBR) {
+            uint32_t lim = Ave6070ScaleRate((uint32_t)((2ULL * Bitrate) / 8ULL),
+                                            S->FpsInt, S->FpsNum, S->FpsDen);
+            AvePut32(Cmd + 0x55c0u, 1u);
+            AvePut64(Cmd + 0x55c8u, AveF64(lim, 1ULL));
+            AvePut64(Cmd + 0x55d0u, AveF64(1ULL, 1ULL));
+        } else {
+            AvePut32(Cmd + 0x55c0u, S->LimitBytes ? 1u : 0u);
+            if (S->LimitBytes) {
+                AvePut64(Cmd + 0x55c8u, AveF64(S->LimitBytes, 1ULL));
+                AvePut64(Cmd + 0x55d0u, AveF64(1ULL, 1ULL));
+            }
+        }
+        AvePut32(Cmd + 0x625cu, pic.Type);
+        AvePut64(Cmd + 0x55d8u, AveF64(S->FpsNum, S->FpsDen));
+        AvePut64(Cmd + 0x6270u, AVE_PROC_TIMESCALE);
+        Cmd[0x5c88u] = (S->Frames == 0u) ? 1u : 0u;
+        AvePut32(Cmd + 0x61b4u, SlotIdx);
+        AvePut64(Cmd + 0x61b8u, sl->Coded.Iova);
+        AvePut64(Cmd + 0x61c0u, sl->Meta.Iova);
+        for (uint32_t i = 0; i < 256u; ++i)
+            AvePut64(Cmd + 0x5a8u + 8u * i, sl->Aux.Iova + (uint64_t)i * AVE_SHDR_ENTRY_BYTES);
+        AvePut32(Cmd + 0x6258u, S->Frames);
+        AvePut64(Cmd + 0x6268u, pts);
+        AvePut32(Cmd + 0x5c9cu, ForceKey ? 1u : 0u);
+    }
+}
+
 /* --------------------------------------------------------- Annex-B Assembly */
 
 static BOOLEAN
@@ -3243,6 +4810,8 @@ AveSessionFreeAllBufs(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S, _In
     AveDmaFree(Dev, &S->InputBuf, InProcessCtx);
     AveDmaFree(Dev, &S->OutputBuf, InProcessCtx);
     AveDmaFree(Dev, &S->Hdr, FALSE);
+    AveDmaFree(Dev, &S->ClientMem, FALSE);
+    AveDmaFree(Dev, &S->ParamSets, FALSE);
     for (uint32_t i = 0; i < AVE_MAX_REFS; ++i) {
         AveDmaFree(Dev, &S->RefA[i], FALSE);
         AveDmaFree(Dev, &S->RefB[i], FALSE);
@@ -3257,12 +4826,31 @@ AveSessionFreeAllBufs(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S, _In
     AveDmaFree(Dev, &S->RowA, FALSE);
     AveDmaFree(Dev, &S->RowB, FALSE);
     AveDmaFree(Dev, &S->Fixed, FALSE);
+    for (uint32_t set = 0; set < AVE_6070_NEIGHBOUR_SETS; ++set) {
+        AveDmaFree(Dev, &S->RowA6070[set], FALSE);
+        AveDmaFree(Dev, &S->RowB6070[set], FALSE);
+        AveDmaFree(Dev, &S->Fixed6070[set], FALSE);
+        AveDmaFree(Dev, &S->NeighbourFw[set], FALSE);
+    }
     for (uint32_t i = 0; i < AVE_TILE_BUFS; ++i) {
         AveDmaFree(Dev, &S->Tile[i], FALSE);
         AveDmaFree(Dev, &S->TileAux[i], FALSE);
     }
+    for (uint32_t set = 0; set < AVE_6070_ENTROPY_SETS; ++set) {
+        for (uint32_t t = 0; t < 4u; ++t) {
+            AveDmaFree(Dev, &S->Tile6070[set][t], FALSE);
+            AveDmaFree(Dev, &S->TileAux6070[set][t], FALSE);
+        }
+    }
     AveDmaFree(Dev, &S->HevcExtra[0], FALSE);
     AveDmaFree(Dev, &S->HevcExtra[1], FALSE);
+    AveDmaFree(Dev, &S->HevcTranscoded[0], FALSE);
+    AveDmaFree(Dev, &S->HevcTranscoded[1], FALSE);
+    if (S->CodecState) {
+        ExFreePoolWithTag(S->CodecState, AVE_POOL_TAG);
+        S->CodecState = NULL;
+        S->CodecStateBytes = 0;
+    }
     for (uint32_t s = 0; s < AVE_MAX_SLOTS_ALL; ++s) {
         AveDmaFree(Dev, &S->Slot[s].Coded, FALSE);
         AveDmaFree(Dev, &S->Slot[s].Meta, FALSE);
@@ -3291,11 +4879,14 @@ AveCloseSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev, _Inout_ AVE_SESSION *S, _In
 
     if (S->FwOpen && Dev->FwState == APPLE_AVE_FW_RUNNING) {
         uint32_t arg2 = AveSessionArg2(Dev, S);
+        BOOLEAN fw6070 = AveIs6070(Dev);
         for (uint32_t i = 0; i < 4u; ++i)
             (void)AveCmdSessionScalar(Dev, S, AVE_OP_COMPLETE, 0u, arg2);
         (void)AveIpcSettle(Dev, 2000u);
-        (void)AveCmdSessionScalar(Dev, S, AVE_OP_PRIORITY, AVE_SESSION_ARG0, arg2);
-        (void)AveCmdSessionScalar(Dev, S, AVE_OP_STOP, AVE_SESSION_ARG0, arg2);
+        if (!fw6070)
+            (void)AveCmdSessionScalar(Dev, S, AVE_OP_PRIORITY, AVE_SESSION_ARG0, arg2);
+        if (!fw6070 || S->Handed)
+            (void)AveCmdSessionScalar(Dev, S, AVE_OP_STOP, AVE_SESSION_ARG0, arg2);
         (void)AveIpcSettle(Dev, 2000u);
         if (Dev->FwState == APPLE_AVE_FW_RUNNING) {
             (void)AveCmdSessionScalar(Dev, S, AVE_OP_CLOSE, AVE_SESSION_ARG0, arg2);
@@ -3336,14 +4927,17 @@ AveOpenSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev,
         In->Height < 128u || In->Height > 2160u || (In->Height & 1u) != 0u)
         return STATUS_INVALID_PARAMETER;
 
+    uint32_t maxSessions = AveIs6070(Dev) ? 1u : AVE_MAX_SESSIONS;
+    if (Dev->ActiveSessions >= maxSessions)
+        return STATUS_INSUFFICIENT_RESOURCES;
     uint32_t freeIdx = AVE_MAX_SESSIONS;
-    for (uint32_t i = 0; i < AVE_MAX_SESSIONS; ++i) {
+    for (uint32_t i = 0; i < maxSessions; ++i) {
         if (!Dev->Sessions[i]) {
             freeIdx = i;
             break;
         }
     }
-    if (freeIdx >= AVE_MAX_SESSIONS)
+    if (freeIdx >= maxSessions)
         return STATUS_INSUFFICIENT_RESOURCES;
 
     /* Ensure firmware is booted and running */
@@ -3425,80 +5019,153 @@ AveOpenSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     if (s->CodedCap < AVE_CODED_MIN)
         s->CodedCap = AVE_CODED_MIN;
 
-    /* Allocate working buffers (9003.78.0 and 26B123 counted layouts) */
+    /* Allocate working buffers (9003.78.0, 26B123 counted, and 6070.11.1 layouts) */
+    BOOLEAN fw6070 = AveIs6070(Dev);
     uint32_t w = s->Width, h = s->Height;
     uint32_t w16 = AveDivUp32(w, 16u), w32 = AveDivUp32(w, 32u);
     uint32_t h32 = AveDivUp32(h, 32u), h64 = AveDivUp32(h, 64u);
-    uint32_t refA = AveAlignUp32(w, 32u) * AveAlignUp32(h + 16u, 32u);
-    uint32_t refB = (AveRoundUpPow2(w) * AveRoundUpPow2(h)) / 32u;
+    uint32_t hdrBytes = counted ? AVE_26B123_HDR_BYTES : (fw6070 ? AVE_6070_HDR_BYTES : AVE_9003_HDR_BYTES);
+    uint32_t metaBytes = counted ? AVE_26B123_META_BYTES : (fw6070 ? AVE_6070_META_BYTES : AVE_9003_META_BYTES);
     uint32_t refC = (hevc ? (256u * AveDivUp32(w, 64u) * h64)
-                          : (AveAlignUp32(w, 64u) * (AveAlignUp32(h, 16u) / 4u + 12u))) * Dev->Prof->LfsRefScale;
-    uint32_t refD = AveAlignUp32(hevc ? (64u * w32 * h32) : (128u * s->Mbs), AVE_PAGE_SIZE);
-    uint32_t tileSz = hevc ? (2304u * w32 * h64) : (AveAlignUp32(w, 16u) * AveAlignUp32(h, 64u));
-    uint32_t tileAuxSz = AveAlignUp32(h, 128u);
-    uint32_t rowASz = hevc
-        ? AveAlignUp32((0x180u * AveDivUp32(w, 64u) > AVE_PAGE_SIZE) ? (0x180u * AveDivUp32(w, 64u)) : AVE_PAGE_SIZE, AVE_PAGE_SIZE)
-        : AveAlignUp32(256u * w16, AVE_PAGE_SIZE);
-    uint32_t rowBSz = AveAlignUp32(hevc ? (768u * w32) : (1024u * w16), AVE_PAGE_SIZE);
-    uint32_t tiles = hevc ? 4u : AVE_TILE_BUFS;
-    uint32_t hdrBytes = counted ? AVE_26B123_HDR_BYTES : AVE_9003_HDR_BYTES;
-    uint32_t metaBytes = counted ? AVE_26B123_META_BYTES : AVE_9003_META_BYTES;
-
+                          : (AveAlignUp32(w, 64u) * (AveAlignUp32(h, 16u) / 4u + 12u))) * AveLfsRefScale(Dev);
     NTSTATUS st = AveDmaAlloc(Dev, &s->Hdr, hdrBytes, hdrBytes, FALSE, FALSE);
-    for (uint32_t i = 0; i < s->Refs && NT_SUCCESS(st); ++i) {
-        st = AveDmaAlloc(Dev, &s->RefA[i], refA, (uint64_t)refA * 3u / 2u, FALSE, FALSE);
+
+    if (fw6070) {
+        AVE_6070_RECON_LAYOUT recon = Ave6070ReconLayout(w, h, 8u);
+        uint32_t refB = Ave6070ColocatedSize(w, h, hevc ? 1u : 0u);
+        uint32_t refD = Ave6070LowresResultSize(w, h);
+        uint32_t rowA = Ave6070SrcNeighborInfoSize(w, h, hevc ? 1u : 0u);
+        uint32_t rowB = Ave6070SrcNeighborPixelSize(w, h, hevc ? 1u : 0u);
+        uint32_t fixedSz = Ave6070SrcNeighborDataSize(w, hevc ? 1u : 0u);
+        uint32_t nFwSz = Ave6070SrcNeighborFwSize(w, hevc ? 1u : 0u);
+        uint32_t tileSz = Ave6070EntropyChannelSize(w, h, hevc ? 1u : 0u);
+        uint32_t tiles = hevc ? 4u : AVE_6070_AVC_ENTROPY_TILES;
+
+        s->CodecStateBytes = hevc ? AVE_6070_HEVC_STATE_BYTES : AVE_6070_AVC_STATE_BYTES;
+        s->CodecState = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, s->CodecStateBytes, AVE_POOL_TAG);
+        if (!s->CodecState)
+            st = STATUS_INSUFFICIENT_RESOURCES;
+        else if (NT_SUCCESS(st))
+            st = AveInitCodecState6070(s);
+
         if (NT_SUCCESS(st))
-            st = AveDmaAlloc(Dev, &s->RefB[i], refB, (uint64_t)refB * 5u / 4u, FALSE, FALSE);
+            st = AveDmaAlloc(Dev, &s->ClientMem, AVE_6070_CLIENT_MEM_BYTES, AVE_6070_CLIENT_MEM_BYTES, FALSE, FALSE);
         if (NT_SUCCESS(st))
-            st = AveDmaAlloc(Dev, &s->RefC[i], refC, refC, FALSE, FALSE);
-        if (NT_SUCCESS(st))
-            st = AveDmaAlloc(Dev, &s->RefD[i], refD, refD, FALSE, FALSE);
-        if (counted) {
+            st = AveDmaAlloc(Dev, &s->ParamSets, AVE_6070_PARAM_SETS_BYTES, AVE_6070_PARAM_SETS_BYTES, TRUE, FALSE);
+        for (uint32_t i = 0; i < s->Refs && NT_SUCCESS(st); ++i) {
+            st = AveDmaAlloc(Dev, &s->RefA[i], recon.Bytes, recon.Bytes, FALSE, FALSE);
             if (NT_SUCCESS(st))
-                st = AveDmaAlloc(Dev, &s->RefE[i], refA / 2u, 0, FALSE, FALSE);
+                st = AveDmaAlloc(Dev, &s->RefB[i], refB, (uint64_t)refB * 5u / 4u, FALSE, FALSE);
             if (NT_SUCCESS(st))
-                st = AveDmaAlloc(Dev, &s->RefF[i], refB / 4u, 0, FALSE, FALSE);
+                st = AveDmaAlloc(Dev, &s->RefC[i], refC, refC, FALSE, FALSE);
         }
-    }
-    if (NT_SUCCESS(st))
-        st = AveDmaAlloc(Dev, &s->Mb, AveAlignUp32(82u * s->Mbs, AVE_PAGE_SIZE), 0, FALSE, FALSE);
-    if (counted && s->RcMode == APPLE_AVE_RC_CQ) {
-        for (uint32_t i = 0; i < 2u && NT_SUCCESS(st); ++i)
-            st = AveDmaAlloc(Dev, &s->MbExtra[i], AveAlignUp32(82u * s->Mbs, AVE_PAGE_SIZE), 0, FALSE, FALSE);
-    }
-    if (NT_SUCCESS(st))
-        st = AveDmaAlloc(Dev, &s->RowA, rowASz, 0, FALSE, FALSE);
-    if (NT_SUCCESS(st))
-        st = AveDmaAlloc(Dev, &s->RowB, rowBSz, 0, FALSE, FALSE);
-    if (NT_SUCCESS(st))
-        st = AveDmaAlloc(Dev, &s->Fixed, AVE_PAGE_SIZE, 0, FALSE, FALSE);
-    for (uint32_t i = 0; i < tiles && NT_SUCCESS(st); ++i) {
-        st = AveDmaAlloc(Dev, &s->Tile[i], tileSz, 0, FALSE, FALSE);
-        if (NT_SUCCESS(st))
-            st = AveDmaAlloc(Dev, &s->TileAux[i], tileAuxSz, 0, FALSE, FALSE);
-    }
-    if (hevc) {
-        for (uint32_t i = 0; i < 2u && NT_SUCCESS(st); ++i)
-            st = AveDmaAlloc(Dev, &s->HevcExtra[i], AveAlignUp32(w * h32, AVE_PAGE_SIZE), 0, FALSE, FALSE);
-    }
-    for (uint32_t sl = 0; sl < s->Slots && NT_SUCCESS(st); ++sl) {
-        st = AveDmaAlloc(Dev, &s->Slot[sl].Coded, s->CodedCap, 0, TRUE, FALSE);
-        if (NT_SUCCESS(st))
-            st = AveDmaAlloc(Dev, &s->Slot[sl].Meta, metaBytes, 0, TRUE, FALSE);
-        if (NT_SUCCESS(st)) {
-            if (counted) {
-                st = AveDmaAlloc(Dev, &s->Slot[sl].Extra, AVE_PAGE_SIZE, 0, TRUE, FALSE);
-                if (NT_SUCCESS(st) && !hevc && s->RcMode != APPLE_AVE_RC_CQ) {
-                    st = AveDmaAlloc(Dev, &s->Slot[sl].Aux, AveAlignUp32(432u * s->Mbs, AVE_PAGE_SIZE), 0, FALSE, FALSE);
-                }
-            } else {
-                uint32_t auxSz = hevc ? AVE_SHDR_BYTES : AveAlignUp32(432u * s->Mbs, AVE_PAGE_SIZE);
+        for (uint32_t i = 0; i < AVE_6070_LOWRES_RESULTS && NT_SUCCESS(st); ++i)
+            st = AveDmaAlloc(Dev, &s->RefD[i], refD, refD, FALSE, FALSE);
+        for (uint32_t set = 0; set < AVE_6070_NEIGHBOUR_SETS && NT_SUCCESS(st); ++set) {
+            st = AveDmaAlloc(Dev, &s->RowA6070[set], rowA, 0, FALSE, FALSE);
+            if (NT_SUCCESS(st))
+                st = AveDmaAlloc(Dev, &s->RowB6070[set], rowB, 0, FALSE, FALSE);
+            if (NT_SUCCESS(st))
+                st = AveDmaAlloc(Dev, &s->Fixed6070[set], fixedSz, 0, FALSE, FALSE);
+            if (NT_SUCCESS(st))
+                st = AveDmaAlloc(Dev, &s->NeighbourFw[set], nFwSz, 0, FALSE, FALSE);
+        }
+        for (uint32_t set = 0; set < AVE_6070_ENTROPY_SETS && NT_SUCCESS(st); ++set) {
+            for (uint32_t t = 0; t < tiles && NT_SUCCESS(st); ++t) {
+                st = AveDmaAlloc(Dev, &s->Tile6070[set][t], tileSz, 0, FALSE, FALSE);
+                if (NT_SUCCESS(st))
+                    st = AveDmaAlloc(Dev, &s->TileAux6070[set][t], tileSz, 0, FALSE, FALSE);
+            }
+        }
+        if (hevc) {
+            uint32_t mbSz = Ave6070MbInputSize(w, h);
+            uint32_t trSz = Ave6070TranscodedSize(s->CodedCap);
+            for (uint32_t i = 0; i < 2u && NT_SUCCESS(st); ++i) {
+                st = AveDmaAlloc(Dev, &s->HevcExtra[i], mbSz, 0, FALSE, FALSE);
+                if (NT_SUCCESS(st))
+                    st = AveDmaAlloc(Dev, &s->HevcTranscoded[i], trSz, 0, FALSE, FALSE);
+            }
+        }
+        for (uint32_t sl = 0; sl < s->Slots && NT_SUCCESS(st); ++sl) {
+            st = AveDmaAlloc(Dev, &s->Slot[sl].Coded, s->CodedCap, 0, TRUE, FALSE);
+            if (NT_SUCCESS(st))
+                st = AveDmaAlloc(Dev, &s->Slot[sl].Meta, metaBytes, 0, TRUE, FALSE);
+            if (NT_SUCCESS(st)) {
+                uint32_t auxSz = hevc ? AVE_SHDR_BYTES : AveAlignUp32(82u * s->Mbs, AVE_PAGE_SIZE);
                 st = AveDmaAlloc(Dev, &s->Slot[sl].Aux, auxSz, 0, hevc, FALSE);
             }
         }
+    } else {
+        uint32_t refA = AveAlignUp32(w, 32u) * AveAlignUp32(h + 16u, 32u);
+        uint32_t refB = (AveRoundUpPow2(w) * AveRoundUpPow2(h)) / 32u;
+        uint32_t refD = AveAlignUp32(hevc ? (64u * w32 * h32) : (128u * s->Mbs), AVE_PAGE_SIZE);
+        uint32_t tileSz = hevc ? (2304u * w32 * h64) : (AveAlignUp32(w, 16u) * AveAlignUp32(h, 64u));
+        uint32_t tileAuxSz = AveAlignUp32(h, 128u);
+        uint32_t rowASz = hevc
+            ? AveAlignUp32((0x180u * AveDivUp32(w, 64u) > AVE_PAGE_SIZE) ? (0x180u * AveDivUp32(w, 64u)) : AVE_PAGE_SIZE, AVE_PAGE_SIZE)
+            : AveAlignUp32(256u * w16, AVE_PAGE_SIZE);
+        uint32_t rowBSz = AveAlignUp32(hevc ? (768u * w32) : (1024u * w16), AVE_PAGE_SIZE);
+        uint32_t tiles = hevc ? 4u : AVE_TILE_BUFS;
+
+        for (uint32_t i = 0; i < s->Refs && NT_SUCCESS(st); ++i) {
+            st = AveDmaAlloc(Dev, &s->RefA[i], refA, (uint64_t)refA * 3u / 2u, FALSE, FALSE);
+            if (NT_SUCCESS(st))
+                st = AveDmaAlloc(Dev, &s->RefB[i], refB, (uint64_t)refB * 5u / 4u, FALSE, FALSE);
+            if (NT_SUCCESS(st))
+                st = AveDmaAlloc(Dev, &s->RefC[i], refC, refC, FALSE, FALSE);
+            if (NT_SUCCESS(st))
+                st = AveDmaAlloc(Dev, &s->RefD[i], refD, refD, FALSE, FALSE);
+            if (counted) {
+                if (NT_SUCCESS(st))
+                    st = AveDmaAlloc(Dev, &s->RefE[i], refA / 2u, 0, FALSE, FALSE);
+                if (NT_SUCCESS(st))
+                    st = AveDmaAlloc(Dev, &s->RefF[i], refB / 4u, 0, FALSE, FALSE);
+            }
+        }
+        if (NT_SUCCESS(st))
+            st = AveDmaAlloc(Dev, &s->Mb, AveAlignUp32(82u * s->Mbs, AVE_PAGE_SIZE), 0, FALSE, FALSE);
+        if (counted && s->RcMode == APPLE_AVE_RC_CQ) {
+            for (uint32_t i = 0; i < 2u && NT_SUCCESS(st); ++i)
+                st = AveDmaAlloc(Dev, &s->MbExtra[i], AveAlignUp32(82u * s->Mbs, AVE_PAGE_SIZE), 0, FALSE, FALSE);
+        }
+        if (NT_SUCCESS(st))
+            st = AveDmaAlloc(Dev, &s->RowA, rowASz, 0, FALSE, FALSE);
+        if (NT_SUCCESS(st))
+            st = AveDmaAlloc(Dev, &s->RowB, rowBSz, 0, FALSE, FALSE);
+        if (NT_SUCCESS(st))
+            st = AveDmaAlloc(Dev, &s->Fixed, AVE_PAGE_SIZE, 0, FALSE, FALSE);
+        for (uint32_t i = 0; i < tiles && NT_SUCCESS(st); ++i) {
+            st = AveDmaAlloc(Dev, &s->Tile[i], tileSz, 0, FALSE, FALSE);
+            if (NT_SUCCESS(st))
+                st = AveDmaAlloc(Dev, &s->TileAux[i], tileAuxSz, 0, FALSE, FALSE);
+        }
+        if (hevc) {
+            for (uint32_t i = 0; i < 2u && NT_SUCCESS(st); ++i)
+                st = AveDmaAlloc(Dev, &s->HevcExtra[i], AveAlignUp32(w * h32, AVE_PAGE_SIZE), 0, FALSE, FALSE);
+        }
+        for (uint32_t sl = 0; sl < s->Slots && NT_SUCCESS(st); ++sl) {
+            st = AveDmaAlloc(Dev, &s->Slot[sl].Coded, s->CodedCap, 0, TRUE, FALSE);
+            if (NT_SUCCESS(st))
+                st = AveDmaAlloc(Dev, &s->Slot[sl].Meta, metaBytes, 0, TRUE, FALSE);
+            if (NT_SUCCESS(st)) {
+                if (counted) {
+                    st = AveDmaAlloc(Dev, &s->Slot[sl].Extra, AVE_PAGE_SIZE, 0, TRUE, FALSE);
+                    if (NT_SUCCESS(st) && !hevc && s->RcMode != APPLE_AVE_RC_CQ) {
+                        st = AveDmaAlloc(Dev, &s->Slot[sl].Aux, AveAlignUp32(432u * s->Mbs, AVE_PAGE_SIZE), 0, FALSE, FALSE);
+                    }
+                } else {
+                    uint32_t auxSz = hevc ? AVE_SHDR_BYTES : AveAlignUp32(432u * s->Mbs, AVE_PAGE_SIZE);
+                    st = AveDmaAlloc(Dev, &s->Slot[sl].Aux, auxSz, 0, hevc, FALSE);
+                }
+            }
+        }
     }
-    if (NT_SUCCESS(st))
-        st = AveDmaAlloc(Dev, &s->InputBuf, s->InputSize, 0, TRUE, TRUE);
+    if (NT_SUCCESS(st)) {
+        uint64_t inMin = fw6070
+            ? AveAlignUp64((uint64_t)s->Stride * s->CodedH * 3u / 2u, AVE_PAGE_SIZE)
+            : 0ULL;
+        st = AveDmaAlloc(Dev, &s->InputBuf, s->InputSize, inMin, TRUE, TRUE);
+    }
     if (NT_SUCCESS(st)) {
         uint32_t outCap = AveAlignUp32(s->CodedCap + AVE_PAGE_SIZE, AVE_PAGE_SIZE);
         st = AveDmaAlloc(Dev, &s->OutputBuf, outCap, 0, TRUE, TRUE);
@@ -3518,19 +5185,25 @@ AveOpenSessionLocked(_Inout_ AVE_DEVICE_STATE *Dev,
 
     st = AveCmdSessionScalar(Dev, s, AVE_OP_OPEN, AVE_SESSION_ARG0, AveSessionSetupArg2(Dev, s));
     if (NT_SUCCESS(st)) {
-        s->FwOpen = TRUE;
+        if (!fw6070)
+            s->FwOpen = TRUE;
         st = AveIpcSettle(Dev, 5000u);
+        if (fw6070 && NT_SUCCESS(st))
+            s->FwOpen = TRUE;
     }
     if (NT_SUCCESS(st)) {
         uint32_t startLen = counted
             ? (hevc ? AVE_26B123_HEVC_START_BYTES : AVE_26B123_H264_START_BYTES)
-            : (hevc ? AVE_9003_HEVC_START_BYTES : AVE_9003_H264_START_BYTES);
+            : (fw6070 ? (hevc ? AVE_6070_HEVC_START_BYTES : AVE_6070_H264_START_BYTES)
+                      : (hevc ? AVE_9003_HEVC_START_BYTES : AVE_9003_H264_START_BYTES));
         uint8_t *cmd = AveIpcGetCmd(Dev, AVE_BUF_CMD, startLen);
         if (!cmd) {
             st = STATUS_DEVICE_BUSY;
         } else {
             if (counted)
                 AveBuildStart26B123(Dev, s, cmd, startLen);
+            else if (fw6070)
+                AveBuildStart6070(Dev, s, cmd, startLen);
             else
                 AveBuildStart9003(Dev, s, cmd, startLen);
             s->Handed = TRUE;
@@ -3587,6 +5260,7 @@ AveEncodeFrameLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     }
 
     BOOLEAN counted = AveIsCounted(Dev);
+    BOOLEAN fw6070 = AveIs6070(Dev);
     AVE_DMA_BUF *shdrBuf = (counted && sl->Extra.Cpu) ? &sl->Extra : &sl->Aux;
 
     /* Clear metadata and HEVC first slice header entry */
@@ -3596,7 +5270,8 @@ AveEncodeFrameLocked(_Inout_ AVE_DEVICE_STATE *Dev,
 
     uint32_t procLen = counted
         ? (hevc ? AVE_26B123_HEVC_PROC_BYTES : AVE_26B123_H264_PROC_BYTES)
-        : (hevc ? AVE_9003_HEVC_PROC_BYTES : AVE_9003_H264_PROC_BYTES);
+        : (fw6070 ? (hevc ? AVE_6070_HEVC_PROC_BYTES : AVE_6070_H264_PROC_BYTES)
+                  : (hevc ? AVE_9003_HEVC_PROC_BYTES : AVE_9003_H264_PROC_BYTES));
     uint8_t *cmd = AveIpcGetCmd(Dev, procBuf, procLen);
     if (!cmd) {
         Dev->EncodeErrors++;
@@ -3609,6 +5284,8 @@ AveEncodeFrameLocked(_Inout_ AVE_DEVICE_STATE *Dev,
     BOOLEAN forceKey = (In->Flags & APPLE_AVE_ENC_FORCE_KEY) != 0u;
     if (counted)
         AveBuildProcess26B123(Dev, S, cmd, procLen, slotIdx);
+    else if (fw6070)
+        AveBuildProcess6070(Dev, S, cmd, procLen, slotIdx, S->Bitrate, forceKey);
     else
         AveBuildProcess9003(Dev, S, cmd, procLen, slotIdx, S->Bitrate, forceKey);
 
@@ -3655,17 +5332,57 @@ AveEncodeFrameLocked(_Inout_ AVE_DEVICE_STATE *Dev,
         return STATUS_SUCCESS;
     }
 
-    /* Assemble Annex-B output: [meta SPS/PPS/VPS] + [HEVC aux slice hdr] + [coded] */
+    /* Assemble Annex-B output: [SPS/PPS/VPS] + [HEVC aux slice hdr] + [coded] */
     uint8_t *dst = S->OutputBuf.Cpu;
     size_t room = (size_t)S->OutputBuf.Size;
     const uint8_t *meta = sl->Meta.Cpu;
-    uint32_t codedBytes = AveGet32(meta + 0x120u);
-    uint32_t shdrBytes = hevc ? AveGet32(meta + 0x128u) : 0u;
+    uint32_t codedBytes = 0u;
+    uint32_t shdrBytes = 0u;
     size_t psBytes = 0;
 
-    int32_t psOff = AveFindMetaParams(meta, (size_t)sl->Meta.Size, hevc);
-    if (psOff >= 0) {
-        psBytes = AveCopyAnnexB(dst, room, meta + psOff, (size_t)sl->Meta.Size - (size_t)psOff, 16u);
+    if (fw6070) {
+        uint32_t rawCoded = AveGet32(meta + 0x180u);
+        uint32_t trim = meta[0x38cu];
+        if (trim > rawCoded) {
+            Dev->EncodeErrors++;
+            Out->Status = (uint32_t)STATUS_DATA_ERROR;
+            return STATUS_SUCCESS;
+        }
+        codedBytes = rawCoded - trim;
+        uint32_t psBits = AveGet32(meta + 0x98u);
+        psBytes = ((size_t)psBits + 7u) / 8u;
+        shdrBytes = hevc ? AveGet32(meta + 0x398u) : 0u;
+        if (psBytes > 0u) {
+            if (psBytes > S->ParamSets.Size || psBytes > room ||
+                !AveStartsAnnexB(S->ParamSets.Cpu, psBytes)) {
+                Dev->EncodeErrors++;
+                Out->Status = (uint32_t)STATUS_DATA_ERROR;
+                return STATUS_SUCCESS;
+            }
+            RtlCopyMemory(dst, S->ParamSets.Cpu, psBytes);
+            if (psBytes <= sizeof(S->ParamSetsCache)) {
+                RtlCopyMemory(S->ParamSetsCache, dst, psBytes);
+                S->ParamSetsCacheLen = psBytes;
+            }
+        } else if (S->ParamSetsCacheLen > 0u && codedBytes > 0u && codedBytes <= S->CodedCap) {
+            BOOLEAN ck = FALSE, cp = FALSE, cf = FALSE;
+            if (hevc && shdrBytes > 0u && shdrBytes <= AVE_SHDR_ENTRY_BYTES && shdrBuf->Cpu)
+                AveScanNals(shdrBuf->Cpu, shdrBytes, TRUE, &ck, &cp, &cf);
+            AveScanNals(sl->Coded.Cpu, codedBytes, hevc, &ck, &cp, &cf);
+            if (ck && !cp && S->ParamSetsCacheLen <= room &&
+                shdrBytes <= AVE_SHDR_ENTRY_BYTES &&
+                shdrBytes + codedBytes <= room - S->ParamSetsCacheLen) {
+                RtlCopyMemory(dst, S->ParamSetsCache, S->ParamSetsCacheLen);
+                psBytes = S->ParamSetsCacheLen;
+            }
+        }
+    } else {
+        codedBytes = AveGet32(meta + 0x120u);
+        shdrBytes = hevc ? AveGet32(meta + 0x128u) : 0u;
+        int32_t psOff = AveFindMetaParams(meta, (size_t)sl->Meta.Size, hevc);
+        if (psOff >= 0) {
+            psBytes = AveCopyAnnexB(dst, room, meta + psOff, (size_t)sl->Meta.Size - (size_t)psOff, 16u);
+        }
     }
 
     if (codedBytes == 0u || codedBytes > S->CodedCap ||
@@ -3914,6 +5631,22 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             out->ColdBoots = eng->ColdBoots;
             out->ActiveSessions = eng->ActiveSessions;
             AveCaptureFwLogTail(eng, out->FwLogTail);
+            if (out->FwLogTail[0] == '\0' && eng->TermLogTail[0] != '\0') {
+                size_t k = 0;
+                while (k + 1u < sizeof(out->FwLogTail) && eng->TermLogTail[k] != '\0') {
+                    out->FwLogTail[k] = eng->TermLogTail[k];
+                    k++;
+                }
+                out->FwLogTail[k] = '\0';
+            }
+            if (out->FwLogTail[0] == '\0' && eng->ProbeDiag[0] != '\0') {
+                size_t k = 0;
+                while (k + 1u < sizeof(out->FwLogTail) && eng->ProbeDiag[k] != '\0') {
+                    out->FwLogTail[k] = eng->ProbeDiag[k];
+                    k++;
+                }
+                out->FwLogTail[k] = '\0';
+            }
             if (eng->LastReplyStatus != 0u) {
                 static const char kHex[] = "0123456789abcdef";
                 char tag[48];
@@ -4035,6 +5768,11 @@ AveDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             ExAcquireFastMutex(&eng->HwLock);
             if (eng->ActiveSessions != 0u) {
                 status = STATUS_DEVICE_BUSY;
+            } else if (eng->Prof->UseT6000Dart &&
+                       (eng->LayoutId == APPLE_AVE_LAYOUT_UNKNOWN || !eng->DapfAuditOk)) {
+                status = (eng->LayoutId == APPLE_AVE_LAYOUT_UNKNOWN)
+                    ? STATUS_REVISION_MISMATCH
+                    : STATUS_ACCESS_DENIED;
             } else {
                 AveFwColdResetLocked(eng);
                 status = AveFwBootWithFallbackLocked(eng, devId, devType);
@@ -4067,6 +5805,7 @@ AveCleanupHardware(_Inout_ AVE_DEVICE_STATE *Dev)
     AveDmaFree(Dev, &Dev->Log, FALSE);
     AveDmaFree(Dev, &Dev->BootCfg, FALSE);
     AveDmaFree(Dev, &Dev->Ipc, FALSE);
+    AveUnmapExtra0Locked(Dev);
     AveDartTeardown(Dev);
     if (Dev->DataPristine) {
         ExFreePoolWithTag(Dev->DataPristine, AVE_POOL_TAG);
@@ -4075,10 +5814,12 @@ AveCleanupHardware(_Inout_ AVE_DEVICE_STATE *Dev)
     if (p) {
         if (Dev->Coproc) { MmUnmapIoSpace(Dev->Coproc, p->CoprocSize); Dev->Coproc = NULL; }
         if (Dev->Mbox) { MmUnmapIoSpace(Dev->Mbox, p->MboxSize); Dev->Mbox = NULL; }
+        if (Dev->Dapf) { MmUnmapIoSpace(Dev->Dapf, p->DapfSize); Dev->Dapf = NULL; }
         if (Dev->Dart1) { MmUnmapIoSpace(Dev->Dart1, p->DartSize); Dev->Dart1 = NULL; }
         if (Dev->Dart0) { MmUnmapIoSpace(Dev->Dart0, p->DartSize); Dev->Dart0 = NULL; }
         if (Dev->PmgrSub) { MmUnmapIoSpace(Dev->PmgrSub, 0x4000u); Dev->PmgrSub = NULL; }
         if (Dev->Pmgr0) { MmUnmapIoSpace(Dev->Pmgr0, 0x4000u); Dev->Pmgr0 = NULL; }
+        if (Dev->FabricPmgr) { MmUnmapIoSpace(Dev->FabricPmgr, p->FabricPmgrSize); Dev->FabricPmgr = NULL; }
         if (Dev->Pmgr) { MmUnmapIoSpace(Dev->Pmgr, p->PmgrSize); Dev->Pmgr = NULL; }
     }
 }
@@ -4141,7 +5882,8 @@ AveSnapshotPreloadedFw(_Inout_ AVE_DEVICE_STATE *Dev)
         crcFromHandoff = TRUE;
     } else {
         AVE_ADT_SEG_INFO seg;
-        if (AveLookupAdtSegments(Dev->Prof->SocId, Dev->Prof->AdtNodeName, &seg)) {
+        if (AveLookupAdtSegments(Dev->Prof->SocId, Dev->Prof->AdtNodeName,
+                                 Dev->Prof->AdtAltNodeName, &seg)) {
             Dev->TextPhys = seg.TextPhys;
             Dev->TextSize = seg.TextSize;
             Dev->DataPhys = seg.DataPhys;
@@ -4162,14 +5904,47 @@ AveSnapshotPreloadedFw(_Inout_ AVE_DEVICE_STATE *Dev)
         PVOID tva = MmMapIoSpace(pa, Dev->TextSize, MmCached);
         if (!tva)
             return STATUS_INSUFFICIENT_RESOURCES;
-        Dev->TextCrc32 = AveCrc32((const uint8_t *)tva, Dev->TextSize);
+        const uint8_t *tb = (const uint8_t *)tva;
+        Dev->TextCrc32 = AveCrc32(tb, Dev->TextSize);
+        Dev->RawTextCrc32 = Dev->TextCrc32;
+        if (Dev->Prof->TextLinkCellOff != 0u &&
+            Dev->TextSize >= Dev->Prof->TextLinkCellOff + 8u) {
+            Dev->DataAlias = AveGet64(tb + Dev->Prof->TextLinkCellOff);
+            uint8_t *copy = (uint8_t *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, Dev->TextSize, AVE_POOL_TAG);
+            if (copy) {
+                RtlCopyMemory(copy, tb, Dev->TextSize);
+                RtlZeroMemory(copy + Dev->Prof->TextLinkCellOff, 8u);
+                Dev->MaskedTextCrc32 = AveCrc32(copy, Dev->TextSize);
+                if (Dev->Prof->TextBootWordOff != 0u &&
+                    Dev->TextSize >= Dev->Prof->TextBootWordOff + 4u) {
+                    RtlZeroMemory(copy + Dev->Prof->TextBootWordOff, 4u);
+                }
+                Dev->MaskedBootTextCrc32 = AveCrc32(copy, Dev->TextSize);
+                ExFreePoolWithTag(copy, AVE_POOL_TAG);
+            }
+        }
         MmUnmapIoSpace(tva, Dev->TextSize);
     }
 
-    if (Dev->TextCrc32 == AVE_FW_TEXT_CRC_T6031_26B123 ||
-        Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8122_26B123 ||
-        Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8132_26B123 ||
-        Dev->Prof->SocId == 0x8152u) {
+    if (Dev->Prof->UseT6000Dart) {
+        BOOLEAN crc6070 = (Dev->RawTextCrc32 == AVE_FW_TEXT_CRC_T6000_6070 ||
+                           Dev->MaskedTextCrc32 == AVE_FW_TEXT_CRC_T6000_6070 ||
+                           Dev->MaskedBootTextCrc32 == AVE_FW_TEXT_CRC_T6000_6070);
+        BOOLEAN crc26b = (Dev->RawTextCrc32 == AVE_FW_TEXT_CRC_T6000_26B123 ||
+                          Dev->MaskedTextCrc32 == AVE_FW_TEXT_CRC_T6000_26B123 ||
+                          Dev->MaskedBootTextCrc32 == AVE_FW_TEXT_CRC_T6000_26B123);
+        if (Dev->TextSize == 0xd0000u && Dev->DataSize == 0x128000u && crc6070) {
+            Dev->LayoutId = APPLE_AVE_LAYOUT_6070_11_1;
+        } else if (Dev->TextSize == 0x11c000u && Dev->DataSize == 0x128000u && crc26b) {
+            Dev->LayoutId = APPLE_AVE_LAYOUT_26B123;
+        } else {
+            Dev->LayoutId = APPLE_AVE_LAYOUT_UNKNOWN;
+        }
+    } else if (Dev->TextCrc32 == AVE_FW_TEXT_CRC_T6031_26B123 ||
+               Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8122_26B123 ||
+               Dev->TextCrc32 == AVE_FW_TEXT_CRC_T8132_26B123 ||
+               Dev->Prof->SocId == 0x8152u) {
         Dev->LayoutId = APPLE_AVE_LAYOUT_26B123;
     } else if ((Dev->Prof->SocId == 0x6030u || Dev->Prof->SocId == 0x6031u) &&
                (Dev->TextSize == 0x154000u || Dev->TextSize == 0x134000u)) {
@@ -4210,6 +5985,10 @@ AveInitHardware(_Inout_ AVE_DEVICE_STATE *Dev)
 
     pa.QuadPart = (LONGLONG)p->PmgrBase;
     Dev->Pmgr = (PUCHAR)MmMapIoSpace(pa, p->PmgrSize, MmNonCached);
+    if (p->FabricPmgrBase != 0ULL && p->FabricPmgrSize != 0u) {
+        pa.QuadPart = (LONGLONG)p->FabricPmgrBase;
+        Dev->FabricPmgr = (PUCHAR)MmMapIoSpace(pa, p->FabricPmgrSize, MmNonCached);
+    }
     if (p->UsePmgr2Psd) {
         pa.QuadPart = (LONGLONG)0x300700000ULL;
         Dev->Pmgr0 = (PUCHAR)MmMapIoSpace(pa, 0x4000u, MmNonCached);
@@ -4224,12 +6003,18 @@ AveInitHardware(_Inout_ AVE_DEVICE_STATE *Dev)
     } else {
         Dev->Dart1 = NULL;
     }
+    if (p->DapfBase != 0ULL && p->DapfSize != 0u) {
+        pa.QuadPart = (LONGLONG)p->DapfBase;
+        Dev->Dapf = (PUCHAR)MmMapIoSpace(pa, p->DapfSize, MmNonCached);
+    }
     pa.QuadPart = (LONGLONG)p->MboxBase;
     Dev->Mbox = (PUCHAR)MmMapIoSpace(pa, p->MboxSize, MmNonCached);
     pa.QuadPart = (LONGLONG)p->CoprocBase;
     Dev->Coproc = (PUCHAR)MmMapIoSpace(pa, p->CoprocSize, MmNonCached);
 
-    if (!Dev->Pmgr || !Dev->Dart0 || (p->Dart1Base != 0ULL && !Dev->Dart1) ||
+    if (!Dev->Pmgr || (p->FabricPmgrBase != 0ULL && !Dev->FabricPmgr) ||
+        !Dev->Dart0 || (p->Dart1Base != 0ULL && !Dev->Dart1) ||
+        (p->DapfBase != 0ULL && !Dev->Dapf) ||
         !Dev->Mbox || !Dev->Coproc) {
         Dev->LastError = (uint32_t)STATUS_INSUFFICIENT_RESOURCES;
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -4239,6 +6024,22 @@ AveInitHardware(_Inout_ AVE_DEVICE_STATE *Dev)
     if (!NT_SUCCESS(st)) {
         Dev->LastError = (uint32_t)st;
         return st;
+    }
+
+    if (p->UseT6000Dart) {
+        Dev->Vcbar = AveRead64(Dev->Coproc, p->Regs->Vcbar);
+        if (Dev->LayoutId == APPLE_AVE_LAYOUT_UNKNOWN) {
+            (void)AveT6000AuditDapfOnly(Dev);
+            AveFormatT6000ProbeDiag(Dev);
+            Dev->LastError = (uint32_t)STATUS_REVISION_MISMATCH;
+            return STATUS_REVISION_MISMATCH;
+        }
+        (void)AveT6000ProgramAndAuditDapf(Dev);
+        AveFormatT6000ProbeDiag(Dev);
+        if (!Dev->DapfAuditOk) {
+            Dev->LastError = (uint32_t)STATUS_ACCESS_DENIED;
+            return STATUS_ACCESS_DENIED;
+        }
     }
 
     st = AveDartInit(Dev);
@@ -4354,14 +6155,16 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     for (uint32_t i = 0; i < numProfiles; ++i) {
         const AVE_ENGINE_PROFILE *prof = (g_AveMgr.SocId == 0x8152u)
             ? &g_AveProfT8152
-            : ((g_AveMgr.SocId == 0x6030u)
-                ? &g_AveProfT6030
-                : ((g_AveMgr.SocId == 0x6031u) ? &g_AveProfT6031[i] : &g_AveProfT8142));
+            : ((g_AveMgr.SocId == 0x6000u)
+                ? &g_AveProfT6000
+                : ((g_AveMgr.SocId == 0x6030u)
+                    ? &g_AveProfT6030
+                    : ((g_AveMgr.SocId == 0x6031u) ? &g_AveProfT6031[i] : &g_AveProfT8142)));
 
         /* On T6031, skip ave1 cleanly if iBoot did not preload it. */
         if (i > 0u) {
             AVE_ADT_SEG_INFO probe;
-            if (!AveLookupAdtSegments(prof->SocId, prof->AdtNodeName, &probe))
+            if (!AveLookupAdtSegments(prof->SocId, prof->AdtNodeName, prof->AdtAltNodeName, &probe))
                 continue;
         }
 

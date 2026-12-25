@@ -146,6 +146,68 @@ static void verify_magsafe_hpm5_discovery(void)
     puts("ADT MagSafe 3 hpm5 discovery: 4/4 cases passed");
 }
 
+static void put_u64_le(uint8_t *dst, uint64_t v)
+{
+    for (unsigned i = 0; i < 8u; ++i)
+        dst[i] = (uint8_t)(v >> (i * 8u));
+}
+
+static void put_u32_le(uint8_t *dst, uint32_t v)
+{
+    for (unsigned i = 0; i < 4u; ++i)
+        dst[i] = (uint8_t)(v >> (i * 8u));
+}
+
+static void verify_ave_dapf_discovery(void)
+{
+    struct tree t = {0};
+    uint8_t segs[64] = {0};
+    put_u64_le(segs + 0, 0x100000000ULL);  /* TEXT phys */
+    put_u64_le(segs + 8, 0x0ULL);          /* TEXT iova */
+    put_u32_le(segs + 24, 0x11c000u);      /* TEXT size */
+    put_u64_le(segs + 32, 0x100200000ULL); /* DATA phys */
+    put_u64_le(segs + 40, 0x11c000ULL);    /* DATA iova */
+    put_u32_le(segs + 56, 0x128000u);      /* DATA size */
+
+    uint8_t dapf[48] = {0};
+    /* Entry 0: 24-byte T8020 DAPF record */
+    put_u64_le(dapf + 0, 0x100000000ULL);
+    put_u64_le(dapf + 8, 0x10011BFFFULL);
+    dapf[17] = 0x01u; /* r0_hi -> 0x10 */
+    dapf[18] = 0x01u; /* r0_lo -> 0x01 => r0=0x11 */
+    put_u32_le(dapf + 20, 0x1u); /* r4 */
+    /* Entry 1 */
+    put_u64_le(dapf + 24, 0x100200000ULL);
+    put_u64_le(dapf + 32, 0x100327FFFULL);
+    dapf[24 + 17] = 0x01u;
+    dapf[24 + 18] = 0x03u; /* r0=0x13 */
+    put_u32_le(dapf + 24 + 20, 0x2u);
+
+    node(&t, 1, 2);
+    prop(&t, "name", "device-tree", sizeof("device-tree"));
+    chosen_node(&t, 0x6000u);
+    node(&t, 1, 2);
+    prop(&t, "name", "arm-io", sizeof("arm-io"));
+    node(&t, 2, 0);
+    prop(&t, "name", "ave0", sizeof("ave0"));
+    prop(&t, "segment-ranges", segs, sizeof(segs));
+    node(&t, 2, 0);
+    prop(&t, "name", "dart-ave0", sizeof("dart-ave0"));
+    prop(&t, "filter-data-instance-0", dapf, sizeof(dapf));
+
+    APPLE_ADT_INFO info;
+    assert(AppleAdtParseBuffer(t.bytes, t.length, 0x5300000000ULL, &info) == 1);
+    assert(info.AveFound == 1u);
+    assert(info.AveText.Phys == 0x100000000ULL && info.AveText.Size == 0x11c000u);
+    assert(info.AveData.Phys == 0x100200000ULL && info.AveData.Size == 0x128000u);
+    assert(info.AveDapfCount == 2u);
+    assert(info.AveDapf[0].Start == 0x100000000ULL && info.AveDapf[0].End == 0x10011BFFFULL);
+    assert(info.AveDapf[0].R0 == 0x11u && info.AveDapf[0].R4 == 0x1u && info.AveDapf[0].R20 == 0u);
+    assert(info.AveDapf[1].Start == 0x100200000ULL && info.AveDapf[1].End == 0x100327FFFULL);
+    assert(info.AveDapf[1].R0 == 0x13u && info.AveDapf[1].R4 == 0x2u && info.AveDapf[1].R20 == 0u);
+    puts("ADT ave0 segment-ranges + dart-ave0 T8020 DAPF: passed");
+}
+
 int main(void)
 {
     static const char list[] = "other\0arm-io,t8112";
@@ -170,4 +232,5 @@ int main(void)
     assert(AppleAdtMapBytesForChip(0x6050u) == APPLE_ADT_MAP_BYTES_T6050);
     puts("ADT map size selection: 5/5 cases passed");
     verify_magsafe_hpm5_discovery();
+    verify_ave_dapf_discovery();
 }

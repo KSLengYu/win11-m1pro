@@ -78,6 +78,9 @@ typedef struct _APPLE_ADT_INFO {
     uint32_t IspDapfCount;
     APPLE_ADT_DAPF_RANGE IspDapf[APPLE_ADT_MAX_DAPF_RANGES];
 
+    uint32_t AveDapfCount;
+    APPLE_ADT_DAPF_RANGE AveDapf[APPLE_ADT_MAX_DAPF_RANGES];
+
     uint32_t BtMacValid;
     uint8_t BtMac[6];
     uint8_t WifiMacValid;
@@ -651,6 +654,9 @@ AppleAdtInfoCallback(
     int isDartIsp = (inArmIo && depth == 2u &&
                      (AppleAdtStrEq(nodeName, nodeNameLen, "dart-isp") ||
                       AppleAdtStrEq(nodeName, nodeNameLen, "dart-isp0")));
+    int isDartAve = (inArmIo && depth == 2u &&
+                     (AppleAdtStrEq(nodeName, nodeNameLen, "dart-ave") ||
+                      AppleAdtStrEq(nodeName, nodeNameLen, "dart-ave0")));
 
     if (depth == 0u && AppleAdtStrEq(pName, 32u, "target-type") && pSize > 0u &&
         info->TargetType[0] == '\0') {
@@ -714,6 +720,12 @@ AppleAdtInfoCallback(
     } else if (isDartIsp && AppleAdtStrEq(pName, 32u, "filter-data-instance-0") &&
                info->IspDapfCount == 0u) {
         AppleAdtParseDapfT8020(val, pSize, &info->IspDapfCount, info->IspDapf);
+    }
+    if (isDartAve && AppleAdtStrEq(pName, 32u, "dapf-instance-0")) {
+        AppleAdtParseDapf(val, pSize, &info->AveDapfCount, info->AveDapf);
+    } else if (isDartAve && AppleAdtStrEq(pName, 32u, "filter-data-instance-0") &&
+               info->AveDapfCount == 0u) {
+        AppleAdtParseDapfT8020(val, pSize, &info->AveDapfCount, info->AveDapf);
     }
     return 1;
 }

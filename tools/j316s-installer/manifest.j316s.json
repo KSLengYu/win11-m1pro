@@ -222,6 +222,20 @@
     "C:\\Windows\\System32\\drivers\\aurora-firmware\\apple\\isp_1921_01XX.dat",
     "C:\\Windows\\System32\\drivers\\aurora-firmware\\apple\\aop-als-cal.bin"
   ],
+  "non_pnp_kernel_services": [
+    "AppleAvd",
+    "AppleAve"
+  ],
+  "mft_dlls": [
+    {
+      "name": "AuroraVideoEncMft.dll",
+      "path": "C:\\Program Files\\Aurora\\AuroraVideoEncMft.dll",
+      "clsids": [
+        "{A5E81420-4832-4634-8001-4155524F5241}",
+        "{A5E81420-4845-5643-8002-4155524F5241}"
+      ]
+    }
+  ],
   "optional_tools": [
     "SpeakerGuardJ316s",
     "NotchGuard",
@@ -235,6 +249,13 @@
     "aop-sensors-ctl.exe",
     "usb4-status.exe",
     "aurora-bless.exe",
-    "aurora-auto-light.exe"
+    "aurora-auto-light.exe",
+    "avd-test.exe",
+    "ave-test.exe",
+    "mft-probe.exe",
+    "mft-encode-test.exe",
+    "mft-camera-mp4-test.exe",
+    "AuroraVideoEncMft.dll",
+    "obs-aurora-ave.dll"
   ]
 }

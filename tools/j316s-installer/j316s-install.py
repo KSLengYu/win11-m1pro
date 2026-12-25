@@ -470,6 +470,9 @@ def render_postboot_ps1(manifest: Dict[str, Any]) -> str:
         "    Write-Host '=== Install Aurora Tools to C:\\Program Files\\Aurora ==='",
         "    $toolNames = @(",
         "        'speakerguardd-j316s.exe', 'mic-dsp-ctl.exe', 'aurora-bless.exe',",
+        "        'aurora-auto-light.exe', 'avd-test.exe', 'ave-test.exe',",
+        "        'mft-probe.exe', 'mft-encode-test.exe', 'mft-camera-mp4-test.exe',",
+        "        'AuroraVideoEncMft.dll', 'obs-aurora-ave.dll',",
         "        'smc-fan-ctl.exe', 'isp-capture.exe', 'ane-test.exe',",
         "        'aop-sensors-ctl.exe', 'usb4-status.exe', 'j316s-brightness-ctl.ps1',",
         "        'NotchGuard.cs', 'NotchGuard.exe', 'fix-fonts.ps1', 'fix-notch-and-power.ps1'",
@@ -565,6 +568,39 @@ def render_postboot_ps1(manifest: Dict[str, Any]) -> str:
         "        }",
         "    } else {",
         "        Write-Warning 'speakerguardd-j316s.exe not found; speakers remain fail-closed.'",
+        "    }",
+        "",
+        "    Write-Host '=== Non-PnP Kernel Services (AppleAvd / AppleAve) ==='",
+        "    $kSvcNames = @(" + ", ".join(f"'{s}'" for s in manifest.get("non_pnp_kernel_services", [])) + ")",
+        "    foreach ($ks in $kSvcNames) {",
+        "        $sysFile = Get-ChildItem -LiteralPath $DriverRoot -Filter \"$ks.sys\" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1",
+        "        if ($sysFile) {",
+        "            $dstSys = Join-Path 'C:\\Windows\\System32\\drivers' \"$ks.sys\"",
+        "            Copy-Item -LiteralPath $sysFile.FullName -Destination $dstSys -Force",
+        "            if (-not (Get-Service -Name $ks -ErrorAction SilentlyContinue)) {",
+        "                & sc.exe create $ks type= kernel start= auto binPath= \"System32\\drivers\\$ks.sys\" | Out-Null",
+        "            } else {",
+        "                & sc.exe config $ks type= kernel start= auto binPath= \"System32\\drivers\\$ks.sys\" | Out-Null",
+        "            }",
+        "            & sc.exe start $ks | Out-Null",
+        "        }",
+        "    }",
+        "",
+        "    Write-Host '=== Register Media Foundation MFT DLLs ==='",
+        "    $mftPaths = @(" + ", ".join(f"'{m['path']}'" for m in manifest.get("mft_dlls", [])) + ")",
+        "    foreach ($mp in $mftPaths) {",
+        "        if (Test-Path -LiteralPath $mp) {",
+        "            & regsvr32.exe /s \"$mp\" | Out-Null",
+        "        }",
+        "    }",
+        "",
+        "    Write-Host '=== AuroraAutoLight Service ==='",
+        "    $alExe = Join-Path $ToolsDir 'aurora-auto-light.exe'",
+        "    if (Test-Path -LiteralPath $alExe) {",
+        "        if (-not (Get-Service -Name 'AuroraAutoLight' -ErrorAction SilentlyContinue)) {",
+        "            & sc.exe create AuroraAutoLight binPath= \"\\\"$alExe\\\" --service\" start= auto DisplayName= \"Aurora Auto Light\" | Out-Null",
+        "        }",
+        "        Start-Service -Name 'AuroraAutoLight' -ErrorAction SilentlyContinue",
         "    }",
         "",
         "    Write-Host '=== Configure Mic APO Mode (balanced) ==='",
@@ -721,6 +757,27 @@ def audit_windows_snapshot(snapshot: Dict[str, Any], manifest: Dict[str, Any]) -
         if not cal_map_ci.get(cf.lower(), False):
             notes.append(f"Optional calibration file absent: {cf}")
 
+    ksvcs_raw = snapshot.get("kernel_services", {})
+    ksvcs_ci = {k.lower(): v for k, v in ksvcs_raw.items()}
+    for svc in manifest.get("non_pnp_kernel_services", []):
+        info = ksvcs_ci.get(svc.lower())
+        if not info or not info.get("exists"):
+            errors.append(f"Expected non-PnP kernel service not found on target: {svc}")
+        elif str(info.get("status", "")).lower() != "running":
+            errors.append(f"Non-PnP kernel service {svc} status={info.get('status')!r} (want Running)")
+
+    mfts_raw = snapshot.get("mft_dlls", {})
+    mfts_ci = {k.lower(): v for k, v in mfts_raw.items()}
+    for mft in manifest.get("mft_dlls", []):
+        name = mft["name"]
+        info = mfts_ci.get(name.lower())
+        if not info:
+            errors.append(f"Expected MFT DLL status missing from snapshot: {name}")
+        elif not info.get("exists"):
+            errors.append(f"Expected MFT DLL not found on target: {mft['path']}")
+        elif not info.get("registered"):
+            errors.append(f"Expected MFT DLL CLSIDs not registered: {name}")
+
     if snapshot.get("mesa_state_exists") is False:
         warnings.append("C:\\Windows\\ServiceState\\AppleMesaBio is absent")
 
@@ -734,6 +791,13 @@ def fetch_windows_snapshot_ssh(target: str, manifest: Dict[str, Any]) -> Dict[st
         n = reg["name"].replace("'", "''")
         reg_pairs.append(f"@{{ key='{p}\\{n}'; path='{p}'; name='{n}' }}")
     cal_items = [f"'{cf.replace(chr(39), chr(39)*2)}'" for cf in manifest.get("optional_calibration_files", [])]
+    ksvc_items = [f"'{s.replace(chr(39), chr(39)*2)}'" for s in manifest.get("non_pnp_kernel_services", [])]
+    mft_specs = []
+    for m in manifest.get("mft_dlls", []):
+        mn = m["name"].replace("'", "''")
+        mp = m["path"].replace("'", "''")
+        clsid_list = ", ".join(f"'{c.replace(chr(39), chr(39)*2)}'" for c in m.get("clsids", []))
+        mft_specs.append(f"@{{ name='{mn}'; path='{mp}'; clsids=@({clsid_list}) }}")
 
     ps = (
         "$ProgressPreference='SilentlyContinue'; "
@@ -761,12 +825,28 @@ def fetch_windows_snapshot_ssh(target: str, manifest: Dict[str, Any]) -> Dict[st
         "}; "
         "$cals = @{}; "
         f"foreach ($cf in @({', '.join(cal_items)})) {{ $cals[$cf] = [bool](Test-Path -LiteralPath $cf) }}; "
-        "$out = @{ testsigning=[bool]$ts; non_ok_devices=$bad; drivers=$drvs; registry=$regs; calibration_files=$cals; mesa_state_exists=[bool](Test-Path -LiteralPath 'C:\\Windows\\ServiceState\\AppleMesaBio') }; "
+        "$ksvcs = @{}; "
+        f"foreach ($ks in @({', '.join(ksvc_items)})) {{ "
+        "  $s = Get-Service -Name $ks -ErrorAction SilentlyContinue; "
+        "  if ($null -ne $s) { $ksvcs[$ks] = @{ exists=$true; status=[string]$s.Status; start_type=[string]$s.StartType } } "
+        "  else { $ksvcs[$ks] = @{ exists=$false; status=''; start_type='' } } "
+        "}; "
+        "$mfts = @{}; "
+        f"$mftSpecs = @({', '.join(mft_specs)}); "
+        "foreach ($m in $mftSpecs) { "
+        "  $ex = [bool](Test-Path -LiteralPath $m.path); "
+        "  $regOk = ($m.clsids.Count -gt 0); "
+        "  foreach ($c in $m.clsids) { "
+        "    if (-not (Test-Path -LiteralPath (\"HKLM:\\SOFTWARE\\Classes\\CLSID\\\" + $c))) { $regOk = $false } "
+        "  }; "
+        "  $mfts[$m.name] = @{ exists=$ex; registered=[bool]$regOk } "
+        "}; "
+        "$out = @{ testsigning=[bool]$ts; non_ok_devices=$bad; drivers=$drvs; registry=$regs; calibration_files=$cals; kernel_services=$ksvcs; mft_dlls=$mfts; mesa_state_exists=[bool](Test-Path -LiteralPath 'C:\\Windows\\ServiceState\\AppleMesaBio') }; "
         "$out | ConvertTo-Json -Depth 5 -Compress"
     )
-    encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
     raw = subprocess.check_output(
-        ["ssh", "-o", "ConnectTimeout=5", target, f"powershell -NoProfile -EncodedCommand {encoded}"],
+        ["ssh", "-o", "ConnectTimeout=5", target, "powershell -NoProfile -NonInteractive -Command -"],
+        input=ps + "\n",
         text=True,
     )
     return json.loads(raw.strip())
@@ -939,7 +1019,11 @@ def _cmd_audit_windows(args: argparse.Namespace) -> int:
     for e in res["errors"]:
         print(f"ERROR: {e}", file=sys.stderr)
     if res["ok"]:
-        print(f"PASS: windows audit passed ({len(manifest.get('expected_versions', {}))} expected drivers checked)")
+        print(
+            f"PASS: windows audit passed ({len(manifest.get('expected_versions', {}))} expected drivers, "
+            f"{len(manifest.get('non_pnp_kernel_services', []))} kernel services, "
+            f"{len(manifest.get('mft_dlls', []))} MFTs checked)"
+        )
         return 0
     return 2
 

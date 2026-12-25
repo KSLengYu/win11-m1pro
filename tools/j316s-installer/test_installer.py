@@ -119,6 +119,11 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertEqual(self.manifest["expected_versions"]["AppleAne"], "0.2.10.0")
         self.assertEqual(self.manifest["expected_versions"]["AppleNvram"], "0.2.0.0")
         self.assertIn("aurora-auto-light.exe", self.manifest["optional_tools"])
+        self.assertIn("AuroraVideoEncMft.dll", self.manifest["optional_tools"])
+        self.assertIn("obs-aurora-ave.dll", self.manifest["optional_tools"])
+        self.assertIn("AppleAvd", self.manifest["non_pnp_kernel_services"])
+        self.assertIn("AppleAve", self.manifest["non_pnp_kernel_services"])
+        self.assertEqual([m["name"] for m in self.manifest["mft_dlls"]], ["AuroraVideoEncMft.dll"])
         mic_reg = next(r for r in self.manifest["registry_settings"] if r["name"] == "MicGainShift")
         self.assertTrue(mic_reg.get("optional"))
         self.assertIn("AppleSdHost", self.manifest["offline_pnp_drivers"])
@@ -136,6 +141,14 @@ class J316sInstallerTests(unittest.TestCase):
                 if r["name"] != "MicGainShift"
             },
             "calibration_files": {},
+            "kernel_services": {
+                svc: {"exists": True, "status": "Running", "start_type": "Automatic"}
+                for svc in self.manifest["non_pnp_kernel_services"]
+            },
+            "mft_dlls": {
+                m["name"]: {"exists": True, "registered": True}
+                for m in self.manifest["mft_dlls"]
+            },
             "mesa_state_exists": True,
         }
         res = MOD.audit_windows_snapshot(snap, self.manifest)
@@ -148,6 +161,43 @@ class J316sInstallerTests(unittest.TestCase):
         bad = MOD.audit_windows_snapshot(snap, self.manifest)
         self.assertFalse(bad["ok"])
         self.assertTrue(any("MicGainShift" in e for e in bad["errors"]))
+
+    def test_audit_kernel_services_and_mft_failures(self):
+        base = {
+            "testsigning": True,
+            "non_ok_devices": [],
+            "drivers": dict(self.manifest["expected_versions"]),
+            "registry": {
+                f"{r['path']}\\{r['name']}": r["value"]
+                for r in self.manifest["registry_settings"]
+            },
+            "calibration_files": {},
+            "kernel_services": {
+                "AppleAvd": {"exists": True, "status": "Stopped", "start_type": "Automatic"},
+            },
+            "mft_dlls": {
+                "AuroraVideoEncMft.dll": {"exists": True, "registered": False},
+            },
+            "mesa_state_exists": True,
+        }
+        res = MOD.audit_windows_snapshot(base, self.manifest)
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("AppleAvd" in e and "Stopped" in e for e in res["errors"]))
+        self.assertTrue(any("AppleAve" in e and "not found" in e for e in res["errors"]))
+        self.assertTrue(any("AuroraVideoEncMft.dll" in e and "not registered" in e for e in res["errors"]))
+
+        base["mft_dlls"]["AuroraVideoEncMft.dll"] = {"exists": False, "registered": False}
+        res2 = MOD.audit_windows_snapshot(base, self.manifest)
+        self.assertTrue(any("AuroraVideoEncMft.dll" in e and "not found" in e for e in res2["errors"]))
+
+    def test_postboot_script_includes_media_services_and_mft(self):
+        ps = MOD.render_postboot_ps1(self.manifest)
+        self.assertIn("AppleAvd", ps)
+        self.assertIn("AppleAve", ps)
+        self.assertIn("sc.exe create $ks type= kernel start= auto", ps)
+        self.assertIn("AuroraVideoEncMft.dll", ps)
+        self.assertIn("regsvr32.exe /s", ps)
+        self.assertIn("AuroraAutoLight", ps)
 
     def test_partition_plan_valid(self):
         plan, errs = MOD.compute_partition_plan(_mock_disk(200, 80, 100), self.manifest, "MacBookPro18,1")
@@ -313,6 +363,14 @@ class J316sInstallerTests(unittest.TestCase):
                 for r in self.manifest["registry_settings"]
             },
             "calibration_files": {},
+            "kernel_services": {
+                svc: {"exists": True, "status": "Running", "start_type": "Automatic"}
+                for svc in self.manifest["non_pnp_kernel_services"]
+            },
+            "mft_dlls": {
+                m["name"]: {"exists": True, "registered": True}
+                for m in self.manifest["mft_dlls"]
+            },
             "mesa_state_exists": True,
         }
 

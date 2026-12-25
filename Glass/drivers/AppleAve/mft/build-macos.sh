@@ -34,5 +34,12 @@ fi
     -static-libgcc -static-libstdc++ \
     -lmfplat -lmfuuid -lole32 -luuid
 
-shasum -a 256 "${OUT_DIR}/AuroraVideoEncMft.dll" "${OUT_DIR}/mft-probe.exe"
+"${CXX_ARM64}" -O2 -std=c++17 -Wall -Wextra \
+    -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
+    "${SCRIPT_DIR}/mft-camera-mp4-test.cpp" \
+    -o "${OUT_DIR}/mft-camera-mp4-test.exe" \
+    -static-libgcc -static-libstdc++ \
+    -lmf -lmfplat -lmfreadwrite -lmfuuid -lstrmiids -lole32 -loleaut32 -luuid
+
+shasum -a 256 "${OUT_DIR}/AuroraVideoEncMft.dll" "${OUT_DIR}/mft-probe.exe" "${OUT_DIR}/mft-camera-mp4-test.exe"
 echo "Built: ${OUT_DIR}/AuroraVideoEncMft.dll"

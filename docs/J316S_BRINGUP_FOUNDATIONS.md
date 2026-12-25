@@ -17,7 +17,7 @@
 | 外接 DP 显示器（`dcpext`） | 在研，未出画面 | `AppleDisplayExt` **0.1.30.0**（`oem68.inf`）+ `AppleDisplayExtIdd` **0.1.25.0**（`oem65.inf`），外屏仅亮背光无图像 |
 | 摄像头（`AppleIsp`） | 已实测 | **0.3.22.0**（`oem88.inf`，`ROOT\CAMERA\0000`），`calib=1` 全范围 BT.709 `MF RGB32`/`NV12` 与多轮 `isp-capture` 通过 |
 | 视频硬解（`AppleAvd`） | 已实测 | `avd-fw-v3-t0`（`65536` B，MIT），`hw=0x30001`，`caps=0x7`，`vp_pool=[0xf,0xf0,0x100,0x0]`；H.264 128x128 NV12 8+4 次及 reset 后逐字节零误差（`151..155 us`，`dart_err=0x0`） |
-| 视频硬编（`AppleAve`） | 已实测 | `6070.11.1`（`22G74`，masked CRC `0x460c7a7c`），`dart,t6000` SID 0 与 T8020 DAPF；`ave-test.exe` 7/7 共 360 帧零报错（H.264/HEVC 720p/1080p，WDDM Node 2 `Video Encode`），`AuroraVideoEncMft.dll` H.264/HEVC 720p 各 30/30 帧 |
+| 视频硬编（`AppleAve`） | 已实测 | `6070.11.1`（`22G74`，masked CRC `0x460c7a7c`），`dart,t6000` SID 0 与 T8020 DAPF；`ave-test.exe` 7/7 共 360 帧零报错（H.264/HEVC 720p/1080p，WDDM Node 2 `Video Encode`），`AuroraVideoEncMft.dll` H.264/HEVC 720p 各 30/30 帧，VideoToolbox `4x60/60` 软解通过（Y PSNR `38.62..43.81 dB`） |
 | ANE 神经引擎（`H13`） | 已实测 | **0.2.10.0**（`oem81.inf`，`ROOT\COMPUTEACCELERATOR\0000`），`h13-add2` 与 `h13-conv1x1` 均 `7/7`、`oracle_mismatch=0` |
 | NVRAM / 切回 macOS | 已实测 | `AppleNvram` **0.2.0.0**（`oem86.inf`）+ `aurora-bless.exe`，单次重启直接进 `macOS 26.6.2`（`25G83`） |
 | 傻瓜安装器 | 已实现，未走全新分区安装 | **tools/j316s-installer/**（`a368198`） |
@@ -76,4 +76,3 @@
 - `AppleCpuFreqPep` 注册表 `LowPowerPkgMw` 仅在 LPM/EPM 状态切换时刷新（本次切换前 `4700 mW`、最佳能效 `4404 mW`、恢复平衡 `4483 mW`），稳态 8 线程负载下不会持续更新；`LowPowerTargetMw` 保持 `0`（T6000 ADT 无 `pkg-lpm-power-target`，可按需设 `LowPowerTargetMwOverride`）。
 - `j316s-install.py` `fetch_windows_snapshot_ssh` 已从 `Get-PnpDeviceProperty` 改为 `Win32_PnPSignedDriver` + `Win32_PnPEntity` CIM 连接，消除偶发漏报（连续 3 次 `audit-windows --ssh mbp-win` 耗时 `6.7..7.6 s`，`15` 驱动全过）。
 - `AppleAvd` 目前仅通过 `avd-test.exe` H.264 128x128 NV12 实测，未接 Media Foundation / D3D12 Video Decode 上层接口。
-- 宿主机和 `mbp-win` 均未安装 `ffmpeg`/`ffprobe`，`AppleAve` 码流只做了 Python Annex-B NAL 结构解析与 `mft-encode-test.exe` 检查，未做像素级解码回放。

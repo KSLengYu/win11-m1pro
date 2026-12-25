@@ -79,9 +79,66 @@ int main(void)
     in.currentScreenPct = st.lastAppliedScreenPct + 15; /* user raises brightness +15% */
     aurora_auto_light_step(&st, &in, &out);
     check(st.screenBiasPct == 15, "manual +15% override updates bias");
+    check(out.biasChanged == 1, "manual override flags biasChanged");
     check(out.rawScreenTargetPct == targetBefore + 15 || out.rawScreenTargetPct == 100,
           "target shifts up by manual bias");
     check(out.screenChanged == 0, "does not fight user right after manual adjustment");
+
+    /* Clamping manual bias at +40 */
+    in.currentScreenPct = st.lastAppliedScreenPct + 35;
+    aurora_auto_light_step(&st, &in, &out);
+    check(st.screenBiasPct == AURORA_AL_BIAS_MAX, "manual bias clamped at +40");
+    check(out.biasChanged == 1, "clamped bias update flags biasChanged");
+    in.currentScreenPct = st.lastAppliedScreenPct + 10;
+    aurora_auto_light_step(&st, &in, &out);
+    check(st.screenBiasPct == AURORA_AL_BIAS_MAX, "bias stays clamped at +40");
+    check(out.biasChanged == 0, "unchanged clamped bias does not flag biasChanged");
+
+    /* 5. AC/DC curve offset & transition safety */
+    memset(&st, 0, sizeof(st));
+    memset(&in, 0, sizeof(in));
+    in.alsValid = 1;
+    in.lux = 100.0f;
+    in.dtMs = 500u;
+    in.screenValid = 1;
+    in.currentScreenPct = 56;
+    in.enableScreen = 1;
+    in.onBattery = 0;
+    in.dcOffsetPct = AURORA_AL_DC_OFFSET_DEFAULT;
+    aurora_auto_light_step(&st, &in, &out);
+    int acTarget = out.rawScreenTargetPct;
+    check(st.screenBiasPct == 0 && out.biasChanged == 0, "AC baseline leaves bias at 0");
+
+    /* Switch to DC with a different brightness value: must NOT pollute bias */
+    in.onBattery = 1;
+    in.currentScreenPct = acTarget - 10;
+    aurora_auto_light_step(&st, &in, &out);
+    check(st.screenBiasPct == 0 && out.biasChanged == 0, "AC->DC transition does not pollute bias");
+    check(out.rawScreenTargetPct == acTarget + AURORA_AL_DC_OFFSET_DEFAULT, "DC applies -8% offset");
+
+    /* Switch back to AC: restores AC target cleanly without polluting bias */
+    in.onBattery = 0;
+    in.currentScreenPct = out.rawScreenTargetPct + 12;
+    aurora_auto_light_step(&st, &in, &out);
+    check(st.screenBiasPct == 0 && out.biasChanged == 0, "DC->AC transition does not pollute bias");
+    check(out.rawScreenTargetPct == acTarget, "AC restores un-offset target");
+
+    /* DC offset clamps to min 10% at low lux */
+    memset(&st, 0, sizeof(st));
+    in.lux = 1.0f;
+    in.onBattery = 1;
+    in.currentScreenPct = 10;
+    aurora_auto_light_step(&st, &in, &out);
+    check(out.rawScreenTargetPct == AURORA_AL_SCREEN_MIN_PCT, "DC offset clamped to min 10%");
+
+    /* Pre-loaded bias shifts target immediately on first step */
+    memset(&st, 0, sizeof(st));
+    st.screenBiasPct = 12;
+    in.lux = 100.0f;
+    in.onBattery = 0;
+    in.currentScreenPct = 50;
+    aurora_auto_light_step(&st, &in, &out);
+    check(out.rawScreenTargetPct == acTarget + 12, "pre-loaded bias shifts initial target");
 
     /* EMA step jump should be smoothed gradually */
     in.lux = 4000.0f;
@@ -90,10 +147,12 @@ int main(void)
     aurora_auto_light_step(&st, &in, &out);
     check(st.emaLogLux > logBefore && st.emaLogLux < log10f(4000.0f), "EMA moves gradually toward jump");
 
-    /* 5. Lid-closed guard */
+    /* 6. Lid-closed guard */
     in.hingeValid = 1;
     in.hingeCentiDeg = 500u; /* 5.00 deg closed */
     in.currentScreenPct = 60;
+    in.kbdValid = 1;
+    in.enableKbd = 1;
     in.currentKbd = 120;
     aurora_auto_light_step(&st, &in, &out);
     check(out.lidClosed == 1, "detects lid closed");

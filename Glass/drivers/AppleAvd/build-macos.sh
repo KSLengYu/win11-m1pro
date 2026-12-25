@@ -83,15 +83,21 @@ done
     "$wdk_lib/libcntpr.lib" "$wdk_lib/bufferoverflowfastfailk.lib"
 
 rm -f "$out/AppleAvd.sys"
-osslsigncode sign \
-    -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" \
-    -pass "" \
-    -ac "$certs/OEM_Intermediate_Cert_2017.cer" \
-    -h sha256 \
-    -n "Aurora AppleAvd Driver" \
-    -in "$out/AppleAvd.unsigned.sys" \
-    -out "$out/AppleAvd.sys"
-
-"$readobj" --file-headers "$out/AppleAvd.sys" | grep -E "Machine:|Characteristics"
-shasum -a 256 "$out/AppleAvd.sys"
-print "Built and signed: $out/AppleAvd.sys"
+if [[ "${SKIP_SIGN:-0}" != "1" ]] && command -v osslsigncode >/dev/null 2>&1; then
+    osslsigncode sign \
+        -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" \
+        -pass "" \
+        -ac "$certs/OEM_Intermediate_Cert_2017.cer" \
+        -h sha256 \
+        -n "Aurora AppleAvd Driver" \
+        -in "$out/AppleAvd.unsigned.sys" \
+        -out "$out/AppleAvd.sys"
+    "$readobj" --file-headers "$out/AppleAvd.sys" | grep -E "Machine:|Characteristics"
+    shasum -a 256 "$out/AppleAvd.sys"
+    print "Built and signed: $out/AppleAvd.sys"
+else
+    cp "$out/AppleAvd.unsigned.sys" "$out/AppleAvd.sys"
+    "$readobj" --file-headers "$out/AppleAvd.sys" | grep -E "Machine:|Characteristics"
+    shasum -a 256 "$out/AppleAvd.sys"
+    print "Built unsigned: $out/AppleAvd.sys"
+fi

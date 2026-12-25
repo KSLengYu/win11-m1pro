@@ -79,6 +79,7 @@
     "AppleCpuFreqPep",
     "AppleDisplay",
     "AppleAgxWddm",
+    "AppleAvd",
     "AppleBcmCommon",
     "AppleBcmWifi"
   ],

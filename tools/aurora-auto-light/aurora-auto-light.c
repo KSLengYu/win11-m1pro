@@ -11,6 +11,7 @@
  *   status
  *   once [--dry-run] [--no-screen] [--no-kbd]
  *   run [--interval-ms N] [--no-screen] [--no-kbd]
+ *   reset-bias
  *   --service
  *   install-service
  *   uninstall-service
@@ -47,6 +48,7 @@ typedef struct _AURORA_DISPLAY_BRIGHTNESS {
 } AURORA_DISPLAY_BRIGHTNESS;
 
 #define SERVICE_NAMEW L"AuroraAutoLight"
+#define REG_CONFIG_PATHW L"SOFTWARE\\Aurora\\AutoLight"
 
 static SERVICE_STATUS g_SvcStatus;
 static SERVICE_STATUS_HANDLE g_SvcStatusHandle = NULL;
@@ -190,19 +192,81 @@ static int WriteKbdBacklight(int level, uint32_t maxLevel)
     return ok ? 1 : 0;
 }
 
+static void LoadConfigFromRegistry(int *manualBiasOut, int *dcOffsetOut)
+{
+    int bias = 0;
+    int dcOffset = AURORA_AL_DC_OFFSET_DEFAULT;
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, REG_CONFIG_PATHW, 0u, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        DWORD val = 0u, size = sizeof(val), type = 0u;
+        if (RegQueryValueExW(hKey, L"ManualBias", NULL, &type, (LPBYTE)&val, &size) == ERROR_SUCCESS &&
+            type == REG_DWORD && size == sizeof(val)) {
+            bias = aurora_al_clamp_int((int)(int32_t)val, AURORA_AL_BIAS_MIN, AURORA_AL_BIAS_MAX);
+        }
+        val = 0u;
+        size = sizeof(val);
+        type = 0u;
+        if (RegQueryValueExW(hKey, L"DcOffsetPct", NULL, &type, (LPBYTE)&val, &size) == ERROR_SUCCESS &&
+            type == REG_DWORD && size == sizeof(val)) {
+            dcOffset = aurora_al_clamp_int((int)(int32_t)val, AURORA_AL_DC_OFFSET_MIN, AURORA_AL_DC_OFFSET_MAX);
+        }
+        RegCloseKey(hKey);
+    }
+    if (manualBiasOut)
+        *manualBiasOut = bias;
+    if (dcOffsetOut)
+        *dcOffsetOut = dcOffset;
+}
+
+static int SaveManualBiasToRegistry(int manualBias)
+{
+    int clamped = aurora_al_clamp_int(manualBias, AURORA_AL_BIAS_MIN, AURORA_AL_BIAS_MAX);
+    HKEY hKey = NULL;
+    LONG rc = RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_CONFIG_PATHW, 0u, NULL,
+                              REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hKey, NULL);
+    if (rc != ERROR_SUCCESS)
+        return 0;
+    DWORD val = (DWORD)(int32_t)clamped;
+    rc = RegSetValueExW(hKey, L"ManualBias", 0u, REG_DWORD, (const BYTE *)&val, sizeof(val));
+    RegCloseKey(hKey);
+    return (rc == ERROR_SUCCESS) ? 1 : 0;
+}
+
+static void ReadPowerStatus(int *onBatteryOut, int *battPctOut)
+{
+    SYSTEM_POWER_STATUS sps;
+    memset(&sps, 0, sizeof(sps));
+    int onBatt = 0;
+    int battPct = -1;
+    if (GetSystemPowerStatus(&sps)) {
+        onBatt = (sps.ACLineStatus == 0u) ? 1 : 0;
+        battPct = (sps.BatteryLifePercent <= 100u) ? (int)sps.BatteryLifePercent : -1;
+    }
+    if (onBatteryOut)
+        *onBatteryOut = onBatt;
+    if (battPctOut)
+        *battPctOut = battPct;
+}
+
 static void GatherInput(AURORA_AUTO_LIGHT_INPUT *in,
                         APPLE_AOP_SENSORS_STATE *sens,
                         UCHAR *policyOut,
                         int enableScreen,
                         int enableKbd,
                         uint32_t dtMs,
-                        int snap)
+                        int snap,
+                        int dcOffsetPct)
 {
+    int onBatt = 0;
+    int battPct = -1;
     memset(in, 0, sizeof(*in));
     in->dtMs = dtMs;
     in->enableScreen = enableScreen;
     in->enableKbd = enableKbd;
     in->snap = snap;
+    ReadPowerStatus(&onBatt, &battPct);
+    in->onBattery = onBatt;
+    in->dcOffsetPct = dcOffsetPct;
 
     if (ReadAopSensors(sens)) {
         if ((sens->ServicesValid & AOP_SVC_BIT_ALS) != 0u && sens->AlsSamples > 0u) {
@@ -223,9 +287,25 @@ static int CmdStatus(void)
     APPLE_AOP_SENSORS_STATE sens;
     AURORA_AUTO_LIGHT_INPUT in;
     UCHAR policy = 0u;
+    int bias = 0;
+    int dcOffset = AURORA_AL_DC_OFFSET_DEFAULT;
+    int onBatt = 0;
+    int battPct = -1;
+    LoadConfigFromRegistry(&bias, &dcOffset);
+    ReadPowerStatus(&onBatt, &battPct);
     memset(&sens, 0, sizeof(sens));
-    GatherInput(&in, &sens, &policy, 1, 1, 0u, 0);
+    GatherInput(&in, &sens, &policy, 1, 1, 0u, 0, dcOffset);
 
+    int suggested = -1;
+    if (in.alsValid) {
+        int basePct = aurora_auto_light_lux_to_screen_pct(in.lux);
+        int powerOffset = in.onBattery ? dcOffset : 0;
+        suggested = aurora_al_clamp_int(basePct + powerOffset + bias,
+                                        AURORA_AL_SCREEN_MIN_PCT, AURORA_AL_SCREEN_MAX_PCT);
+    }
+
+    printf("Power  : %s (battery=%d%%) bias=%+d%% dcOffset=%+d%%\n",
+           onBatt ? "DC" : "AC", battPct, bias, dcOffset);
     printf("ALS    : valid=%d model=%s lux=%.2f cct=%.2f K temp=%.2f C cal=0x%x samples=%u\n",
            in.alsValid, sens.AlsModel[0] ? sens.AlsModel : "?",
            (double)in.lux, (double)sens.AlsCct_1e2K / 100.0,
@@ -233,8 +313,7 @@ static int CmdStatus(void)
     printf("Hinge  : valid=%d angle=%.2f deg\n",
            in.hingeValid, (double)in.hingeCentiDeg / 100.0);
     printf("Screen : valid=%d current=%d%% policy=%u suggested=%d%%\n",
-           in.screenValid, in.currentScreenPct, (unsigned)policy,
-           in.alsValid ? aurora_auto_light_lux_to_screen_pct(in.lux) : -1);
+           in.screenValid, in.currentScreenPct, (unsigned)policy, suggested);
     printf("KbdBL  : valid=%d current=%d/%u suggested=%d\n",
            in.kbdValid, in.currentKbd, in.kbdMax,
            in.alsValid ? aurora_auto_light_lux_to_kbd(in.lux, in.currentKbd > 0 ? 1 : 0) : -1);
@@ -248,18 +327,22 @@ static int CmdOnce(int dryRun, int enableScreen, int enableKbd)
     AURORA_AUTO_LIGHT_OUTPUT out;
     APPLE_AOP_SENSORS_STATE sens;
     UCHAR policy = 0u;
+    int bias = 0;
+    int dcOffset = AURORA_AL_DC_OFFSET_DEFAULT;
 
+    LoadConfigFromRegistry(&bias, &dcOffset);
     memset(&st, 0, sizeof(st));
+    st.screenBiasPct = bias;
     memset(&sens, 0, sizeof(sens));
-    GatherInput(&in, &sens, &policy, enableScreen, enableKbd, 500u, 1);
+    GatherInput(&in, &sens, &policy, enableScreen, enableKbd, 500u, 1, dcOffset);
     if (!in.alsValid && !in.hingeValid) {
         fprintf(stderr, "ERR: AppleAopSensors ALS/hinge unavailable\n");
         return 1;
     }
 
     aurora_auto_light_step(&st, &in, &out);
-    printf("lux=%.2f lidClosed=%d screen=%d%%->%d%%(chg=%d) kbd=%d->%d(chg=%d) dryRun=%d\n",
-           (double)out.smoothLux, out.lidClosed,
+    printf("lux=%.2f power=%s bias=%+d%% lidClosed=%d screen=%d%%->%d%%(chg=%d) kbd=%d->%d(chg=%d) dryRun=%d\n",
+           (double)out.smoothLux, in.onBattery ? "DC" : "AC", st.screenBiasPct, out.lidClosed,
            in.currentScreenPct, out.screenTargetPct, out.screenChanged,
            in.currentKbd, out.kbdTarget, out.kbdChanged, dryRun);
 
@@ -278,10 +361,25 @@ static int CmdOnce(int dryRun, int enableScreen, int enableKbd)
     return 0;
 }
 
+static int CmdResetBias(void)
+{
+    if (!SaveManualBiasToRegistry(0)) {
+        fprintf(stderr, "ERR: failed to reset HKLM\\%ls\\ManualBias (%lu)\n",
+                REG_CONFIG_PATHW, (unsigned long)GetLastError());
+        return 1;
+    }
+    printf("Manual brightness bias reset to 0%%.\n");
+    return 0;
+}
+
 static void RunLoop(uint32_t intervalMs, int enableScreen, int enableKbd, int isService)
 {
     AURORA_AUTO_LIGHT_STATE st;
+    int bias = 0;
+    int dcOffset = AURORA_AL_DC_OFFSET_DEFAULT;
+    LoadConfigFromRegistry(&bias, &dcOffset);
     memset(&st, 0, sizeof(st));
+    st.screenBiasPct = bias;
     if (intervalMs < 100u)
         intervalMs = 100u;
 
@@ -292,16 +390,18 @@ static void RunLoop(uint32_t intervalMs, int enableScreen, int enableKbd, int is
         UCHAR policy = 0u;
         memset(&sens, 0, sizeof(sens));
 
-        GatherInput(&in, &sens, &policy, enableScreen, enableKbd, intervalMs, 0);
+        GatherInput(&in, &sens, &policy, enableScreen, enableKbd, intervalMs, 0, dcOffset);
         aurora_auto_light_step(&st, &in, &out);
+        if (out.biasChanged)
+            (void)SaveManualBiasToRegistry(st.screenBiasPct);
         if (out.screenChanged)
             (void)WriteScreenBrightness(out.screenTargetPct);
         if (out.kbdChanged)
             (void)WriteKbdBacklight(out.kbdTarget, in.kbdMax);
 
         if (!isService) {
-            printf("lux=%.2f smooth=%.2f lid=%d screen=%d%%->%d%%(bias=%d) kbd=%d->%d\n",
-                   (double)in.lux, (double)out.smoothLux, out.lidClosed,
+            printf("lux=%.2f smooth=%.2f power=%s lid=%d screen=%d%%->%d%%(bias=%+d%%) kbd=%d->%d\n",
+                   (double)in.lux, (double)out.smoothLux, in.onBattery ? "DC" : "AC", out.lidClosed,
                    in.currentScreenPct, out.screenTargetPct, st.screenBiasPct,
                    in.currentKbd, out.kbdTarget);
             fflush(stdout);
@@ -462,11 +562,13 @@ int main(int argc, char **argv)
         RunLoop(intervalMs, enScr, enKbd, 0);
         return 0;
     }
+    if (strcmp(argv[1], "reset-bias") == 0)
+        return CmdResetBias();
     if (strcmp(argv[1], "install-service") == 0)
         return CmdInstallService();
     if (strcmp(argv[1], "uninstall-service") == 0)
         return CmdUninstallService();
 
-    fprintf(stderr, "Usage: aurora-auto-light.exe status | once [--dry-run] [--no-screen] [--no-kbd] | run [--interval-ms N] | install-service | uninstall-service\n");
+    fprintf(stderr, "Usage: aurora-auto-light.exe status | once [--dry-run] [--no-screen] [--no-kbd] | run [--interval-ms N] | reset-bias | install-service | uninstall-service\n");
     return 1;
 }

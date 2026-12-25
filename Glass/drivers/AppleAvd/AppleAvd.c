@@ -25,6 +25,7 @@
 #include "AppleAvdTunable.h"
 #include "avd_fw_v5_t2.h"
 #include "avd_fw_v4_t0.h"
+#include "avd_fw_v3_t0.h"
 
 #define AVD_POOL_TAG                  'dvAA'
 #define AVD_MAX_FABRIC_PARENTS        4u
@@ -68,6 +69,8 @@ typedef struct _AVD_SOC_PROFILE {
     uint32_t SocId;
     BOOLEAN UsePmgr2Psd;
     BOOLEAN UseDirectHost;
+    BOOLEAN UseV4StreamRegs;
+    uint32_t DartSidCount;
     uint64_t PmgrBase;
     uint32_t PmgrSize;
     uint32_t PsdOffset;
@@ -129,6 +132,40 @@ static const AVD_SOC_PROFILE g_AvdProfileT8142 = {
     .FwWords = g_AppleAvdFwV5T2,
     .FwWordCount = APPLE_AVD_FW_V5_T2_WORDS,
     .Quirks = APPLE_AVD_QUIRK_HEVC_V5_HEADER | APPLE_AVD_QUIRK_H264_MV_128,
+};
+
+/* T6000 (J316s / M1 Pro): v3-t0 CM3 firmware, 2 DART SIDs, LSR + NO_PIPE_STATE quirks.
+ * Asahi t600x-dieX.dtsi / t600x-pmgr.dtsi: PMGR 0x28E080000 (ps_afr=0x1E8 -> avd_sys=0x270),
+ * dart-avd 0x287010000, code 0x287080000 (0x10000), sram 0x287090000 (0x10000),
+ * mbox 0x2870A0000, ctrl 0x287100000, aperture 0x01090000. */
+static const AVD_SOC_PROFILE g_AvdProfileT6000 = {
+    .SocId = 0x6000u,
+    .UsePmgr2Psd = FALSE,
+    .UseDirectHost = FALSE,
+    .UseV4StreamRegs = TRUE,
+    .DartSidCount = 2u,
+    .PmgrBase = 0x28E080000ULL,
+    .PmgrSize = 0x1000u,
+    .FabricParentCount = 1u,
+    /* ps_afr (enable-only; never power-gate). */
+    .FabricParentOff = { 0x1E8u, 0u, 0u, 0u },
+    .AvdSysOff = 0x270u,
+    .DartBase = 0x287010000ULL,
+    .DartSize = 0x4000u,
+    .CodeBase = 0x287080000ULL,
+    .CodeSize = 0x10000u,
+    .SramBase = 0x287090000ULL,
+    .SramSize = 0x10000u,
+    .MboxBase = 0x2870A0000ULL,
+    .MboxSize = 0x4000u,
+    .CtrlBase = 0x287100000ULL,
+    .CtrlSize = 0x10000u,
+    .IovaBase = AVD_IOVA_BASE,
+    .IovaSize = AVD_IOVA_SIZE,
+    .ExpectedAperture = 0x01090000u,
+    .FwWords = g_AppleAvdFwV3T0,
+    .FwWordCount = APPLE_AVD_FW_V3_T0_WORDS,
+    .Quirks = APPLE_AVD_QUIRK_LSR | APPLE_AVD_QUIRK_NO_PIPE_STATE,
 };
 
 /* T6031 (J516c / M3 Max): v4-t0 CM3 firmware, 2 AV1 VPs, no v5 quirks.
@@ -293,6 +330,13 @@ static AVD_SOC_PROFILE g_AvdProfileT8152Runtime;
 #define AVD_KOPSIA_STATUS_ERROR       (1u << 1)
 #define AVD_KOPSIA_STATUS_DONE        (1u << 2)
 #define AVD_KOPSIA_STATUS_ALL         (AVD_KOPSIA_STATUS_ABORT | AVD_KOPSIA_STATUS_ERROR | AVD_KOPSIA_STATUS_DONE)
+#define AVD_V4_VP_CTRL_CM3_IRQ_MASK   0x0fcu
+#define AVD_V4_PP_CTRL_CM3_IRQ_MASK   0x120u
+#define AVD_V4_VP_INSN_FIFO_IOVA_LO   0x150u
+#define AVD_V4_VP_INSN_FIFO_IOVA_HI   0x30cu
+#define AVD_V4_VP_INSN_FIFO_MASK      0x18cu
+#define AVD_V4_VP_INSN_FIFO_CACH      0x1c8u
+#define AVD_V4_VP_INSN_FIFO_XFER      0x204u
 #define AVD_V5_VP_CTRL_CM3_IRQ_MASK   0x15cu
 #define AVD_V5_PP_CTRL_CM3_IRQ_MASK   0x190u
 #define AVD_V5_VP_INSN_FIFO_IOVA_LO   0x1d0u
@@ -591,6 +635,8 @@ AvdSelectProfileFromAdt(_Inout_ AVD_DEVICE_STATE *Dev)
     uint32_t chipId = AppleAdtDetectChipId(adt, APPLE_ADT_PROBE_BYTES);
     MmUnmapIoSpace((PVOID)adt, APPLE_ADT_PROBE_BYTES);
 
+    if (chipId == 0x6000u)
+        return &g_AvdProfileT6000;
     if (chipId == 0x6030u)
         return &g_AvdProfileT6030;
     if (chipId == 0x6031u || chipId == 0x6034u)
@@ -779,6 +825,20 @@ AvdIovaFreeLocked(_Inout_ AVD_DEVICE_STATE *Dev, _In_ uint64_t Iova, _In_ uint64
 
 /* --------------------------------------------------------- T8110/T8142 DART */
 
+static __forceinline uint32_t
+AvdDartSidCount(_In_ const AVD_DEVICE_STATE *Dev)
+{
+    return (Dev->Profile && Dev->Profile->DartSidCount != 0u)
+               ? Dev->Profile->DartSidCount
+               : AVD_DART_SID_COUNT_USED;
+}
+
+static __forceinline uint32_t
+AvdDartSidMask(_In_ const AVD_DEVICE_STATE *Dev)
+{
+    return (1u << AvdDartSidCount(Dev)) - 1u;
+}
+
 static __forceinline uint64_t
 AvdDartTableDesc(_In_ uint64_t Phys)
 {
@@ -797,8 +857,9 @@ AvdDartFlushTlbLocked(_Inout_ AVD_DEVICE_STATE *Dev)
         return;
     }
 
+    uint32_t sidCount = AvdDartSidCount(Dev);
     uint32_t v2Flag = (Dev->DartVersion >= 0x0202u) ? AVD_DART_TLB_CMD_V2 : 0u;
-    for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
+    for (uint32_t sid = 0; sid < sidCount; ++sid) {
         for (uint32_t t = 0; t < 2000u; ++t) {
             if ((AvdRead32(Dev->Dart, AVD_DART_TLB_CMD) & AVD_DART_TLB_CMD_BUSY) == 0u)
                 break;
@@ -1089,20 +1150,22 @@ AvdDartProgramTableLocked(_Inout_ AVD_DEVICE_STATE *Dev, _In_ uint64_t RootPhys)
     uint32_t tcr = AVD_DART_TCR_TRANSLATE |
                    (Dev->DartFourLevel ? AVD_DART_TCR_FOUR_LEVEL : 0u);
 
-    for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
+    uint32_t sidCount = AvdDartSidCount(Dev);
+    uint32_t sidMask = AvdDartSidMask(Dev);
+    for (uint32_t sid = 0; sid < sidCount; ++sid) {
         AvdWrite32(Dev->Dart, AVD_DART_TTBR_BASE + sid * 4u, ttbr);
         AvdWrite32(Dev->Dart, AVD_DART_TCR_BASE + sid * 4u, tcr);
     }
     KeMemoryBarrier();
-    AvdWrite32(Dev->Dart, AVD_DART_STREAM_ENABLE, 0x7u);
+    AvdWrite32(Dev->Dart, AVD_DART_STREAM_ENABLE, sidMask);
     AvdDartFlushTlbLocked(Dev);
 }
 
 static void
 AvdDartProgramStreamsLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 {
-    /* Disable SIDs 0..2 first on initial setup, then attach active root table. */
-    AvdWrite32(Dev->Dart, AVD_DART_STREAM_DISABLE, 0x7u);
+    /* Disable active SIDs first on initial setup, then attach active root table. */
+    AvdWrite32(Dev->Dart, AVD_DART_STREAM_DISABLE, AvdDartSidMask(Dev));
     KeMemoryBarrier();
     Dev->DartParked = FALSE;
     AvdDartProgramTableLocked(Dev, Dev->DartRootPhys);
@@ -1135,8 +1198,9 @@ AvdDartInit(_Inout_ AVD_DEVICE_STATE *Dev)
     uint32_t version = p3 & 0xffffu;
     uint32_t numSids = p4 & 0x1ffu;
 
+    uint32_t sidCount = AvdDartSidCount(Dev);
     if (pageShift != AVD_DART_PAGE_SHIFT || paWidth < 36u || paWidth > 42u ||
-        vaWidth < 32u || vaWidth > 42u || numSids < AVD_DART_SID_COUNT_USED) {
+        vaWidth < 32u || vaWidth > 42u || numSids < sidCount) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
@@ -1188,8 +1252,9 @@ static void
 AvdDartTeardown(_Inout_ AVD_DEVICE_STATE *Dev)
 {
     if (Dev->Dart) {
-        AvdWrite32(Dev->Dart, AVD_DART_STREAM_DISABLE, 0x7u);
-        for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
+        uint32_t sidCount = AvdDartSidCount(Dev);
+        AvdWrite32(Dev->Dart, AVD_DART_STREAM_DISABLE, AvdDartSidMask(Dev));
+        for (uint32_t sid = 0; sid < sidCount; ++sid) {
             AvdWrite32(Dev->Dart, AVD_DART_TCR_BASE + sid * 4u, 0u);
             AvdWrite32(Dev->Dart, AVD_DART_TTBR_BASE + sid * 4u, 0u);
         }
@@ -1765,8 +1830,9 @@ AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
     if (err != 0u)
         AvdWrite32(Dev->Dart, AVD_DART_ERROR, err);
     if (Dev->DartVersion >= 0x0202u) {
+        uint32_t sidCount = AvdDartSidCount(Dev);
         uint32_t pending = AvdRead32(Dev->Dart, AVD_DART_V2_EXCEPTION0);
-        for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
+        for (uint32_t sid = 0; sid < sidCount; ++sid) {
             if ((pending & (1u << sid)) != 0u) {
                 uint32_t st = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_SID_STATUS(sid));
                 AvdWrite32(Dev->Dart, AVD_DART_V2_ERR_SID_STATUS(sid), st);
@@ -1812,6 +1878,27 @@ AvdConfigureStreamV5(_Inout_ AVD_DEVICE_STATE *Dev,
                      _In_ uint32_t FifoIdx,
                      _In_ uint32_t VpSlot)
 {
+    if (Dev->Profile && Dev->Profile->UseV4StreamRegs) {
+        if ((Dev->Profile->Quirks & APPLE_AVD_QUIRK_LSR) != 0u) {
+            AvdWrite32(Dev->Ctrl, AVD_V4_VP_INSN_FIFO_IOVA_LO + FifoIdx * 4u,
+                       (uint32_t)(FifoIova >> 8));
+        } else {
+            AvdWrite32(Dev->Ctrl, AVD_V4_VP_INSN_FIFO_IOVA_HI + FifoIdx * 4u,
+                       (uint32_t)(FifoIova >> 32));
+            AvdWrite32(Dev->Ctrl, AVD_V4_VP_INSN_FIFO_IOVA_LO + FifoIdx * 4u,
+                       (uint32_t)(FifoIova & 0xffffffffu));
+        }
+        AvdWrite32(Dev->Ctrl, AVD_V4_VP_INSN_FIFO_MASK + FifoIdx * 4u, 0u);
+        AvdWrite32(Dev->Ctrl, AVD_V4_VP_INSN_FIFO_CACH + FifoIdx * 4u, 0u);
+        AvdWrite32(Dev->Ctrl, AVD_V4_VP_INSN_FIFO_XFER + FifoIdx * 4u, 0u);
+
+        uint32_t vpMask = AvdRead32(Dev->Ctrl, AVD_V4_VP_CTRL_CM3_IRQ_MASK + VpSlot * 4u);
+        AvdWrite32(Dev->Ctrl, AVD_V4_VP_CTRL_CM3_IRQ_MASK + VpSlot * 4u, vpMask | AVD_VP_CM3_MASK);
+        uint32_t ppMask = AvdRead32(Dev->Ctrl, AVD_V4_PP_CTRL_CM3_IRQ_MASK);
+        AvdWrite32(Dev->Ctrl, AVD_V4_PP_CTRL_CM3_IRQ_MASK, ppMask | AVD_PP_CM3_MASK);
+        return;
+    }
+
     AvdWrite32(Dev->Ctrl, AVD_V5_VP_INSN_FIFO_IOVA_HI + FifoIdx * 4u,
                (uint32_t)(FifoIova >> 32));
     AvdWrite32(Dev->Ctrl, AVD_V5_VP_INSN_FIFO_IOVA_LO + FifoIdx * 4u,

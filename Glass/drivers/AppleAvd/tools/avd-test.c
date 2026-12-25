@@ -100,6 +100,25 @@ static void pb_pusha(struct prog_builder *pb, uint64_t addr)
     pb_push(pb, (uint32_t)(addr >> 32));
 }
 
+static void pb_pusha_q(struct prog_builder *pb, uint64_t addr, int quirk_lsr)
+{
+    if (quirk_lsr)
+        pb_push(pb, (uint32_t)(addr >> 8));
+    else
+        pb_pusha(pb, addr);
+}
+
+static void pb_push_comp_q(struct prog_builder *pb, uint64_t base,
+                           const uint32_t offs[4], int quirk_lsr)
+{
+    for (int i = 0; i < 4; ++i) {
+        if (quirk_lsr)
+            pb_push(pb, (uint32_t)((base + offs[i]) >> 7));
+        else
+            pb_pusha(pb, base + offs[i]);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int use_wddm = 1;
@@ -201,7 +220,11 @@ int main(int argc, char **argv)
     uint64_t lf_above_iova      = scratch_buf.Iova + 0x4000u;
     uint64_t lf_above_info_iova = scratch_buf.Iova + 0x8000u;
 
-    /* Build AVD H.264 IDR program matching Linux avd-h264.c (revision 4, T8142) */
+    int quirk_lsr = (caps.Quirks & APPLE_AVD_QUIRK_LSR) != 0u;
+    int quirk_no_pipe = (caps.Quirks & APPLE_AVD_QUIRK_NO_PIPE_STATE) != 0u;
+    uint32_t bpl_hdr = quirk_lsr ? (bpl >> 4) : bpl;
+
+    /* Build AVD H.264 IDR program matching Linux avd-h264.c (revision 4) */
     struct prog_builder pb;
     memset(&pb, 0, sizeof(pb));
 
@@ -209,7 +232,8 @@ int main(int argc, char **argv)
     pb_push(&pb, 0x2b000200u);
 
     /* Segment 0: Picture Header */
-    pb_push(&pb, 0x2db00000u | (1u << 12) | (1u << 13) | 0x2e0u | (1u << 19));
+    pb_push(&pb, 0x2db00000u | (1u << 12) | (1u << 13) | 0x2e0u |
+                 (quirk_no_pipe ? 0u : (1u << 19)));
     pb_push(&pb, (APPLE_AVD_CODEC_H264 << 24));
     pb_push(&pb, ((h_px - 1u) << 16) | (w - 1u));
     pb_push(&pb, 0u);
@@ -221,24 +245,25 @@ int main(int argc, char **argv)
     /* chroma QP offsets (-2, -2) */
     pb_push(&pb, (((uint32_t)AVD_VEC_CB_QP_OFF & 0x1fu) << 5) |
                  ((uint32_t)AVD_VEC_CR_QP_OFF & 0x1fu));
-    /* FEAT_H26X | FEAT_COMMON | FEAT_H264 | FEAT_PIPE_STATE_EN */
-    pb_push(&pb, (1u << 20) | (1u << 21) | 10u | (3u << 4));
+    /* FEAT_H26X | FEAT_COMMON | FEAT_H264 [| FEAT_PIPE_STATE_EN] */
+    pb_push(&pb, (1u << 20) | (1u << 21) | 10u |
+                 (quirk_no_pipe ? 0u : (3u << 4)));
     pb_push(&pb, 0u);
     pb_push(&pb, 0u);
-    pb_pusha(&pb, above_info_iova);
+    pb_pusha_q(&pb, above_info_iova, quirk_lsr);
     pb_push(&pb, 0u);
     pb_push(&pb, 0u);
-    pb_pusha(&pb, pipe_state_iova);
-    pb_pusha(&pb, ip_above_iova);
-    pb_pusha(&pb, lf_above_iova);
-    pb_pusha(&pb, lf_above_info_iova);
+    if (!quirk_no_pipe)
+        pb_pusha_q(&pb, pipe_state_iova, quirk_lsr);
+    pb_pusha_q(&pb, ip_above_iova, quirk_lsr);
+    pb_pusha_q(&pb, lf_above_iova, quirk_lsr);
+    pb_pusha_q(&pb, lf_above_info_iova, quirk_lsr);
     pb_push(&pb, 0u);
-    for (int i = 0; i < 4; ++i)
-        pb_pusha(&pb, comp_iova + comp_offs[i]);
-    pb_pusha(&pb, y_iova);
-    pb_push(&pb, bpl);
-    pb_pusha(&pb, uv_iova);
-    pb_push(&pb, bpl);
+    pb_push_comp_q(&pb, comp_iova, comp_offs, quirk_lsr);
+    pb_pusha_q(&pb, y_iova, quirk_lsr);
+    pb_push(&pb, bpl_hdr);
+    pb_pusha_q(&pb, uv_iova, quirk_lsr);
+    pb_push(&pb, bpl_hdr);
     pb_push(&pb, 0u); /* end section */
     pb_push(&pb, ((h_px - 1u) << 16) | (w - 1u));
     pb_push(&pb, 0u); /* flat scaling */

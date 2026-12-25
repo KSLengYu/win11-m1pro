@@ -1,6 +1,6 @@
 # J316s Bring-Up 地基与实测状态
 
-2026-12-24 在 `mbp-win` 完成冷启动复测、双 P 簇低电量模式切换、自动亮度与键盘背光服务、`AppleIsp` **0.3.22.0** 与 `AppleNvram` **0.2.0.0** 实测；未修改 **Glass/drivers/AppleMcaAudio/**。
+2026-12-24 在 `mbp-win` 完成冷启动复测、双 P 簇低电量模式切换、自动亮度与键盘背光服务、`AppleAvd` T6000 视频硬解、`AppleIsp` **0.3.22.0** 与 `AppleNvram` **0.2.0.0** 实测；未修改 **Glass/drivers/AppleMcaAudio/**。
 
 ## 各项状态
 
@@ -8,7 +8,7 @@
 | :--- | :--- | :--- |
 | 电池百分比准确度 | 已实测 | `AppleSmcBattery` **0.5.3.0**（`oem69.inf`），`Win32_Battery` 返回 `99%`，与 `BRSC=99` 一致 |
 | 风扇转速读取/控制 | 已实测 | `AppleSmcGpio` **0.7.9.0**（`oem71.inf`）+ `AppleSmcSensors` **1.0.8.0**（`oem70.inf`）+ **tools/smc-fan-ctl.c**，重启后双风扇 `set 0/1 2500` 实转 |
-| 屏幕亮度与自动背光 | 已实测 | 手动 `5%` `116.48` -> `10%` `124.23` -> `85%` `151.88`（`CENTER_LUMA`）；新增 `AuroraAutoLight` 服务（**tools/aurora-auto-light/**），联动 `Redbird` ALS、`\\.\LCD` 与键盘背光 |
+| 屏幕亮度与自动背光 | 已实测 | 手动 `5%` `116.48` -> `10%` `124.23` -> `85%` `151.88`（`CENTER_LUMA`）；`AuroraAutoLight` 服务（**tools/aurora-auto-light/**）支持 `HKLM\SOFTWARE\Aurora\AutoLight\ManualBias` 持久化、`reset-bias` 与 AC/DC 偏移（默认 `-8%`） |
 | 传感器（`AppleAopSensors`） | 已实测 | **1.0.357.232**（`oem50.inf`），放入 macOS 导出的 `aop-als-cal.bin`（`193` B，不入库）后 `cal=0x7`，`Redbird` `lux=23.94`、`cct=5560.38 K`、`temp=25.62 C` |
 | CPU 调频与双 P 簇 LPM | 已实测 | `AppleCpuFreqPep` 已接入 `PoRegisterForEffectivePowerModeNotifications`（`EPMReg=1`）；最佳能效 overlay 触发 `EPM=1`、`SrcMask=8`、`Active=1`、`CapMhz=2676`、`CappedMask=6`、`PkgMw=5009`，平衡恢复 `EPM=2`/`3228`，最佳性能 `EPM=4`/`3228` |
 | 麦克风波束成形/降噪 | 已实测并提交 | 提交 `d6d50d5`（`AppleAopMicApo.dll` v7 + `mic-dsp-ctl.exe`） |
@@ -16,6 +16,7 @@
 | 左侧 USB-C / USB4 | 已加载，未测 USB4 设备 | `AppleTypeC` **0.4.0.6**（`oem61.inf`）+ `AppleUsb4` **1.1.4.4**（`oem58.inf`） |
 | 外接 DP 显示器（`dcpext`） | 在研，未出画面 | `AppleDisplayExt` **0.1.30.0**（`oem68.inf`）+ `AppleDisplayExtIdd` **0.1.25.0**（`oem65.inf`），外屏仅亮背光无图像 |
 | 摄像头（`AppleIsp`） | 已实测 | **0.3.22.0**（`oem88.inf`，`ROOT\CAMERA\0000`），`calib=1` 全范围 BT.709 `MF RGB32`/`NV12` 与多轮 `isp-capture` 通过 |
+| 视频硬解（`AppleAvd`） | 已实测 | `avd-fw-v3-t0`（`65536` B，MIT），`hw=0x30001`，`caps=0x7`，`vp_pool=[0xf,0xf0,0x100,0x0]`；H.264 128x128 NV12 8+4 次及 reset 后逐字节零误差（`151..155 us`，`dart_err=0x0`） |
 | ANE 神经引擎（`H13`） | 已实测 | **0.2.10.0**（`oem81.inf`，`ROOT\COMPUTEACCELERATOR\0000`），`h13-add2` 与 `h13-conv1x1` 均 `7/7`、`oracle_mismatch=0` |
 | NVRAM / 切回 macOS | 已实测 | `AppleNvram` **0.2.0.0**（`oem86.inf`）+ `aurora-bless.exe`，单次重启直接进 `macOS 26.6.2`（`25G83`） |
 | 傻瓜安装器 | 已实现，未走全新分区安装 | **tools/j316s-installer/**（`a368198`） |
@@ -71,3 +72,6 @@
 - `AppleDisplayExt` **0.1.30.0** 外接 DP 显示器目前仅拉起背光，无画面输出。
 - `tools/j316s-installer/` 尚未在实机走全新磁盘分区安装流程。
 - `AppleCpuFreqPep` 已原生响应 Windows 11 最佳能效 overlay（`EPM=1` -> `Active=1`）和 `GUID_MAX_POWER_SAVINGS` 电源计划；交流电源下仅改 `GUID_ENERGY_SAVER_POLICY=1` 仍保持 `EPM=2`、`Active=0`。
+- `AppleCpuFreqPep` 注册表 `LowPowerPkgMw` 仅在 LPM/EPM 状态切换时刷新（本次切换前 `4700 mW`、最佳能效 `4404 mW`、恢复平衡 `4483 mW`），稳态 8 线程负载下不会持续更新；`LowPowerTargetMw` 保持 `0`（T6000 ADT 无 `pkg-lpm-power-target`，可按需设 `LowPowerTargetMwOverride`）。
+- `j316s-install.py` `fetch_windows_snapshot_ssh` 已从 `Get-PnpDeviceProperty` 改为 `Win32_PnPSignedDriver` + `Win32_PnPEntity` CIM 连接，消除偶发漏报（连续 3 次 `audit-windows --ssh mbp-win` 耗时 `6.7..7.6 s`，`15` 驱动全过）。
+- `AppleAvd` 目前仅通过 `avd-test.exe` H.264 128x128 NV12 实测，未接 Media Foundation / D3D12 Video Decode 上层接口。

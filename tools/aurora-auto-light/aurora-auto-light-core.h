@@ -16,6 +16,9 @@
 #define AURORA_AL_MANUAL_DELTA     2
 #define AURORA_AL_BIAS_MIN         (-40)
 #define AURORA_AL_BIAS_MAX         40
+#define AURORA_AL_DC_OFFSET_DEFAULT (-8)
+#define AURORA_AL_DC_OFFSET_MIN    (-30)
+#define AURORA_AL_DC_OFFSET_MAX    0
 #define AURORA_AL_EMA_TAU_MS       2000.0f
 
 #define AURORA_AL_KBD_ON_LUX       18.0f
@@ -32,6 +35,8 @@ typedef struct _AURORA_AUTO_LIGHT_STATE {
     int   hasAppliedScreen;
     int   lastAppliedScreenPct;
     int   screenBiasPct;
+    int   hasPowerState;
+    int   lastOnBattery;
     int   prevKbdOn;
     int   hasAppliedKbd;
     int   lastAppliedKbd;
@@ -55,6 +60,8 @@ typedef struct _AURORA_AUTO_LIGHT_INPUT {
     int      enableScreen;
     int      enableKbd;
     int      snap; /* If non-zero, skip max-step clamp (for one-shot CLI). */
+    int      onBattery;
+    int      dcOffsetPct;
 } AURORA_AUTO_LIGHT_INPUT;
 
 typedef struct _AURORA_AUTO_LIGHT_OUTPUT {
@@ -63,6 +70,7 @@ typedef struct _AURORA_AUTO_LIGHT_OUTPUT {
     int   rawScreenTargetPct;
     int   screenTargetPct;
     int   screenChanged;
+    int   biasChanged;
     int   kbdTarget;
     int   kbdChanged;
 } AURORA_AUTO_LIGHT_OUTPUT;
@@ -111,6 +119,7 @@ static inline void aurora_auto_light_step(AURORA_AUTO_LIGHT_STATE *st,
     out->rawScreenTargetPct = in->currentScreenPct;
     out->screenTargetPct = in->currentScreenPct;
     out->screenChanged = 0;
+    out->biasChanged = 0;
     out->kbdTarget = in->currentKbd;
     out->kbdChanged = 0;
 
@@ -129,13 +138,26 @@ static inline void aurora_auto_light_step(AURORA_AUTO_LIGHT_STATE *st,
     if (!in->alsValid)
         return;
 
-    /* Detect manual screen brightness override before applying new ALS target. */
+    int powerChanged = (st->hasPowerState && st->lastOnBattery != (in->onBattery ? 1 : 0));
+    st->hasPowerState = 1;
+    st->lastOnBattery = in->onBattery ? 1 : 0;
+
+    /* Detect manual screen brightness override before applying new ALS target.
+     * On an AC<->DC transition tick, sync baseline instead of polluting bias. */
     if (in->enableScreen && in->screenValid && st->hasAppliedScreen) {
-        int diff = in->currentScreenPct - st->lastAppliedScreenPct;
-        if (diff >= AURORA_AL_MANUAL_DELTA || diff <= -AURORA_AL_MANUAL_DELTA) {
-            st->screenBiasPct = aurora_al_clamp_int(
-                st->screenBiasPct + diff, AURORA_AL_BIAS_MIN, AURORA_AL_BIAS_MAX);
+        if (powerChanged) {
             st->lastAppliedScreenPct = in->currentScreenPct;
+        } else {
+            int diff = in->currentScreenPct - st->lastAppliedScreenPct;
+            if (diff >= AURORA_AL_MANUAL_DELTA || diff <= -AURORA_AL_MANUAL_DELTA) {
+                int newBias = aurora_al_clamp_int(
+                    st->screenBiasPct + diff, AURORA_AL_BIAS_MIN, AURORA_AL_BIAS_MAX);
+                if (newBias != st->screenBiasPct) {
+                    st->screenBiasPct = newBias;
+                    out->biasChanged = 1;
+                }
+                st->lastAppliedScreenPct = in->currentScreenPct;
+            }
         }
     }
 
@@ -157,8 +179,11 @@ static inline void aurora_auto_light_step(AURORA_AUTO_LIGHT_STATE *st,
 
     if (in->enableScreen && in->screenValid) {
         int basePct = aurora_auto_light_lux_to_screen_pct(smoothLux);
+        int powerOffset = in->onBattery
+            ? aurora_al_clamp_int(in->dcOffsetPct, AURORA_AL_DC_OFFSET_MIN, AURORA_AL_DC_OFFSET_MAX)
+            : 0;
         int desired = aurora_al_clamp_int(
-            basePct + st->screenBiasPct, AURORA_AL_SCREEN_MIN_PCT, AURORA_AL_SCREEN_MAX_PCT);
+            basePct + powerOffset + st->screenBiasPct, AURORA_AL_SCREEN_MIN_PCT, AURORA_AL_SCREEN_MAX_PCT);
         out->rawScreenTargetPct = desired;
 
         int delta = desired - in->currentScreenPct;

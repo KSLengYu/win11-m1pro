@@ -216,6 +216,10 @@ bool AppleCpuFreqLpmBudgetStep(
     uint32_t *OutDomain,
     uint32_t *OutCap);
 
+/* Windows PO_EFFECTIVE_POWER_MODE values: 0 = BatterySaver/EnergySaverHighSavings,
+ * 1 = BetterBattery/EnergySaverStandard/BestPowerEfficiency, 2 = Balanced, ... */
+bool AppleCpuFreqEffectivePowerModeIsLpm(uint32_t Mode);
+
 /* Pure-integer IEEE-754 binary32 -> deci-Celsius conversion (no kernel FPU). */
 bool AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC);
 

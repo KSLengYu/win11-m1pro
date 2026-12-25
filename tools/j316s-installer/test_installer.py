@@ -119,9 +119,35 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertEqual(self.manifest["expected_versions"]["AppleAne"], "0.2.10.0")
         self.assertEqual(self.manifest["expected_versions"]["AppleNvram"], "0.2.0.0")
         self.assertIn("aurora-auto-light.exe", self.manifest["optional_tools"])
+        mic_reg = next(r for r in self.manifest["registry_settings"] if r["name"] == "MicGainShift")
+        self.assertTrue(mic_reg.get("optional"))
         self.assertIn("AppleSdHost", self.manifest["offline_pnp_drivers"])
         self.assertIn("AppleDisplay", self.manifest["postboot_drivers"])
         self.assertIn("oem20.inf", self.manifest["protected_windows_paths"])
+
+    def test_audit_optional_registry_default_and_mismatch(self):
+        snap = {
+            "testsigning": True,
+            "non_ok_devices": [],
+            "drivers": dict(self.manifest["expected_versions"]),
+            "registry": {
+                f"{r['path']}\\{r['name']}": r["value"]
+                for r in self.manifest["registry_settings"]
+                if r["name"] != "MicGainShift"
+            },
+            "calibration_files": {},
+            "mesa_state_exists": True,
+        }
+        res = MOD.audit_windows_snapshot(snap, self.manifest)
+        self.assertTrue(res["ok"], res["errors"])
+        self.assertEqual(res["warnings"], [])
+        self.assertTrue(any("MicGainShift" in n for n in res["notes"]))
+
+        mic_reg = next(r for r in self.manifest["registry_settings"] if r["name"] == "MicGainShift")
+        snap["registry"][f"{mic_reg['path']}\\{mic_reg['name']}"] = 2
+        bad = MOD.audit_windows_snapshot(snap, self.manifest)
+        self.assertFalse(bad["ok"])
+        self.assertTrue(any("MicGainShift" in e for e in bad["errors"]))
 
     def test_partition_plan_valid(self):
         plan, errs = MOD.compute_partition_plan(_mock_disk(200, 80, 100), self.manifest, "MacBookPro18,1")

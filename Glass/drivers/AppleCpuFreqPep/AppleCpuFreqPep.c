@@ -128,12 +128,15 @@ static HANDLE gLpmKey = NULL;   /* service key, kept open for the LowPower* valu
  * trims P-cluster then E-cluster ceilings to stay within budget.
  */
 static volatile LONG gLowPowerActive = 0;
-static volatile LONG gLowPowerSource[3] = { 0, 0, 0 };  /* [0] legacy, [1] energy saver, [2] power scheme */
+static volatile LONG gLowPowerSource[4] = { 0, 0, 0, 0 };  /* [0] legacy, [1] energy saver, [2] power scheme, [3] effective power mode */
 static volatile LONG gLowPowerToggles = 0;
+static volatile LONG gEffectivePowerMode = -1;
+static volatile LONG gEffectivePowerModeReg = 0;
 static ULONG gLowPowerCeilingMhz = 0;
 static ULONG gLowPowerTargetMw = 0;
 static volatile LONG gLowPowerPkgMw = 0;
 static PVOID gPowerSettingHandle[3] = { NULL, NULL, NULL };
+static PO_EPM_HANDLE gEffectivePowerModeHandle = NULL;
 
 /*
  * Standby wake pacing. While the console display is off (Modern Standby, or the display idle
@@ -1569,34 +1572,40 @@ LowPowerTrace(BOOLEAN Force)
     v = (ULONG)InterlockedCompareExchange(&gLowPowerPkgMw, 0, 0);
     RtlInitUnicodeString(&name, L"LowPowerPkgMw");
     (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+    {
+        ULONG srcMask = 0u;
+        for (i = 0; i < 4u; i++) {
+            if (InterlockedCompareExchange(&gLowPowerSource[i], 0, 0) != 0)
+                srcMask |= (1u << i);
+        }
+        RtlInitUnicodeString(&name, L"LowPowerSourceMask");
+        (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &srcMask, sizeof(srcMask));
+    }
+    v = (ULONG)InterlockedCompareExchange(&gEffectivePowerMode, 0, 0);
+    RtlInitUnicodeString(&name, L"EffectivePowerMode");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
+    v = (ULONG)InterlockedCompareExchange(&gEffectivePowerModeReg, 0, 0);
+    RtlInitUnicodeString(&name, L"EffectivePowerModeReg");
+    (VOID)ZwSetValueKey(gLpmKey, &name, 0, REG_DWORD, &v, sizeof(v));
 }
 
-/* PASSIVE_LEVEL; called once at registration with the current value, then on every change. */
-static NTSTATUS
-EnergySaverCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context)
+static VOID
+ApplyLowPowerSource(ULONG Src, ULONG On)
 {
-    ULONG src = (ULONG)(ULONG_PTR)Context;
-    ULONG on = 0u;
     ULONG prevCap[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     LONG active;
     ULONG i;
 
-    UNREFERENCED_PARAMETER(SettingGuid);
-    if (src > 2u)
-        return STATUS_SUCCESS;
-    if (src == 2u) {
-        if (Value != NULL && ValueLength >= sizeof(GUID))
-            on = (RtlCompareMemory(Value, &kMaxPowerSavings, sizeof(GUID)) == sizeof(GUID)) ? 1u : 0u;
-    } else if (Value != NULL && ValueLength >= sizeof(ULONG)) {
-        on = (*(const ULONG *)Value != 0u) ? 1u : 0u;   /* ENERGY_SAVER_STANDARD/HIGH_SAVINGS or legacy 1 */
-    }
-    InterlockedExchange(&gLowPowerSource[src], (LONG)on);
+    if (Src >= 4u)
+        return;
+    InterlockedExchange(&gLowPowerSource[Src], (LONG)On);
     active = (InterlockedCompareExchange(&gLowPowerSource[0], 0, 0) |
               InterlockedCompareExchange(&gLowPowerSource[1], 0, 0) |
-              InterlockedCompareExchange(&gLowPowerSource[2], 0, 0)) ? 1 : 0;
+              InterlockedCompareExchange(&gLowPowerSource[2], 0, 0) |
+              InterlockedCompareExchange(&gLowPowerSource[3], 0, 0)) ? 1 : 0;
     if (InterlockedCompareExchange(&gLowPowerActive, 0, 0) == active) {
         LowPowerTrace(FALSE);
-        return STATUS_SUCCESS;
+        return;
     }
     for (i = 0; i < gProfile->DomainCount; i++)
         prevCap[i] = DomainCapState(i);
@@ -1612,7 +1621,38 @@ EnergySaverCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID C
     for (i = 0; i < gProfile->DomainCount; i++)
         ReapplyDomainCap(i, prevCap[i]);
     LowPowerTrace(TRUE);
+}
+
+/* PASSIVE_LEVEL; called once at registration with the current value, then on every change. */
+static NTSTATUS
+EnergySaverCallback(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context)
+{
+    ULONG src = (ULONG)(ULONG_PTR)Context;
+    ULONG on = 0u;
+
+    UNREFERENCED_PARAMETER(SettingGuid);
+    if (src > 2u)
+        return STATUS_SUCCESS;
+    if (src == 2u) {
+        if (Value != NULL && ValueLength >= sizeof(GUID))
+            on = (RtlCompareMemory(Value, &kMaxPowerSavings, sizeof(GUID)) == sizeof(GUID)) ? 1u : 0u;
+    } else if (Value != NULL && ValueLength >= sizeof(ULONG)) {
+        on = (*(const ULONG *)Value != 0u) ? 1u : 0u;   /* ENERGY_SAVER_STANDARD/HIGH_SAVINGS or legacy 1 */
+    }
+    ApplyLowPowerSource(src, on);
     return STATUS_SUCCESS;
+}
+
+static VOID
+EffectivePowerModeCallback(PO_EFFECTIVE_POWER_MODE Mode, PVOID Context)
+{
+    LONG prevMode;
+
+    UNREFERENCED_PARAMETER(Context);
+    prevMode = InterlockedExchange(&gEffectivePowerMode, (LONG)Mode);
+    ApplyLowPowerSource(3u, AppleCpuFreqEffectivePowerModeIsLpm((uint32_t)Mode) ? 1u : 0u);
+    if (prevMode != (LONG)Mode)
+        LowPowerTrace(TRUE);
 }
 
 static VOID
@@ -1758,6 +1798,35 @@ RegisterEnergySaver(PDEVICE_OBJECT DevObj)
     (VOID)PoRegisterPowerSettingCallback(DevObj, &kPowerSchemePersonality,
                                          EnergySaverCallback, (PVOID)(ULONG_PTR)2u,
                                          &gPowerSettingHandle[2]);
+    {
+        typedef NTSTATUS (NTAPI *PFN_PO_REG_EPM)(
+            ULONG Version,
+            PPO_EFFECTIVE_POWER_MODE_CALLBACK Callback,
+            PVOID Context,
+            PO_EPM_HANDLE *RegistrationHandle,
+            PDEVICE_OBJECT DeviceObject);
+        UNICODE_STRING fnName;
+        PFN_PO_REG_EPM pRegEpm;
+        NTSTATUS epmSt = STATUS_NOT_SUPPORTED;
+
+        RtlInitUnicodeString(&fnName, L"PoRegisterForEffectivePowerModeNotifications");
+        pRegEpm = (PFN_PO_REG_EPM)(ULONG_PTR)MmGetSystemRoutineAddress(&fnName);
+        if (pRegEpm != NULL) {
+            epmSt = pRegEpm(PO_EFFECTIVE_POWER_MODE_V2,
+                            EffectivePowerModeCallback,
+                            NULL,
+                            &gEffectivePowerModeHandle,
+                            DevObj);
+            if (!NT_SUCCESS(epmSt)) {
+                epmSt = pRegEpm(PO_EFFECTIVE_POWER_MODE_V1,
+                                EffectivePowerModeCallback,
+                                NULL,
+                                &gEffectivePowerModeHandle,
+                                DevObj);
+            }
+        }
+        InterlockedExchange(&gEffectivePowerModeReg, NT_SUCCESS(epmSt) ? 1 : 0);
+    }
     LowPowerTrace(TRUE);
 }
 

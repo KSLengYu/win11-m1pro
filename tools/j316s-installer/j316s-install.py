@@ -706,7 +706,10 @@ def audit_windows_snapshot(snapshot: Dict[str, Any], manifest: Dict[str, Any]) -
     for reg in manifest.get("registry_settings", []):
         key = f"{reg['path']}\\{reg['name']}"
         if key.lower() not in reg_actual_ci or reg_actual_ci[key.lower()] is None:
-            warnings.append(f"Registry value missing (optional/defaulted?): {key} (expected {reg['value']})")
+            if reg.get("optional"):
+                notes.append(f"Optional registry value absent (driver default {reg['value']}): {key}")
+            else:
+                warnings.append(f"Registry value missing (optional/defaulted?): {key} (expected {reg['value']})")
             continue
         got = reg_actual_ci[key.lower()]
         if int(got) != int(reg["value"]):
@@ -739,10 +742,18 @@ def fetch_windows_snapshot_ssh(target: str, manifest: Dict[str, Any]) -> Dict[st
         "$ts = ($bcd -match 'testsigning\\s+Yes'); "
         "$bad = @(Get-PnpDevice -PresentOnly | Where-Object { $_.Status -ne 'OK' } | ForEach-Object { @{ instance_id=$_.InstanceId; status=[string]$_.Status } }); "
         "$drvs = @{}; "
-        "Get-PnpDevice -PresentOnly | ForEach-Object { "
-        "  $svc = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_Service').Data; "
-        "  $ver = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion').Data; "
-        "  if ($svc -and $ver -and -not $drvs.ContainsKey([string]$svc)) { $drvs[[string]$svc] = [string]$ver } "
+        "$ids = @(Get-PnpDevice -PresentOnly | Select-Object -ExpandProperty InstanceId); "
+        "if ($ids.Count -gt 0) { "
+        "  $byId = @{}; "
+        "  Get-PnpDeviceProperty -InstanceId $ids -KeyName 'DEVPKEY_Device_Service','DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue | ForEach-Object { "
+        "    if (-not $byId.ContainsKey($_.InstanceId)) { $byId[$_.InstanceId] = @{} }; "
+        "    $byId[$_.InstanceId][$_.KeyName] = $_.Data "
+        "  }; "
+        "  foreach ($ent in $byId.Values) { "
+        "    $svc = $ent['DEVPKEY_Device_Service']; "
+        "    $ver = $ent['DEVPKEY_Device_DriverVersion']; "
+        "    if ($svc -and $ver -and -not $drvs.ContainsKey([string]$svc)) { $drvs[[string]$svc] = [string]$ver } "
+        "  } "
         "}; "
         "$regs = @{}; "
         f"$regSpecs = @({', '.join(reg_pairs)}); "

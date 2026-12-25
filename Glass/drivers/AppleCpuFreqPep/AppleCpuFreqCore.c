@@ -2143,6 +2143,12 @@ AppleCpuFreqSmcFloatBitsToDeciC(uint32_t Bits, int32_t *OutDeciC)
 }
 
 bool
+AppleCpuFreqEffectivePowerModeIsLpm(uint32_t Mode)
+{
+    return (Mode <= 1u);
+}
+
+bool
 AppleCpuFreqSmcFloatBitsToMw(uint32_t Bits, uint32_t *OutMw)
 {
     uint32_t sign = (Bits >> 31) & 1u;

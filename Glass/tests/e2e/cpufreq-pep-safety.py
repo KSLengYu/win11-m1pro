@@ -207,6 +207,12 @@ int main(int argc, char **argv) {
               "LPM without a budget does nothing");
         CHECK(!AppleCpuFreqLpmBudgetStep(&rp.Profile, caps, lpm, 0u, 5000u, &dom, &cap),
               "LPM without a power reading does nothing");
+        CHECK(AppleCpuFreqEffectivePowerModeIsLpm(0u), "EPM 0 (BatterySaver) is LPM");
+        CHECK(AppleCpuFreqEffectivePowerModeIsLpm(1u), "EPM 1 (BetterBattery/BestEff) is LPM");
+        CHECK(!AppleCpuFreqEffectivePowerModeIsLpm(2u), "EPM 2 (Balanced) is not LPM");
+        CHECK(!AppleCpuFreqEffectivePowerModeIsLpm(3u), "EPM 3 (HighPerf) is not LPM");
+        CHECK(!AppleCpuFreqEffectivePowerModeIsLpm(4u), "EPM 4 (MaxPerf) is not LPM");
+        CHECK(!AppleCpuFreqEffectivePowerModeIsLpm(6u), "EPM 6 (MixedReality) is not LPM");
     }
 
     /* 1b. Simulated T8142 hardware transitions: ramp up step-by-step, jump down,
@@ -596,6 +602,10 @@ def main() -> int:
         ),
         "LPM ceilings computed across all domains": "AppleCpuFreqComputeLpmCeilings(" in pep_src,
         "SMC power uses pure-integer mW decoder": "AppleCpuFreqSmcFloatBitsToMw(" in pep_src,
+        "EffectivePowerMode wired": (
+            "PoRegisterForEffectivePowerModeNotifications" in pep_src
+            and "AppleCpuFreqEffectivePowerModeIsLpm(" in pep_src
+        ),
     }
     failed = [k for k, ok in platform_rules.items() if not ok]
     report["stages"].append({"name": "platform-idle-source", "rc": 1 if failed else 0, "failed": failed})

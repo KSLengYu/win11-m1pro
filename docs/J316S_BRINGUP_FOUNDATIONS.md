@@ -10,7 +10,7 @@
 | 风扇转速读取/控制 | 已实测 | `AppleSmcGpio` **0.7.9.0**（`oem71.inf`）+ `AppleSmcSensors` **1.0.8.0**（`oem70.inf`）+ **tools/smc-fan-ctl.c**，重启后双风扇 `set 0/1 2500` 实转 |
 | 屏幕亮度与自动背光 | 已实测 | 手动 `5%` `116.48` -> `10%` `124.23` -> `85%` `151.88`（`CENTER_LUMA`）；新增 `AuroraAutoLight` 服务（**tools/aurora-auto-light/**），联动 `Redbird` ALS、`\\.\LCD` 与键盘背光 |
 | 传感器（`AppleAopSensors`） | 已实测 | **1.0.357.232**（`oem50.inf`），放入 macOS 导出的 `aop-als-cal.bin`（`193` B，不入库）后 `cal=0x7`，`Redbird` `lux=23.94`、`cct=5560.38 K`、`temp=25.62 C` |
-| CPU 调频与双 P 簇 LPM | 已实测 | `AppleCpuFreqPep`（`6a589f7`）`EntryPhase=7`，`LowPowerCappedDomainMask=6`；切换 `GUID_MAX_POWER_SAVINGS` 后 `Active=1`、`CapMhz=2676`、`PkgMw=4357` |
+| CPU 调频与双 P 簇 LPM | 已实测 | `AppleCpuFreqPep` 已接入 `PoRegisterForEffectivePowerModeNotifications`（`EPMReg=1`）；最佳能效 overlay 触发 `EPM=1`、`SrcMask=8`、`Active=1`、`CapMhz=2676`、`CappedMask=6`、`PkgMw=5009`，平衡恢复 `EPM=2`/`3228`，最佳性能 `EPM=4`/`3228` |
 | 麦克风波束成形/降噪 | 已实测并提交 | 提交 `d6d50d5`（`AppleAopMicApo.dll` v7 + `mic-dsp-ctl.exe`） |
 | GPU 离屏共享纹理（`AppleAgxWddm`） | 已实测 | **0.1.960.9**（`oem77.inf`，保留 **oem20.inf** `0.1.960.6` 回滚），配合 `aura` `HV_GPU_TLBI_CTL_MAGIC` HVC，v4 `CASE1..CASE4` 全部 `3686400/3686400` |
 | 左侧 USB-C / USB4 | 已加载，未测 USB4 设备 | `AppleTypeC` **0.4.0.6**（`oem61.inf`）+ `AppleUsb4` **1.1.4.4**（`oem58.inf`） |
@@ -70,4 +70,4 @@
 - `ADRT` 亮度遥测 `pending=1` 滞后到下次 Present。
 - `AppleDisplayExt` **0.1.30.0** 外接 DP 显示器目前仅拉起背光，无画面输出。
 - `tools/j316s-installer/` 尚未在实机走全新磁盘分区安装流程。
-- `AppleCpuFreqPep` 的 `GUID_MAX_POWER_SAVINGS` 电源计划会触发 `LowPowerActive=1`；Windows 11 默认交流电源下的 Best Power Efficiency overlay 与 AC 省电开关未触发 `EnergySaverCallback`。
+- `AppleCpuFreqPep` 已原生响应 Windows 11 最佳能效 overlay（`EPM=1` -> `Active=1`）和 `GUID_MAX_POWER_SAVINGS` 电源计划；交流电源下仅改 `GUID_ENERGY_SAVER_POLICY=1` 仍保持 `EPM=2`、`Active=0`。

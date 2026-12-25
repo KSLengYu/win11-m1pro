@@ -1,6 +1,6 @@
 # J316s Bring-Up 地基与实测状态
 
-2026-12-24 在 `mbp-win` 完成冷启动复测、屏幕亮度摄像头核验与 3 个 SMC 新驱动签包实测；未修改 **Glass/drivers/AppleMcaAudio/**。
+2026-12-24 在 `mbp-win` 完成冷启动复测、双 P 簇低电量模式切换、自动亮度与键盘背光服务、`AppleIsp` **0.3.22.0** 与 `AppleNvram` **0.2.0.0** 实测；未修改 **Glass/drivers/AppleMcaAudio/**。
 
 ## 各项状态
 
@@ -8,15 +8,17 @@
 | :--- | :--- | :--- |
 | 电池百分比准确度 | 已实测 | `AppleSmcBattery` **0.5.3.0**（`oem69.inf`），`Win32_Battery` 返回 `99%`，与 `BRSC=99` 一致 |
 | 风扇转速读取/控制 | 已实测 | `AppleSmcGpio` **0.7.9.0**（`oem71.inf`）+ `AppleSmcSensors` **1.0.8.0**（`oem70.inf`）+ **tools/smc-fan-ctl.c**，重启后双风扇 `set 0/1 2500` 实转 |
-| 屏幕亮度调节 | 已实测（手动） | 摄像头实测 `5%` `116.48` -> `10%` `124.23` -> `85%` `151.88`（`CENTER_LUMA`）；新增 **tools/j316s-brightness-ctl.ps1** |
-| 传感器（`AppleAopSensors`） | 部分实测 | **1.0.357.232**（`oem50.inf`，`ROOT\SYSTEM\0002`），铰链/IMU/四元数/ALS 温度正常；`Redbird` 光照与色温 `n=0`（`Diag[6]=0xC7`，缺 `aop-als-cal.bin`） |
+| 屏幕亮度与自动背光 | 已实测 | 手动 `5%` `116.48` -> `10%` `124.23` -> `85%` `151.88`（`CENTER_LUMA`）；新增 `AuroraAutoLight` 服务（**tools/aurora-auto-light/**），联动 `Redbird` ALS、`\\.\LCD` 与键盘背光 |
+| 传感器（`AppleAopSensors`） | 已实测 | **1.0.357.232**（`oem50.inf`），放入 macOS 导出的 `aop-als-cal.bin`（`193` B，不入库）后 `cal=0x7`，`Redbird` `lux=23.94`、`cct=5560.38 K`、`temp=25.62 C` |
+| CPU 调频与双 P 簇 LPM | 已实测 | `AppleCpuFreqPep`（`6a589f7`）`EntryPhase=7`，`LowPowerCappedDomainMask=6`；切换 `GUID_MAX_POWER_SAVINGS` 后 `Active=1`、`CapMhz=2676`、`PkgMw=4357` |
 | 麦克风波束成形/降噪 | 已实测并提交 | 提交 `d6d50d5`（`AppleAopMicApo.dll` v7 + `mic-dsp-ctl.exe`） |
-| GPU 离屏共享纹理（`AppleAgxWddm`） | 部分通过（未修完） | **0.1.960.7**（`oem67.inf`，保留 **oem20.inf** `0.1.960.6` 回滚），NT 共享句柄 `misc=0x802` 全过，传统 `misc=0x2` 仍有 `PARTIAL`/`STALE_ALIAS` |
-| 左侧 USB-C / USB4 | 已加载，未测 USB4 设备 | `AppleTypeC` **0.4.0.6**（`oem61.inf`）+ `AppleUsb4` **1.1.4.4**（`oem58.inf`）；临时 `adt-dump` 已移除 |
+| GPU 离屏共享纹理（`AppleAgxWddm`） | 已实测 | **0.1.960.9**（`oem77.inf`，保留 **oem20.inf** `0.1.960.6` 回滚），配合 `aura` `HV_GPU_TLBI_CTL_MAGIC` HVC，v4 `CASE1..CASE4` 全部 `3686400/3686400` |
+| 左侧 USB-C / USB4 | 已加载，未测 USB4 设备 | `AppleTypeC` **0.4.0.6**（`oem61.inf`）+ `AppleUsb4` **1.1.4.4**（`oem58.inf`） |
 | 外接 DP 显示器（`dcpext`） | 在研，未出画面 | `AppleDisplayExt` **0.1.30.0**（`oem68.inf`）+ `AppleDisplayExtIdd` **0.1.25.0**（`oem65.inf`），外屏仅亮背光无图像 |
-| 摄像头（`ISP`） | 地基完成，未实测 | `AppleIsp` 接受 `platform_id=3`（J316s），`AppleAdtCore` 支持 T6000/T6020 608 KiB ADT，缺 ACPI 表 |
-| ANE 神经引擎（`H13`） | 地基完成，未实测 | 新增 `AppleAneH13Core` 契约表、16 KiB IOVA/DART 校验与宿主机测试，缺 ACPI 表 |
-| 傻瓜安装器 | 命令行原型，未实机跑 | **tools/j316s-installer/**（`manifest.j316s.json`、`j316s-install.py`、10 条单测） |
+| 摄像头（`AppleIsp`） | 已实测 | **0.3.22.0**（`oem88.inf`，`ROOT\CAMERA\0000`），`calib=1` 全范围 BT.709 `MF RGB32`/`NV12` 与多轮 `isp-capture` 通过 |
+| ANE 神经引擎（`H13`） | 已实测 | **0.2.10.0**（`oem81.inf`，`ROOT\COMPUTEACCELERATOR\0000`），`h13-add2` 与 `h13-conv1x1` 均 `7/7`、`oracle_mismatch=0` |
+| NVRAM / 切回 macOS | 已实测 | `AppleNvram` **0.2.0.0**（`oem86.inf`）+ `aurora-bless.exe`，单次重启直接进 `macOS 26.6.2`（`25G83`） |
+| 傻瓜安装器 | 已实现，未走全新分区安装 | **tools/j316s-installer/**（`a368198`） |
 | 扬声器限幅保护 | 保持未动 | `AppleMcaAudio` **0.4.8.0** 维持 `SpeakerGuardJ316s` `-6.0 dB`（源码上限 `-3.0 dB`） |
 
 ## 2026-12-24 实测数据（mbp-win）
@@ -64,10 +66,8 @@
 
 ## 当前局限
 
-- `AppleAopSensors` 缺少从 macOS `ioreg` 导出的 `aop-als-cal.bin`，`Redbird` 环境光 `lux/cct` 为 `0`，暂无法接自动亮度。
-- `AppleAgxWddm` **0.1.960.7** 传统 `misc=0x2` 共享纹理仍有数据页缓存一致性/陈旧别名问题；`ADRT` 亮度遥测 `pending=1` 滞后到下次 Present。
+- `AppleAopSensors` `Redbird` 环境光与 `AppleIsp` 标定依赖从 macOS 导出的每机独立文件（`aop-als-cal.bin`、`isp_1921_01XX.dat`），不入库。
+- `ADRT` 亮度遥测 `pending=1` 滞后到下次 Present。
 - `AppleDisplayExt` **0.1.30.0** 外接 DP 显示器目前仅拉起背光，无画面输出。
-- `AppleIsp` 和 `AppleAne` 的 T6000/J316s ACPI 表（`ISP.asl`、`ANE.asl`）尚未从实机 ADT 抓取地址与中断号，未写入 `mu/Platform/MacBookPro16Late2021Pkg/`。
-- `AppleDisplay/tests/run-host-tests.sh` 在 macOS 系统 `Python 3.9.6` 下跑尾部 `decode-apple-display-direct-session-v7.py` 会因 `dict | None` 语法报错；C 测试全部通过。
-- `tools/j316s-installer/j316s-install.py` 目前是命令行原型，无 GUI，未在实机走完整装机。
-- `mbp-win` 历史目录 `C:\Aurora\*` 下仍留有 9 份旧 `makecat.exe`（`ANY_PFX=0`）。
+- `tools/j316s-installer/` 尚未在实机走全新磁盘分区安装流程。
+- `AppleCpuFreqPep` 的 `GUID_MAX_POWER_SAVINGS` 电源计划会触发 `LowPowerActive=1`；Windows 11 默认交流电源下的 Best Power Efficiency overlay 与 AC 省电开关未触发 `EnergySaverCallback`。

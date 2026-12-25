@@ -203,7 +203,7 @@
   "expected_versions": {
     "AppleAgxWddm": "0.1.960.9",
     "AppleAne": "0.2.10.0",
-    "AppleIsp": "0.3.20.0",
+    "AppleIsp": "0.3.22.0",
     "AppleMcaAudio": "0.4.8.0",
     "AppleAopAudio": "0.1.357.174",
     "AppleAopSensors": "1.0.357.232",
@@ -233,6 +233,7 @@
     "ane-test.exe",
     "aop-sensors-ctl.exe",
     "usb4-status.exe",
-    "aurora-bless.exe"
+    "aurora-bless.exe",
+    "aurora-auto-light.exe"
   ]
 }

@@ -272,10 +272,10 @@ typedef struct _NTASI_ISP_SURFACE {
     BOOLEAN Mapped;
 } NTASI_ISP_SURFACE, *PNTASI_ISP_SURFACE;
 
-/* Frame buffers submitted to the firmware.  Four rather than sixteen: each
- * 1920x1088 NV12 frame is ~3 MiB of contiguous memory and the firmware only
- * needs enough to keep a pipeline full.  NTASI_ISP_MIN_BUFFERS is 2. */
-#define NTASI_ISP_FRAME_BUFFERS 4u
+/* Frame buffers submitted to the firmware.  Eight (matching
+ * NTASI_ISP_STREAM_MAX_FRAMES) gives ~267 ms of output buffering at 30 fps so
+ * mid-start deferred RAW allocation cannot starve the H13 pipeline. */
+#define NTASI_ISP_FRAME_BUFFERS 8u
 
 /*
  * Meta buffers, and why there are four times as many of them as frames.

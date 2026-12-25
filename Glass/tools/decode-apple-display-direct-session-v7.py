@@ -7,6 +7,7 @@ Layout: drivers/AppleDisplay/AppleDisplayDirectSessionCore.c
 asi_direct_gate_record(). Input is the raw bytes or a hex string (as reg query
 prints it). With --expect FILE (JSON written by the replay test), every key
 in FILE must match the decoded value; exit status 1 otherwise."""
+from __future__ import annotations
 import argparse
 import json
 import re

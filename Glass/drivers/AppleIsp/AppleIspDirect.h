@@ -138,12 +138,17 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
     APPLE_ISP_CHUNK_LIST ExtraChunks;
     APPLE_ISP_CHUNK_LIST SharedChunks[NTASI_ISP_DIRECT_SHARED_MAX];
 
+#define NTASI_ISP_SHARED_ACTIVE   0u
+#define NTASI_ISP_SHARED_RELEASED 1u
+#define NTASI_ISP_SHARED_CACHED   2u
+
     /*
      * SHAREDMALLOC surfaces the firmware has released.  The firmware may
-     * still use one until its stream stops, so it is only marked here and
-     * freed after CH_STOP/BUFFER_RETURN (Linux isp_free_released_surfaces).
+     * still use one until its stream stops, so it is marked RELEASED here,
+     * promoted to CACHED at CH_STOP/BUFFER_RETURN for fast zero-and-reuse on
+     * subsequent CH_START cycles, and evicted only when over the cache cap.
      */
-    BOOLEAN SharedReleased[NTASI_ISP_DIRECT_SHARED_MAX];
+    UCHAR SharedReleased[NTASI_ISP_DIRECT_SHARED_MAX];
     ULONG SharedReleasedCount;
 
     /* ANE peer endpoint (MLVNR) state and surface ID/refcount tables. */

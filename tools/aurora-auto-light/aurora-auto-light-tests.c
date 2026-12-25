@@ -1,0 +1,105 @@
+/* SPDX-License-Identifier: MIT */
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "aurora-auto-light-core.h"
+
+static int g_Run = 0;
+static int g_Fail = 0;
+
+static void check(int cond, const char *msg)
+{
+    g_Run++;
+    if (!cond) {
+        fprintf(stderr, "FAIL: %s\n", msg);
+        g_Fail++;
+    }
+}
+
+int main(void)
+{
+    /* 1. Curve monotonicity & endpoints */
+    check(aurora_auto_light_lux_to_screen_pct(0.0f) == 10, "screen min at 0 lux");
+    check(aurora_auto_light_lux_to_screen_pct(1.0f) == 10, "screen min at 1 lux");
+    check(aurora_auto_light_lux_to_screen_pct(8000.0f) == 100, "screen max at 8000 lux");
+    check(aurora_auto_light_lux_to_screen_pct(50000.0f) == 100, "screen clamped above 8000 lux");
+    int prev = 0;
+    const float samples[] = { 0.5f, 1.0f, 5.0f, 20.0f, 50.0f, 150.0f, 500.0f, 2000.0f, 8000.0f };
+    for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); ++i) {
+        int v = aurora_auto_light_lux_to_screen_pct(samples[i]);
+        check(v >= prev, "screen curve monotonic non-decreasing");
+        prev = v;
+    }
+
+    /* 2. Keyboard backlight ramp & hysteresis */
+    check(aurora_auto_light_lux_to_kbd(0.0f, 0) == 160, "kbd full at 0 lux");
+    check(aurora_auto_light_lux_to_kbd(10.0f, 0) > 48 && aurora_auto_light_lux_to_kbd(10.0f, 0) < 160,
+          "kbd mid ramp at 10 lux");
+    check(aurora_auto_light_lux_to_kbd(20.0f, 0) == 0, "kbd stays off at 20 lux when previously off");
+    check(aurora_auto_light_lux_to_kbd(20.0f, 1) == 48, "kbd stays on at 48 at 20 lux when previously on");
+    check(aurora_auto_light_lux_to_kbd(30.0f, 1) == 48, "kbd stays on at 30 lux (hysteresis)");
+    check(aurora_auto_light_lux_to_kbd(33.0f, 1) == 0, "kbd turns off above 32 lux");
+
+    /* 3. EMA smoothing & smooth screen ramping (max 3%/step) */
+    AURORA_AUTO_LIGHT_STATE st;
+    AURORA_AUTO_LIGHT_INPUT in;
+    AURORA_AUTO_LIGHT_OUTPUT out;
+    memset(&st, 0, sizeof(st));
+    memset(&in, 0, sizeof(in));
+    in.alsValid = 1;
+    in.lux = 100.0f;
+    in.dtMs = 500u;
+    in.screenValid = 1;
+    in.currentScreenPct = 30;
+    in.kbdValid = 1;
+    in.currentKbd = 100;
+    in.kbdMax = 255u;
+    in.enableScreen = 1;
+    in.enableKbd = 1;
+
+    aurora_auto_light_step(&st, &in, &out);
+    check(out.rawScreenTargetPct > 45 && out.rawScreenTargetPct < 65, "100 lux raw target ~56%");
+    check(out.screenChanged == 1 && out.screenTargetPct == 33, "screen ramps max +3% per step");
+    check(out.kbdChanged == 1 && out.kbdTarget == 0, "kbd turns off at 100 lux");
+
+    /* Step multiple times at 100 lux to converge */
+    for (int i = 0; i < 20; ++i) {
+        in.currentScreenPct = out.screenTargetPct;
+        in.currentKbd = out.kbdTarget;
+        aurora_auto_light_step(&st, &in, &out);
+    }
+    int diff = out.rawScreenTargetPct - in.currentScreenPct;
+    if (diff < 0) diff = -diff;
+    check(diff < AURORA_AL_SCREEN_DEADBAND, "converges within deadband");
+    check(out.screenChanged == 0, "no hunting inside deadband");
+
+    /* 4. Manual override bias preservation */
+    int targetBefore = out.rawScreenTargetPct;
+    in.currentScreenPct = st.lastAppliedScreenPct + 15; /* user raises brightness +15% */
+    aurora_auto_light_step(&st, &in, &out);
+    check(st.screenBiasPct == 15, "manual +15% override updates bias");
+    check(out.rawScreenTargetPct == targetBefore + 15 || out.rawScreenTargetPct == 100,
+          "target shifts up by manual bias");
+    check(out.screenChanged == 0, "does not fight user right after manual adjustment");
+
+    /* EMA step jump should be smoothed gradually */
+    in.lux = 4000.0f;
+    in.dtMs = 500u;
+    float logBefore = st.emaLogLux;
+    aurora_auto_light_step(&st, &in, &out);
+    check(st.emaLogLux > logBefore && st.emaLogLux < log10f(4000.0f), "EMA moves gradually toward jump");
+
+    /* 5. Lid-closed guard */
+    in.hingeValid = 1;
+    in.hingeCentiDeg = 500u; /* 5.00 deg closed */
+    in.currentScreenPct = 60;
+    in.currentKbd = 120;
+    aurora_auto_light_step(&st, &in, &out);
+    check(out.lidClosed == 1, "detects lid closed");
+    check(out.screenChanged == 0, "leaves screen untouched when lid closed");
+    check(out.kbdChanged == 1 && out.kbdTarget == 0, "turns off kbd when lid closed");
+
+    printf("aurora-auto-light-tests: %d/%d passed (%d failed)\n", g_Run - g_Fail, g_Run, g_Fail);
+    return g_Fail == 0 ? 0 : 1;
+}

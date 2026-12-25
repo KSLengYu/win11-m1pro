@@ -597,6 +597,15 @@ static NTSTATUS T6000DartInitAndMap(_Inout_ PNTASI_ISP_DEVICE Device)
         AppleIspWr32(dart, T6000_DART_TCR0, T6000_DART_TCR_TRANSLATE);
         AppleIspWr32(dart, T6000_DART_ENABLED_STREAMS,
                      AppleIspRd32(dart, T6000_DART_ENABLED_STREAMS) | 1u);
+        {
+            ULONG preErr = AppleIspRd32(dart, T6000_DART_ERROR);
+            if ((preErr & T6000_DART_ERROR_FLAG) != 0u) {
+                AppleIspWr32(dart, T6000_DART_ERROR, preErr);
+                AppleIspDirectLogStr(s, "DART_PREERR d=0x"); AppleIspDirectLogHex(s, d);
+                AppleIspDirectLogStr(s, " e=0x"); AppleIspDirectLogHex(s, preErr);
+                AppleIspDirectLogStr(s, "\n");
+            }
+        }
     }
 
     s->DartActive = TRUE;
@@ -1321,6 +1330,8 @@ static VOID AppleIspT6000Teardown(_Inout_ PNTASI_ISP_DEVICE Device)
         AppleIspDirectFreeChunkList(&s->SharedChunks[i]);
     }
     Device->SharedSurfaceCount = 0u;
+    s->SharedReleasedCount = 0u;
+    RtlZeroMemory(s->SharedReleased, sizeof(s->SharedReleased));
     AppleIspDirectSurfaceDestroy(Device, &Device->ExtraSurface);
     AppleIspDirectFreeChunkList(&s->ExtraChunks);
     AppleIspDirectSurfaceDestroy(Device, &Device->DataSurface);

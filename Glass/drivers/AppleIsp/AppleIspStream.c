@@ -812,7 +812,8 @@ static FORCEINLINE UCHAR AppleIspClampByte(_In_ LONG Value)
     return (UCHAR)Value;
 }
 
-/* Pure-integer BT.601 NV12 -> top-down BGRA32 (MEDIASUBTYPE_RGB32) conversion. */
+/* Pure-integer full-range BT.709 NV12 -> top-down BGRA32 (MEDIASUBTYPE_RGB32)
+ * matching AppleIspT6000's NTASI_ISP_COLORSPACE_REC709 output (Y=0..255). */
 static VOID AppleIspConvertNv12ToBgra32(_In_reads_bytes_(Stride * Height * 3 / 2) const UCHAR *SrcNv12,
                                         _Out_writes_bytes_(Width * Height * 4) UCHAR *DstBgra,
                                         _In_ ULONG Width,
@@ -831,17 +832,17 @@ static VOID AppleIspConvertNv12ToBgra32(_In_reads_bytes_(Stride * Height * 3 / 2
         for (x = 0; x + 1u < Width; x += 2u) {
             LONG d = (LONG)uvRow[x] - 128;
             LONG e = (LONG)uvRow[x + 1u] - 128;
-            LONG rAdd = 409 * e + 128;
-            LONG gAdd = -100 * d - 208 * e + 128;
-            LONG bAdd = 516 * d + 128;
+            LONG rAdd = 403 * e + 128;
+            LONG gAdd = -48 * d - 120 * e + 128;
+            LONG bAdd = 475 * d + 128;
 
-            LONG c0 = 298 * ((LONG)yRow[x] - 16);
+            LONG c0 = 256 * (LONG)yRow[x];
             dstRow[x * 4u + 0u] = AppleIspClampByte((c0 + bAdd) >> 8);
             dstRow[x * 4u + 1u] = AppleIspClampByte((c0 + gAdd) >> 8);
             dstRow[x * 4u + 2u] = AppleIspClampByte((c0 + rAdd) >> 8);
             dstRow[x * 4u + 3u] = 0xFFu;
 
-            LONG c1 = 298 * ((LONG)yRow[x + 1u] - 16);
+            LONG c1 = 256 * (LONG)yRow[x + 1u];
             dstRow[x * 4u + 4u] = AppleIspClampByte((c1 + bAdd) >> 8);
             dstRow[x * 4u + 5u] = AppleIspClampByte((c1 + gAdd) >> 8);
             dstRow[x * 4u + 6u] = AppleIspClampByte((c1 + rAdd) >> 8);

@@ -1481,6 +1481,7 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
             }
             status = AppleIspDirectCommandSend(device, (ULONG)length, 0u);
             if (!NT_SUCCESS(status)) {
+                device->Direct.NeedColdRestart = TRUE;
                 AppleIspDirectStreamHalt(device);
                 AppleIspAneStreamFailed(device);
                 AppleIspRecordFailure(device, status);
@@ -1492,6 +1493,7 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
                 status = AppleIspDirectStreamSubmit(device, FALSE);
                 if (!NT_SUCCESS(status)) {
                     device->Streaming = TRUE;
+                    device->Direct.NeedColdRestart = TRUE;
                     AppleIspDirectStreamHalt(device);
                     AppleIspAneStreamFailed(device);
                     AppleIspRecordFailure(device, status);

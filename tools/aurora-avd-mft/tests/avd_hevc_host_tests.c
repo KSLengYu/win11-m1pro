@@ -704,11 +704,49 @@ static void test_tiles_layout_and_pack(void)
     printf("[OK] test_tiles_layout_and_pack\n");
 }
 
+static void test_dpb_reset_preserves_slot_iovas(void)
+{
+    struct avd_hevc_dpb dpb;
+    avd_hevc_dpb_init(&dpb);
+    for (uint32_t i = 0; i < AVD_HEVC_MAX_SLOTS; ++i) {
+        dpb.slots[i].comp_iova = 0x10000000ULL + (uint64_t)i * 0x100000ULL;
+        dpb.slots[i].mv_iova = 0x20000000ULL + (uint64_t)i * 0x10000ULL;
+        dpb.slots[i].in_use = true;
+        dpb.slots[i].is_ref = true;
+        dpb.slots[i].needed_for_output = true;
+        dpb.slots[i].poc = 12 + (int32_t)i;
+    }
+    dpb.has_prev_tid0 = true;
+    dpb.prev_tid0_poc_msb = 32;
+    dpb.prev_tid0_poc_lsb = 8;
+    dpb.first_pic_after_eos = false;
+    dpb.cur_slot = 2;
+
+    avd_hevc_dpb_reset(&dpb);
+
+    for (uint32_t i = 0; i < AVD_HEVC_MAX_SLOTS; ++i) {
+        assert(dpb.slots[i].comp_iova == 0x10000000ULL + (uint64_t)i * 0x100000ULL);
+        assert(dpb.slots[i].mv_iova == 0x20000000ULL + (uint64_t)i * 0x10000ULL);
+        assert(!dpb.slots[i].in_use);
+        assert(!dpb.slots[i].is_ref);
+        assert(!dpb.slots[i].needed_for_output);
+        assert(dpb.slots[i].poc == 0);
+    }
+    assert(!dpb.has_prev_tid0);
+    assert(dpb.prev_tid0_poc_msb == 0);
+    assert(dpb.prev_tid0_poc_lsb == 0);
+    assert(dpb.first_pic_after_eos);
+    assert(dpb.cur_slot == -1);
+
+    printf("[OK] test_dpb_reset_preserves_slot_iovas\n");
+}
+
 int main(void)
 {
     test_annexb_and_hvcc_split();
     test_sps_pps_hvcc_and_slice_parsing();
     test_dpb_reorder_and_poc_wrap();
+    test_dpb_reset_preserves_slot_iovas();
     test_t6000_rev4_layout_and_packing();
     test_tiles_layout_and_pack();
     printf("ALL HEVC HOST TESTS PASSED\n");

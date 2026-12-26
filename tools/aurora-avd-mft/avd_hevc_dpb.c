@@ -16,7 +16,13 @@ void avd_hevc_dpb_init(struct avd_hevc_dpb *dpb)
 
 void avd_hevc_dpb_reset(struct avd_hevc_dpb *dpb)
 {
-    memset(dpb->slots, 0, sizeof(dpb->slots));
+    for (uint32_t i = 0; i < AVD_HEVC_MAX_SLOTS; ++i) {
+        uint64_t comp_iova = dpb->slots[i].comp_iova;
+        uint64_t mv_iova = dpb->slots[i].mv_iova;
+        memset(&dpb->slots[i], 0, sizeof(dpb->slots[i]));
+        dpb->slots[i].comp_iova = comp_iova;
+        dpb->slots[i].mv_iova = mv_iova;
+    }
     dpb->has_prev_tid0 = false;
     dpb->prev_tid0_poc_msb = 0;
     dpb->prev_tid0_poc_lsb = 0;

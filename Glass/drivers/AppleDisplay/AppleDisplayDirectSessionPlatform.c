@@ -1822,6 +1822,13 @@ typedef struct _DIRECT_SESSION_RUN {
     uint64_t LastVBlankUs;
     volatile LONG64 LastPrimaryD590Us;
     volatile LONG CursorGraceArmed;
+    volatile LONG64 WakeHoldoffUntilUs;
+    volatile LONG64 WakeArmedAtUs;
+    volatile LONG WakeUnblankPending;
+    volatile LONG WakeHoldoffArms;
+    volatile LONG WakeAtomicCommits;
+    volatile LONG WakeFallbackFlushes;
+    volatile LONG WakeLastCommitUs;
     volatile LONG InRpcWait;
     uint32_t ActiveSourceWidth;
     uint32_t ActiveSourceHeight;
@@ -1867,6 +1874,8 @@ typedef struct _DIRECT_SESSION_RUN {
     UCHAR CrashTail[ASI_DIRECT_CRASHLOG_TAIL_SIZE];
     UCHAR BurstRecord[ASI_DIRECT_OWNER_RECORD_SIZE]; /* item 6, B7 */
 } J813S_RUN, *PDIRECT_SESSION_RUN;
+
+static VOID J813sWriteWakeTelemetry(const J813S_RUN *Run);
 
 static VOID J813sCrashPending(PDIRECT_SESSION_CONTEXT C)
 {
@@ -3102,6 +3111,7 @@ NTSTATUS AppleDisplayDirectSessionGateRun(
  * once DWM stops flipping, standalone 120 Hz cursor swaps resume cleanly. */
 #define J813S_CURSOR_PIGGYBACK_GRACE_120HZ_US UINT64_C(22000)
 #define J813S_CURSOR_PIGGYBACK_GRACE_60HZ_US  UINT64_C(19000)
+#define J813S_WAKE_HOLDOFF_US                 UINT64_C(250000)
 
 static BOOLEAN J813sPinCurrentThreadToPerfCores(
     _Out_ PGROUP_AFFINITY PreviousAffinity)
@@ -3347,6 +3357,7 @@ static VOID J813sServiceThread(PVOID Context)
         SIZE_T Size = 0;
         BOOLEAN Write, Dirty, QueuedAsync = FALSE;
         BOOLEAN HaveEvent = FALSE;
+        BOOLEAN WakeFlushed = FALSE;
         BOOLEAN IrqDriven =
             AppleDisplayDirectIrqActive() &&
             InterlockedCompareExchange(&J813sIrq.Observed, 0, 0) != 0;
@@ -3368,8 +3379,26 @@ static VOID J813sServiceThread(PVOID Context)
                                      : J813S_CURSOR_PIGGYBACK_GRACE_60HZ_US;
         uint64_t LastPrimUs =
             (uint64_t)InterlockedCompareExchange64(&Run->LastPrimaryD590Us, 0, 0);
+        uint64_t WakeUntil =
+            (uint64_t)InterlockedCompareExchange64(&Run->WakeHoldoffUntilUs, 0, 0);
+        BOOLEAN WakePending =
+            InterlockedCompareExchange(&Run->WakeUnblankPending, 0, 0) != 0;
 
-        if (CursorDirty) {
+        if (!PanelOff && WakeUntil != 0u) {
+            if (Slept < WakeUntil) {
+                uint64_t RemainUs = (WakeUntil - Slept) + UINT64_C(100);
+                CursorDeferred = TRUE;
+                if (IrqDriven) {
+                    TargetUs = RemainUs;
+                    if (J813sIrqRingDepth() != 0u)
+                        SkipSleep = TRUE;
+                } else if (RemainUs < TargetUs) {
+                    TargetUs = RemainUs;
+                }
+            } else if (WakePending || CursorDirty) {
+                SkipSleep = TRUE;
+            }
+        } else if (CursorDirty) {
             if (InterlockedCompareExchange(&Run->ExternalOwned, 0, 0) != 0 &&
                 LastPrimUs != 0u && Slept >= LastPrimUs &&
                 (Slept - LastPrimUs) < CursorGraceUs) {
@@ -3548,9 +3577,41 @@ static VOID J813sServiceThread(PVOID Context)
             BOOLEAN InPiggybackGrace =
                 LastPrimNow != 0u && CursorCheckNow >= LastPrimNow &&
                 (CursorCheckNow - LastPrimNow) < CurGraceUs;
+            uint64_t WakeUntilNow =
+                (uint64_t)InterlockedCompareExchange64(&Run->WakeHoldoffUntilUs, 0, 0);
+
+            if (WakeUntilNow != 0u && CursorCheckNow >= WakeUntilNow) {
+                (VOID)InterlockedExchange64(&Run->WakeHoldoffUntilUs, 0);
+                WakeUntilNow = 0u;
+                if (Run->External.active && Run->External.wake_unblank_pending &&
+                    Run->Owner.panel_on && !Run->Suspended &&
+                    !Run->External.pending && !Run->External.cursor_pending &&
+                    !Run->External.event_ready && !Run->External.closed &&
+                    !Run->External.closing) {
+                    int FStatus;
+                    J813sCursorPrepareForSwapLocked(Run, TRUE);
+                    FStatus = asi_direct_external_flush_deferred_wake(
+                        &Run->External, &Run->Owner, Run->Gate);
+                    if (!Run->External.pending && !Run->External.cursor_pending &&
+                        Run->Cursor.PendingValid) {
+                        if (FStatus == ASI_DIRECT_SESSION_OK)
+                            J813sCursorOnSwapCompleteLocked(Run);
+                        else
+                            J813sCursorOnSwapFailedLocked(Run, 0u);
+                    }
+                    (VOID)InterlockedExchange(
+                        &Run->WakeUnblankPending,
+                        Run->External.wake_unblank_pending ? 1 : 0);
+                    (VOID)InterlockedIncrement(&Run->WakeFallbackFlushes);
+                    WakeFlushed = TRUE;
+                } else if (!Run->External.wake_unblank_pending) {
+                    (VOID)InterlockedExchange(&Run->WakeUnblankPending, 0);
+                }
+            }
 
             if (Run->Cursor.Ready && Run->Owner.panel_on && !Run->Suspended &&
-                Run->External.active &&
+                Run->External.active && WakeUntilNow == 0u &&
+                !Run->External.wake_unblank_pending &&
                 !Run->External.pending && !Run->External.cursor_pending &&
                 !Run->External.event_ready && !Run->External.closed &&
                 !Run->External.closing && !InPiggybackGrace &&
@@ -3597,6 +3658,8 @@ static VOID J813sServiceThread(PVOID Context)
                                   Run->External.active ? 1 : 0);
         PriorServiceUs = J813sClampUs(J813sNowUs(NULL) - Now);
         J813sUnlock(Run);
+        if (WakeFlushed && KeGetCurrentIrql() == PASSIVE_LEVEL)
+            J813sWriteWakeTelemetry(Run);
         if (HaveEvent)
             J813sDeliver(Run);
         PriorRecordUs = 0;
@@ -3878,6 +3941,7 @@ NTSTATUS AppleDisplayDirectOwnerSetPanelPower(_In_ BOOLEAN On)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
     int Status;
+    BOOLEAN WriteWakeTelem = FALSE;
 
     if (Run == NULL)
         return STATUS_SUCCESS;
@@ -3896,16 +3960,40 @@ NTSTATUS AppleDisplayDirectOwnerSetPanelPower(_In_ BOOLEAN On)
             if (!Run->External.cursor_pending)
                 J813sCursorOnSwapCompleteLocked(Run);
         }
-        J813sCursorOnPanelPowerLocked(Run, On);
-        Status = asi_direct_external_panel_power(&Run->External, &Run->Owner,
-                                               Run->Gate, On ? 1 : 0);
-        if (On && Status == ASI_DIRECT_SESSION_OK && Run->C.S2rEnabled &&
-            !(Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF) && Run->C.S2rSavedIrqArmed) {
-            (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
-            Run->C.S2rSavedIrqArmed = 0;
+        if (!On) {
+            (VOID)InterlockedExchange64(&Run->WakeHoldoffUntilUs, 0);
+            (VOID)InterlockedExchange(&Run->WakeUnblankPending, 0);
+            J813sCursorOnPanelPowerLocked(Run, FALSE);
+            Status = asi_direct_external_panel_power(&Run->External, &Run->Owner,
+                                                   Run->Gate, 0);
+        } else {
+            Status = asi_direct_external_panel_power_deferred_wake(
+                &Run->External, &Run->Owner, Run->Gate);
+            if (Status == ASI_DIRECT_SESSION_OK && Run->C.S2rEnabled &&
+                !(Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF) &&
+                Run->C.S2rSavedIrqArmed) {
+                (VOID)InterlockedExchange(&J813sIrq.Armed, 1);
+                Run->C.S2rSavedIrqArmed = 0;
+            }
+            if (Status == ASI_DIRECT_SESSION_OK &&
+                Run->External.wake_unblank_pending) {
+                uint64_t NowUs = J813sNowUs(NULL);
+                KIRQL OldIrql;
+                if (Run->Cursor.Ready) {
+                    KeAcquireSpinLock(&Run->Cursor.Lock, &OldIrql);
+                    if (Run->Cursor.ShapeValid)
+                        Run->Cursor.DesiredGen++;
+                    KeReleaseSpinLock(&Run->Cursor.Lock, OldIrql);
+                }
+                (VOID)InterlockedExchange64(&Run->WakeArmedAtUs, (LONGLONG)NowUs);
+                (VOID)InterlockedExchange64(
+                    &Run->WakeHoldoffUntilUs,
+                    (LONGLONG)(NowUs + J813S_WAKE_HOLDOFF_US));
+                (VOID)InterlockedExchange(&Run->WakeUnblankPending, 1);
+                (VOID)InterlockedIncrement(&Run->WakeHoldoffArms);
+                WriteWakeTelem = TRUE;
+            }
         }
-        if (On && Status == ASI_DIRECT_SESSION_OK && Run->Cursor.PendingValid)
-            J813sCursorOnSwapCompleteLocked(Run);
         if (!Run->External.pending && !Run->External.cursor_pending)
             (VOID)InterlockedExchange(&Run->PendingSwap, 0);
     } else {
@@ -3922,6 +4010,8 @@ NTSTATUS AppleDisplayDirectOwnerSetPanelPower(_In_ BOOLEAN On)
     }
     InterlockedExchange(&Run->Dirty, 1);
     J813sUnlock(Run);
+    if (WriteWakeTelem && KeGetCurrentIrql() == PASSIVE_LEVEL)
+        J813sWriteWakeTelemetry(Run);
     if (Run->C.S2rEnabled && KeGetCurrentIrql() == PASSIVE_LEVEL)
         J813sWriteS2rTelemetry(Run->Session, &Run->C);
     (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
@@ -4284,6 +4374,8 @@ VOID AppleDisplayDirectOwnerStop(VOID)
 static VOID J813sStopLocked(PDIRECT_SESSION_RUN Run)
 {
     Run->Stopped = TRUE;
+    (VOID)InterlockedExchange64(&Run->WakeHoldoffUntilUs, 0);
+    (VOID)InterlockedExchange(&Run->WakeUnblankPending, 0);
     if (Run->Cursor.Ready) {
         KIRQL OldIrql;
         KeAcquireSpinLock(&Run->Cursor.Lock, &OldIrql);
@@ -4368,6 +4460,31 @@ static VOID J813sWriteResumeTelemetry(const J813S_RUN *Run)
     ZwClose(Key);
 }
 
+static VOID J813sWriteWakeTelemetry(const J813S_RUN *Run)
+{
+    HANDLE Key = NULL;
+    static const PCWSTR Names[4] = {
+        L"WakeHoldoffArms", L"WakeAtomicCommits",
+        L"WakeFallbackFlushes", L"WakeLastCommitUs",
+    };
+    ULONG Vals[4];
+
+    if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    Vals[0] = (ULONG)InterlockedCompareExchange((volatile LONG *)&Run->WakeHoldoffArms, 0, 0);
+    Vals[1] = (ULONG)InterlockedCompareExchange((volatile LONG *)&Run->WakeAtomicCommits, 0, 0);
+    Vals[2] = (ULONG)InterlockedCompareExchange((volatile LONG *)&Run->WakeFallbackFlushes, 0, 0);
+    Vals[3] = (ULONG)InterlockedCompareExchange((volatile LONG *)&Run->WakeLastCommitUs, 0, 0);
+    if (!NT_SUCCESS(J813sOpenParamsKey(KEY_SET_VALUE, &Key)))
+        return;
+    for (ULONG i = 0; i < 4u; i++) {
+        UNICODE_STRING Name;
+        RtlInitUnicodeString(&Name, Names[i]);
+        (VOID)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Vals[i], sizeof(ULONG));
+    }
+    ZwClose(Key);
+}
+
 VOID AppleDisplayDirectOwnerSuspend(VOID)
 {
     PDIRECT_SESSION_RUN Run = J813sOwner;
@@ -4375,8 +4492,11 @@ VOID AppleDisplayDirectOwnerSuspend(VOID)
     if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
     J813sLock(Run);
-    if (!Run->Stopped)
+    if (!Run->Stopped) {
         Run->Suspended = TRUE;
+        (VOID)InterlockedExchange64(&Run->WakeHoldoffUntilUs, 0);
+        (VOID)InterlockedExchange(&Run->WakeUnblankPending, 0);
+    }
     J813sUnlock(Run);
 }
 
@@ -4780,6 +4900,7 @@ NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     NTSTATUS Status;
     BOOLEAN WakeService = FALSE;
     BOOLEAN HaveEvent = FALSE;
+    BOOLEAN WriteWakeTelem = FALSE;
     if (Run == NULL || SwapId == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     *SwapId = 0;
@@ -4794,6 +4915,8 @@ NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     } else {
         uint32_t FrameDoneBefore =
             Run->Session != NULL ? Run->Session->frame_done_count : 0u;
+        BOOLEAN WasWakeHoldoff =
+            (InterlockedCompareExchange64(&Run->WakeHoldoffUntilUs, 0, 0) != 0);
         (VOID)InterlockedExchange(&Run->InRpcWait, 1);
         if (Run->External.cursor_pending) {
             (VOID)asi_direct_external_settle_cursor(&Run->External);
@@ -4807,6 +4930,21 @@ NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
         Status = J813sExternalStatus(asi_direct_external_present(&Run->External,
             (uint64_t)(ULONG_PTR)Handle, Run->Owner.saved_nits, SwapId));
         (VOID)InterlockedExchange(&Run->InRpcWait, 0);
+        if (!Run->External.wake_unblank_pending) {
+            (VOID)InterlockedExchange(&Run->WakeUnblankPending, 0);
+            if (WasWakeHoldoff) {
+                uint64_t ArmedUs =
+                    (uint64_t)InterlockedCompareExchange64(&Run->WakeArmedAtUs, 0, 0);
+                uint64_t NowUs = J813sNowUs(NULL);
+                (VOID)InterlockedExchange64(&Run->WakeHoldoffUntilUs, 0);
+                if (ArmedUs != 0u && NowUs >= ArmedUs) {
+                    (VOID)InterlockedExchange(
+                        &Run->WakeLastCommitUs, (LONG)J813sClampUs(NowUs - ArmedUs));
+                }
+                (VOID)InterlockedIncrement(&Run->WakeAtomicCommits);
+                WriteWakeTelem = TRUE;
+            }
+        }
         if (Run->Session != NULL &&
             Run->Session->frame_done_count != FrameDoneBefore) {
             uint64_t DoneNow = J813sNowUs(NULL);
@@ -4834,6 +4972,8 @@ NTSTATUS AppleDisplayDirectScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     HaveEvent = Run->External.event_ready != 0;
     (VOID)InterlockedExchange(&Run->ExternalOwned, Run->External.active ? 1 : 0);
     J813sUnlock(Run);
+    if (WriteWakeTelem)
+        J813sWriteWakeTelemetry(Run);
     if (WakeService)
         (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
     if (HaveEvent)

@@ -5492,6 +5492,113 @@ static void run_scaled_external_scanout(void)
     CHECK(asi_direct_external_reconfigure(&ext, token, 256u, 192u, 1024u) == 0);
 }
 
+static void test_external_deferred_wake(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
+    static struct asi_direct_gate gate;
+    static struct asi_direct_owner owner;
+    static struct asi_direct_external b;
+    struct apple_display_present_completion e;
+    uint64_t a = 0, c = 0, dva = 0;
+    uint32_t id1 = 0, id2 = 0, id3 = 0, submit_ret = 0, retired = 9;
+    unsigned swaps_before;
+
+    start_for_5d(&sc);
+    serve(100000);
+    memset(&gate, 0, sizeof(gate));
+    memset(ext_expected, 0, sizeof(ext_expected));
+    gate.arm = ASI_DIRECT_GATE_ARM_H;
+    CHECK(asi_direct_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_direct_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+                                          FB_W, FB_H, FB_STRIDE) == 0);
+    asi_direct_external_init(&b);
+    CHECK(asi_direct_external_acquire(&b, &session, &owner) == 0);
+    for (unsigned k = 0; k < 2u; k++) {
+        ext_expected[k].bytes = page_alloc((size_t)EXT_PAGES * PAGE);
+        ext_expected[k].seed = 0xd3000000u + k;
+        for (uint32_t n = 0; n < EXT_PAGES; n++) {
+            uint64_t pa = UINT64_C(0x10d00000000) + (uint64_t)k * 0x10000000u +
+                (uint64_t)(EXT_PAGES - n) * PAGE * 2u;
+            uint32_t *words = (uint32_t *)(void *)(ext_expected[k].bytes +
+                                                  (size_t)n * PAGE);
+            ext_expected[k].pages[n] = pa;
+            map_page(pa, (uint8_t *)(void *)words);
+            for (uint32_t w = 0; w < PAGE / 4u; w++)
+                words[w] = ext_word(ext_expected[k].seed, n, w);
+        }
+    }
+    CHECK(asi_direct_external_map(&b, ext_expected[0].pages, EXT_PAGES,
+              FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &a, &dva) == 0);
+    ext_expected[0].dva = dva;
+    CHECK(asi_direct_external_map(&b, ext_expected[1].pages, EXT_PAGES,
+              FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &c, &dva) == 0);
+    ext_expected[1].dva = dva;
+
+    CHECK(external_submit(&b, c, owner.saved_nits, &id1) == 0 && id1 != 0);
+    serve(20000);
+    CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id1 && b.current == c);
+
+    /* 1. D3 -> deferred D0 wake sends ZERO stale-frame swaps. */
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 0) == 0 && !owner.panel_on);
+    swaps_before = sim.swaps_started;
+    CHECK(asi_direct_external_panel_power_deferred_wake(&b, &owner, &gate) == 0);
+    CHECK(owner.panel_on && b.wake_unblank_pending && sim.swaps_started == swaps_before);
+
+    /* 2. Brightness change during holdoff defers without unblanking stale c. */
+    CHECK(asi_direct_external_set_brightness(&b, &owner, 210) == 0);
+    CHECK(owner.saved_nits == 210 && b.wake_unblank_pending &&
+          sim.swaps_started == swaps_before);
+
+    /* 3. Standalone cursor swap during holdoff is rejected. */
+    CHECK(asi_direct_external_cursor_present(&b, &owner, &submit_ret) ==
+          ASI_DIRECT_SESSION_ERR_BUSY);
+    CHECK(b.wake_unblank_pending && sim.swaps_started == swaps_before);
+
+    /* 4. First DWM flip atomically unblanks new frame a at 210 nits and retires c. */
+    CHECK(external_submit(&b, a, owner.saved_nits, &id2) == 0 && id2 > id1);
+    CHECK(!b.wake_unblank_pending && sim.swaps_started == swaps_before + 1u);
+    serve(20000);
+    CHECK(asi_direct_external_event(&b, &e) && e.swap_id == id2 && b.current == a &&
+          sim.last_present_nits == 210);
+    CHECK(asi_direct_external_retired(&b, c, &retired) == 0 && retired);
+
+    /* 5. Timeout fallback without any DWM flip restores current surface a and
+     *    re-allows standalone cursor swaps. */
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 0) == 0 && !owner.panel_on);
+    swaps_before = sim.swaps_started;
+    CHECK(asi_direct_external_panel_power_deferred_wake(&b, &owner, &gate) == 0);
+    CHECK(b.wake_unblank_pending && sim.swaps_started == swaps_before);
+    CHECK(asi_direct_external_flush_deferred_wake(&b, &owner, &gate) == 0);
+    CHECK(!b.wake_unblank_pending && sim.swaps_started == swaps_before + 1u &&
+          b.current == a && !b.closed);
+    CHECK(asi_direct_external_cursor_present(&b, &owner, &submit_ret) == 0);
+    serve(20000);
+    CHECK(!b.cursor_pending && !b.closed);
+
+    /* 6. D3 during holdoff clears wake_unblank_pending cleanly. */
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 0) == 0 && !owner.panel_on);
+    CHECK(asi_direct_external_panel_power_deferred_wake(&b, &owner, &gate) == 0);
+    CHECK(b.wake_unblank_pending);
+    CHECK(asi_direct_external_panel_power(&b, &owner, &gate, 0) == 0);
+    CHECK(!owner.panel_on && !b.wake_unblank_pending && !b.closed);
+
+    CHECK(asi_direct_external_quiesce(&b, &session, &owner) == ASI_DIRECT_SESSION_ERR_BUSY);
+    serve(20000);
+    CHECK(asi_direct_external_event(&b, &e) && b.current == 0);
+    CHECK(asi_direct_external_quiesce(&b, &session, &owner) == 0 && owner.panel_on);
+    CHECK(asi_direct_external_unmap(&b, a) == 0 && asi_direct_external_unmap(&b, c) == 0);
+    CHECK(asi_direct_external_stop_ready(&b, &owner) == 0);
+    CHECK(sim.violations == 0 && session.whole_sid0 == 0);
+    (void)id3;
+
+    for (unsigned k = 0; k < 2u; k++) {
+        for (uint32_t n = 0; n < EXT_PAGES; n++)
+            unmap_page(ext_expected[k].pages[n]);
+        free(ext_expected[k].bytes);
+    }
+    memset(ext_expected, 0, sizeof(ext_expected));
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : getenv("J813_SESSION_REPLAY_DIR");
@@ -5526,6 +5633,7 @@ int main(int argc, char **argv)
     for (unsigned fault = 0; fault < 9u; fault++)
         run_external_scanout(dir, fault);
     run_external_brightness_and_sleep();
+    test_external_deferred_wake();
     run_cold_restart(dir);
     run_cold_restart_refused();
     run_cold_restart_fails();

@@ -400,8 +400,10 @@ int asi_direct_external_present(struct asi_direct_external *b, uint64_t token,
     status = asi_direct_session_present_scanout(b->session,
         f != NULL ? &f->fb : &b->inherited, nits, &r);
     b->published_id = NULL;
-    if (!b->pending) /* exact reentrant D590 wins */
+    if (!b->pending) { /* exact reentrant D590 wins */
+        b->wake_unblank_pending = 0;
         return 0;
+    }
     if (b->pending_id == 0) {
         b->pending = 0; /* no A408 was issued */
         if (f != NULL && token != b->current) {
@@ -412,6 +414,7 @@ int asi_direct_external_present(struct asi_direct_external *b, uint64_t token,
         if (!healthy(b)) b->closed = 1;
         return status;
     }
+    b->wake_unblank_pending = 0;
     if (status != 0) {
         if (r.submit_ret != 0) { /* syntactically valid rejection */
             if (f != NULL && token != b->current) {
@@ -529,7 +532,7 @@ int asi_direct_external_set_brightness(struct asi_direct_external *b,
     if (nits > b->session->board->panel_max_nits)
         nits = b->session->board->panel_max_nits;
     o->last_brightness_nits = nits;
-    if (!o->panel_on) {
+    if (!o->panel_on || b->wake_unblank_pending) {
         o->saved_nits = nits;
         o->brightness_deferred++;
         o->last_brightness_status = ASI_DIRECT_SESSION_OK;
@@ -602,6 +605,7 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
     }
     if (!on) {
         uint32_t level = o->saved_nits;
+        b->wake_unblank_pending = 0;
         if (o->brightness_sets == 0) {
             if (s->client.nits_valid && s->client.reported_nits != 0)
                 level = s->client.reported_nits;
@@ -701,6 +705,124 @@ int asi_direct_external_panel_power(struct asi_direct_external *b,
         }
         o->panel_on = 1;
         o->restores++;
+        b->wake_unblank_pending = 0;
+    }
+    o->last_change_us = s->ops.now_us(s->opaque) - s->start_us;
+    o->last_status = ASI_DIRECT_SESSION_OK;
+    o->late_seen = s->late_submits_accepted;
+    return ASI_DIRECT_SESSION_OK;
+}
+
+int asi_direct_external_panel_power_deferred_wake(
+    struct asi_direct_external *b, struct asi_direct_owner *o,
+    struct asi_direct_gate *g)
+{
+    struct asi_direct_session *s;
+    uint32_t level;
+    int status;
+
+    if (b == NULL || o == NULL || g == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    o->d0_requests++;
+    if (!b->active || b->closed || b->closing || !healthy_for_power_on(b)) {
+        o->last_status = ASI_DIRECT_SESSION_ERR_STATE;
+        return o->last_status;
+    }
+    s = b->session;
+    if (o->panel_on != 0 &&
+        o->late_seen == s->late_submits_accepted &&
+        s->s2r_state == ASI_DIRECT_S2R_RUNNING) {
+        o->redundant_requests++;
+        o->last_status = ASI_DIRECT_SESSION_OK;
+        return ASI_DIRECT_SESSION_OK;
+    }
+    if (s->s2r_state == ASI_DIRECT_S2R_RUNNING) {
+        status = settle_pending(b);
+        if (status != ASI_DIRECT_SESSION_OK) {
+            o->last_status = status;
+            return status;
+        }
+    }
+    level = o->saved_nits;
+    if (level == 0)
+        level = ASI_DIRECT_RESTORE_DEFAULT_NITS;
+    if (level > s->board->panel_max_nits)
+        level = s->board->panel_max_nits;
+    o->saved_nits = level;
+
+    g->sleep.after_reports = g->sleep.nits_after = 0;
+    g->sleep.after_mnits_reports = g->sleep.after_last_millinits = 0;
+    s->window = &o->on_window;
+    if (s->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
+        s->s2r_state == ASI_DIRECT_S2R_IDLE_OR_STOPPED ||
+        s->s2r_state == ASI_DIRECT_S2R_FAULTED ||
+        s->s2r_state == ASI_DIRECT_S2R_REFUSED_OFF) {
+        status = asi_direct_session_s2r_resume(s);
+        if (status != ASI_DIRECT_SESSION_OK) {
+            s->window = &o->off_window;
+            o->restore_failures++;
+            o->last_status = status;
+            return status;
+        }
+    }
+    o->panel_on = 1;
+    o->restores++;
+    b->wake_unblank_pending = 1;
+    o->last_change_us = s->ops.now_us(s->opaque) - s->start_us;
+    o->last_status = ASI_DIRECT_SESSION_OK;
+    o->late_seen = s->late_submits_accepted;
+    return ASI_DIRECT_SESSION_OK;
+}
+
+int asi_direct_external_flush_deferred_wake(
+    struct asi_direct_external *b, struct asi_direct_owner *o,
+    struct asi_direct_gate *g)
+{
+    struct asi_direct_session *s;
+    const struct asi_direct_scanout *fb;
+    uint32_t level;
+    int status;
+
+    if (b == NULL || o == NULL || g == NULL)
+        return ASI_DIRECT_SESSION_ERR_ARGUMENT;
+    if (!b->wake_unblank_pending)
+        return ASI_DIRECT_SESSION_OK;
+    if (!b->active || b->closed || b->closing || !healthy(b) || !o->panel_on) {
+        b->wake_unblank_pending = 0;
+        o->last_status = ASI_DIRECT_SESSION_ERR_STATE;
+        return o->last_status;
+    }
+    if (b->pending || b->cursor_pending || b->event_ready || b->internal_op)
+        return ASI_DIRECT_SESSION_ERR_BUSY;
+    s = b->session;
+    fb = active_surface(b, o);
+    level = o->saved_nits;
+    if (level == 0)
+        level = ASI_DIRECT_RESTORE_DEFAULT_NITS;
+    if (level > s->board->panel_max_nits)
+        level = s->board->panel_max_nits;
+
+    b->internal_op = 1;
+    b->internal_id = 0;
+    b->internal_done = 0;
+    status = asi_direct_session_present_scanout(s, fb, level, &g->sleep.restore);
+    if (status == ASI_DIRECT_SESSION_OK && !b->internal_done) {
+        (void)asi_direct_session_wait_swap(s, &g->sleep.restore,
+                                         ASI_DIRECT_SWAP_COMPLETE_US);
+    }
+    if (status == ASI_DIRECT_SESSION_OK && !b->internal_done &&
+        g->sleep.restore.submitted) {
+        b->closed = 1;
+        status = ASI_DIRECT_SESSION_ERR_BUSY;
+    }
+    b->internal_op = 0;
+    b->internal_id = 0;
+    b->internal_done = 0;
+    b->wake_unblank_pending = 0;
+    if (status != ASI_DIRECT_SESSION_OK) {
+        o->restore_failures++;
+        o->last_status = status;
+        return status;
     }
     o->last_change_us = s->ops.now_us(s->opaque) - s->start_us;
     o->last_status = ASI_DIRECT_SESSION_OK;
@@ -735,6 +857,7 @@ int asi_direct_external_cold_restarted(struct asi_direct_external *b)
     b->internal_done = 0;
     b->cursor_pending = 0;
     b->cursor_id = 0;
+    b->wake_unblank_pending = 0;
     b->last_id = b->session->client.last_swap_id;
     if (b->closing && !b->restore_complete)
         b->closed = 1; /* the restore swap died with the old firmware */
@@ -755,7 +878,8 @@ int asi_direct_external_cursor_present(struct asi_direct_external *b,
         return ASI_DIRECT_SESSION_ERR_ARGUMENT;
     if (!b->active || b->closed || b->closing || !healthy(b) || !o->panel_on)
         return ASI_DIRECT_SESSION_ERR_STATE;
-    if (b->pending || b->cursor_pending || b->event_ready || b->internal_op)
+    if (b->pending || b->cursor_pending || b->event_ready || b->internal_op ||
+        b->wake_unblank_pending)
         return ASI_DIRECT_SESSION_ERR_BUSY;
     fb = active_surface(b, o);
     level = o->saved_nits != 0u ? o->saved_nits : ASI_DIRECT_RESTORE_DEFAULT_NITS;
@@ -802,6 +926,7 @@ int asi_direct_external_quiesce(struct asi_direct_external *b,
     if (b->closed || !healthy(b))
         return ASI_DIRECT_SESSION_ERR_BUSY;
     if (b->restore_complete) return 0;
+    b->wake_unblank_pending = 0;
     if (b->cursor_pending && settle_cursor(b) != ASI_DIRECT_SESSION_OK)
         return ASI_DIRECT_SESSION_ERR_BUSY;
     if (b->pending || b->event_ready)

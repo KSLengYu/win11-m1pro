@@ -30,6 +30,9 @@ struct asi_direct_external {
     /* Async cursor-only swap serialized with primary flips. */
     uint32_t cursor_id;
     uint8_t cursor_pending;
+    /* Set by deferred D0 wake so the first DWM flip (or 250 ms fallback)
+     * unblanks atomically with the new frame and cursor plane. */
+    uint8_t wake_unblank_pending;
 };
 void asi_direct_external_init(struct asi_direct_external *b);
 int asi_direct_external_acquire(struct asi_direct_external *b,
@@ -57,6 +60,16 @@ int asi_direct_external_set_brightness(struct asi_direct_external *b,
     struct asi_direct_owner *o, uint32_t nits);
 int asi_direct_external_panel_power(struct asi_direct_external *b,
     struct asi_direct_owner *o, struct asi_direct_gate *g, int on);
+/* Resume display domains on D0 without re-presenting the stale pre-sleep
+ * surface b->current; sets wake_unblank_pending so the first external present
+ * (or asi_direct_external_flush_deferred_wake after holdoff) unblanks. */
+int asi_direct_external_panel_power_deferred_wake(
+    struct asi_direct_external *b, struct asi_direct_owner *o,
+    struct asi_direct_gate *g);
+/* Fallback unblank after a deferred D0 wake holdoff expires with no DWM flip. */
+int asi_direct_external_flush_deferred_wake(
+    struct asi_direct_external *b, struct asi_direct_owner *o,
+    struct asi_direct_gate *g);
 /* After asi_direct_session_restart_cold: an in-flight external swap is
  * reported ABANDONED, internal and cursor swaps are dropped and the swap id
  * floor follows the new firmware. The caller then re-presents with

@@ -73,6 +73,23 @@ namespace AuroraNotchGuard {
             uint dwEventThread,
             uint dwmsEventTime);
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct DISPLAY_DEVICE {
+            public int cb;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string DeviceName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string DeviceString;
+            public int StateFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string DeviceID;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string DeviceKey;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern bool EnumDisplayDevices(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
 
@@ -132,6 +149,156 @@ namespace AuroraNotchGuard {
         }
     }
 
+    static class NotchGeometry {
+        public static bool IsNotchedPanelSize(Rectangle bounds) {
+            if (bounds.Width == 3456 && bounds.Height == 2234)
+                return true;
+            if (bounds.Width >= 2560 && (bounds.Width % 16) == 0) {
+                int below = (bounds.Width / 16) * 10;
+                int diff = bounds.Height - below;
+                if (diff >= 32 && diff <= 96)
+                    return true;
+            }
+            return false;
+        }
+
+        public static Rectangle? FindNotchedScreenBounds(out Screen matchedScreen) {
+            matchedScreen = null;
+            Screen[] screens = Screen.AllScreens;
+            for (int i = 0; i < screens.Length; i++) {
+                Native.DISPLAY_DEVICE dd = new Native.DISPLAY_DEVICE();
+                dd.cb = Marshal.SizeOf(typeof(Native.DISPLAY_DEVICE));
+                if (Native.EnumDisplayDevices(screens[i].DeviceName, 0, ref dd, 0)) {
+                    if (!string.IsNullOrEmpty(dd.DeviceID) &&
+                        dd.DeviceID.IndexOf("APP1414", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        matchedScreen = screens[i];
+                        return screens[i].Bounds;
+                    }
+                }
+            }
+            for (int i = 0; i < screens.Length; i++) {
+                if (IsNotchedPanelSize(screens[i].Bounds)) {
+                    matchedScreen = screens[i];
+                    return screens[i].Bounds;
+                }
+            }
+            return null;
+        }
+
+        public static Rectangle[] GetAllBounds() {
+            Screen[] screens = Screen.AllScreens;
+            Rectangle[] all = new Rectangle[screens.Length];
+            for (int i = 0; i < screens.Length; i++)
+                all[i] = screens[i].Bounds;
+            return all;
+        }
+
+        public static bool HasUpperMonitorCovering(Rectangle notchedBounds, Rectangle[] allBounds, int winLeft, int winRight) {
+            if (allBounds == null)
+                return false;
+            for (int i = 0; i < allBounds.Length; i++) {
+                Rectangle other = allBounds[i];
+                if (other == notchedBounds)
+                    continue;
+                if (other.Bottom <= notchedBounds.Top + 4 &&
+                    other.Right > winLeft && other.Left < winRight &&
+                    other.Right > notchedBounds.Left && other.Left < notchedBounds.Right) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static bool ShouldClampFullscreen(Rectangle b, int notchHeight, Native.RECT rc) {
+            if (rc.right <= b.Left || rc.left >= b.Right || rc.bottom <= b.Top || rc.top >= b.Bottom)
+                return false;
+            int safeTop = b.Top + notchHeight;
+            return rc.left <= b.Left + 2 &&
+                   rc.right >= b.Right - 2 &&
+                   rc.bottom >= b.Bottom - 2 &&
+                   rc.top >= b.Top - 16 &&
+                   rc.top < safeTop;
+        }
+
+        public static bool ShouldClampNormalMove(Rectangle b, Rectangle[] allBounds, int notchHeight, Native.RECT rc) {
+            if (rc.right <= b.Left || rc.left >= b.Right || rc.bottom <= b.Top || rc.top >= b.Bottom)
+                return false;
+            int safeTop = b.Top + notchHeight;
+            if (rc.bottom >= b.Bottom - 2 || rc.top >= safeTop)
+                return false;
+            if (rc.top < b.Top && HasUpperMonitorCovering(b, allBounds, rc.left, rc.right))
+                return false;
+            return true;
+        }
+
+        public static bool NeedsFullscreenMask(Rectangle b, int notchHeight, Native.RECT rc) {
+            int safeTop = b.Top + notchHeight;
+            return rc.left <= b.Left + 2 &&
+                   rc.right >= b.Right - 2 &&
+                   rc.bottom >= b.Bottom - 2 &&
+                   rc.top >= b.Top - 16 &&
+                   rc.top <= safeTop + 2;
+        }
+
+        static Native.RECT MkRect(int l, int t, int r, int b) {
+            Native.RECT rc;
+            rc.left = l;
+            rc.top = t;
+            rc.right = r;
+            rc.bottom = b;
+            return rc;
+        }
+
+        public static int RunSelfTest() {
+            int fail = 0;
+            Action<string, bool, bool> check = (name, got, exp) => {
+                if (got != exp) {
+                    Console.WriteLine("FAIL " + name + " got=" + got + " exp=" + exp);
+                    fail++;
+                } else {
+                    Console.WriteLine("PASS " + name);
+                }
+            };
+
+            int nh = 74;
+            Rectangle internal0 = new Rectangle(0, 0, 3456, 2234);
+            Rectangle upper = new Rectangle(0, -1440, 2560, 1440);
+            Rectangle[] single = new Rectangle[] { internal0 };
+            Rectangle[] stackedUpper = new Rectangle[] { internal0, upper };
+            Rectangle side = new Rectangle(-2560, 0, 2560, 1440);
+            Rectangle[] sideBySide = new Rectangle[] { internal0, side };
+            Rectangle extPrimary = new Rectangle(0, 0, 2560, 1440);
+            Rectangle internalBelow = new Rectangle(0, 1440, 3456, 2234);
+            Rectangle[] extAbove = new Rectangle[] { extPrimary, internalBelow };
+
+            // 1. Single monitor normal clamp
+            check("1_single_normal", ShouldClampNormalMove(internal0, single, nh, MkRect(100, 20, 1200, 800)), true);
+            // 2. Stacked upper, window completely on upper
+            check("2_upper_only_normal", ShouldClampNormalMove(internal0, stackedUpper, nh, MkRect(100, -1200, 1200, -200)), false);
+            check("2_upper_only_fs", ShouldClampFullscreen(internal0, nh, MkRect(100, -1200, 1200, -200)), false);
+            // 3. Stacked upper, window dragged upward straddling seam
+            check("3_upper_straddle_normal", ShouldClampNormalMove(internal0, stackedUpper, nh, MkRect(100, -150, 1200, 650)), false);
+            // 4. Stacked upper, window dropped inside internal notch band
+            check("4_upper_internal_notch_normal", ShouldClampNormalMove(internal0, stackedUpper, nh, MkRect(100, 30, 1200, 800)), true);
+            // 5. Stacked upper, fullscreen on internal vs spanning both
+            check("5_upper_fs_internal", ShouldClampFullscreen(internal0, nh, MkRect(0, 0, 3456, 2234)), true);
+            check("5_upper_fs_span", ShouldClampFullscreen(internal0, nh, MkRect(0, -1440, 3456, 2234)), false);
+            // 6. Side-by-side, window pushed above internal top bezel (no upper monitor)
+            check("6_side_above_top_normal", ShouldClampNormalMove(internal0, sideBySide, nh, MkRect(100, -10, 1200, 700)), true);
+            // 7. External primary above, internal below
+            check("7_ext_primary_on_ext", ShouldClampNormalMove(internalBelow, extAbove, nh, MkRect(100, 20, 1200, 800)), false);
+            check("7_ext_primary_straddle", ShouldClampNormalMove(internalBelow, extAbove, nh, MkRect(100, 1300, 1200, 2000)), false);
+            check("7_ext_primary_internal_notch", ShouldClampNormalMove(internalBelow, extAbove, nh, MkRect(100, 1460, 1200, 2200)), true);
+            // Bonus: NeedsFullscreenMask check for upper vs internal
+            check("mask_internal_fs", NeedsFullscreenMask(internal0, nh, MkRect(0, 0, 3456, 2234)), true);
+            check("mask_span_fs", NeedsFullscreenMask(internal0, nh, MkRect(0, -1440, 3456, 2234)), false);
+            // Bonus: window straddling upper beyond upper's right edge (no upper monitor covering win)
+            check("8_upper_no_x_overlap", ShouldClampNormalMove(internal0, stackedUpper, nh, MkRect(2700, -10, 3400, 700)), true);
+
+            return fail == 0 ? 0 : 1;
+        }
+    }
+
     class NotchForm : Form {
         const string LogPath = @"C:\Aurora\NotchGuard.log";
         int callbackMsg;
@@ -144,6 +311,9 @@ namespace AuroraNotchGuard {
         System.Windows.Forms.Timer pollTimer;
         bool positioning;
         bool maskOpaque;
+        bool hasNotchedScreen;
+        Rectangle notchedBounds;
+        string lastLoggedState;
 
         IntPtr lastClampHwnd = IntPtr.Zero;
         long lastClampTick;
@@ -288,12 +458,44 @@ namespace AuroraNotchGuard {
             appBarRegistered = false;
         }
 
+        void LogStateDedup(string key, string msg) {
+            if (lastLoggedState == key)
+                return;
+            lastLoggedState = key;
+            Log(msg);
+        }
+
         void SetAppBarPosition() {
             if (positioning) return;
             positioning = true;
             try {
-                Rectangle b = Screen.PrimaryScreen.Bounds;
+                Screen matchedScreen;
+                Rectangle? found = NotchGeometry.FindNotchedScreenBounds(out matchedScreen);
+                if (!found.HasValue) {
+                    hasNotchedScreen = false;
+                    if (maskOpaque) {
+                        maskOpaque = false;
+                        Opacity = 0.0;
+                    }
+                    if (appBarRegistered)
+                        UnregisterAppBar();
+                    LogStateDedup("none", "No active notched panel detected; AppBar unregistered");
+                    return;
+                }
+
+                Rectangle b = found.Value;
+                hasNotchedScreen = true;
+                notchedBounds = b;
                 currentNotchHeight = ComputeNotchHeight(b);
+
+                if (!appBarRegistered) {
+                    Native.APPBARDATA reg = new Native.APPBARDATA();
+                    reg.cbSize = Marshal.SizeOf(typeof(Native.APPBARDATA));
+                    reg.hWnd = Handle;
+                    reg.uCallbackMessage = callbackMsg;
+                    Native.SHAppBarMessage(Native.ABM_NEW, ref reg);
+                    appBarRegistered = true;
+                }
 
                 Native.APPBARDATA abd = new Native.APPBARDATA();
                 abd.cbSize = Marshal.SizeOf(typeof(Native.APPBARDATA));
@@ -320,10 +522,17 @@ namespace AuroraNotchGuard {
                     h,
                     Native.SWP_NOACTIVATE | Native.SWP_FRAMECHANGED);
 
-                Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-                Log("Bounds=" + b.Width + "x" + b.Height + " notchH=" + currentNotchHeight +
+                Rectangle wa = matchedScreen != null ? matchedScreen.WorkingArea : b;
+                string key = b.Left + "," + b.Top + "," + b.Width + "x" + b.Height + "|" +
+                             currentNotchHeight + "|" +
+                             wa.Left + "," + wa.Top + "," + wa.Width + "x" + wa.Height + "|" +
+                             abd.rc.left + "," + abd.rc.top + "," + abd.rc.right + "," + abd.rc.bottom;
+                LogStateDedup(key,
+                    "Notched=" + b.Left + "," + b.Top + " " + b.Width + "x" + b.Height +
+                    " notchH=" + currentNotchHeight +
                     " AppBar=(" + abd.rc.left + "," + abd.rc.top + "," + abd.rc.right + "," + abd.rc.bottom + ")" +
-                    " WorkingArea=(" + wa.Left + "," + wa.Top + "," + wa.Width + "," + wa.Height + ") transparent=1 fullscreenClamp=1");
+                    " WorkingArea=(" + wa.Left + "," + wa.Top + "," + wa.Width + "," + wa.Height + ")" +
+                    " transparent=1 fullscreenClamp=1 multiMon=1");
             } finally {
                 positioning = false;
             }
@@ -377,22 +586,19 @@ namespace AuroraNotchGuard {
         }
 
         void TryClampWindow(IntPtr hwnd, bool allowNormalMoveClamp) {
-            if (!IsClampableAppWindow(hwnd))
+            if (!hasNotchedScreen || !IsClampableAppWindow(hwnd))
                 return;
 
             Native.RECT rc;
             if (!Native.GetWindowRect(hwnd, out rc))
                 return;
 
-            Rectangle b = Screen.PrimaryScreen.Bounds;
+            Rectangle b = notchedBounds;
             int safeTop = b.Top + currentNotchHeight;
             int safeHeight = b.Height - currentNotchHeight;
 
-            if (rc.right <= b.Left || rc.left >= b.Right)
-                return;
-
-            // True fullscreen window covering monitor bounds including notch band.
-            if (rc.left <= b.Left + 2 && rc.right >= b.Right - 2 && rc.bottom >= b.Bottom - 2 && rc.top < safeTop) {
+            // True fullscreen window covering notched monitor bounds including notch band.
+            if (NotchGeometry.ShouldClampFullscreen(b, currentNotchHeight, rc)) {
                 if (!ShouldAllowFullscreenClamp(hwnd))
                     return;
                 Native.SetWindowPos(
@@ -412,7 +618,8 @@ namespace AuroraNotchGuard {
             }
 
             // Normal unmaximized window slipped into the notch band on move/resize end.
-            if (allowNormalMoveClamp && !Native.IsZoomed(hwnd) && rc.bottom < b.Bottom - 2 && rc.top < safeTop) {
+            if (allowNormalMoveClamp && !Native.IsZoomed(hwnd) &&
+                NotchGeometry.ShouldClampNormalMove(b, NotchGeometry.GetAllBounds(), currentNotchHeight, rc)) {
                 Native.SetWindowPos(
                     hwnd,
                     IntPtr.Zero,
@@ -425,15 +632,22 @@ namespace AuroraNotchGuard {
         }
 
         void UpdateFullscreenMask() {
-            Rectangle b = Screen.PrimaryScreen.Bounds;
-            int safeTop = b.Top + currentNotchHeight;
+            if (!hasNotchedScreen) {
+                if (maskOpaque) {
+                    maskOpaque = false;
+                    Opacity = 0.0;
+                }
+                return;
+            }
+
+            Rectangle b = notchedBounds;
             bool needOpaque = false;
 
             IntPtr fg = Native.GetForegroundWindow();
             if (IsClampableAppWindow(fg)) {
                 Native.RECT rc;
                 if (Native.GetWindowRect(fg, out rc)) {
-                    if (rc.left <= b.Left + 2 && rc.right >= b.Right - 2 && rc.bottom >= b.Bottom - 2 && rc.top <= safeTop + 2)
+                    if (NotchGeometry.NeedsFullscreenMask(b, currentNotchHeight, rc))
                         needOpaque = true;
                 }
             }
@@ -493,11 +707,14 @@ namespace AuroraNotchGuard {
 
     static class Program {
         [STAThread]
-        static void Main(string[] args) {
+        static int Main(string[] args) {
+            if (args.Length > 0 && string.Equals(args[0], "--self-test", StringComparison.OrdinalIgnoreCase)) {
+                return NotchGeometry.RunSelfTest();
+            }
             bool createdNew;
             using (Mutex mutex = new Mutex(true, @"Local\AuroraNotchGuard", out createdNew)) {
                 if (!createdNew)
-                    return;
+                    return 0;
                 try {
                     Native.SetProcessDpiAwarenessContext(Native.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 } catch {
@@ -512,6 +729,7 @@ namespace AuroraNotchGuard {
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new NotchForm(forced));
             }
+            return 0;
         }
     }
 }

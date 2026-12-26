@@ -437,14 +437,22 @@ static void put_positioned_rect(uint8_t *record, uint32_t offset,
 
 static void pack_linear_surface(uint8_t *surface, uint32_t surface_id,
                                 uint32_t width, uint32_t height,
-                                uint32_t stride, uint32_t buffer_size)
+                                uint32_t stride, uint32_t buffer_size,
+                                uint32_t fourcc, uint8_t xfer_func,
+                                uint8_t colorspace)
 {
     memset(surface, 0, ASI_DCPEP_IOSURFACE_V13_5_SIZE);
     /* DCP_FORMAT_BGRA is fourcc('A','R','G','B'), serialized little-endian
      * as the ASCII bytes "ARGB" (iomfb_plane.h / m1n1 FourCC). */
-    memcpy(surface + IOSURFACE_FORMAT_OFFSET, "ARGB", 4);
-    surface[IOSURFACE_XFER_FUNC_OFFSET] = 13u; /* SDR */
-    surface[IOSURFACE_COLORSPACE_OFFSET] = 1u;
+    if (fourcc != 0u) {
+        put_u32le(surface + IOSURFACE_FORMAT_OFFSET, fourcc);
+    } else {
+        memcpy(surface + IOSURFACE_FORMAT_OFFSET, "ARGB", 4);
+    }
+    surface[IOSURFACE_XFER_FUNC_OFFSET] =
+        (xfer_func != 0u) ? xfer_func : (uint8_t)ASI_DCPEP_XFER_SDR;
+    surface[IOSURFACE_COLORSPACE_OFFSET] =
+        (colorspace != 0u) ? colorspace : (uint8_t)ASI_DCPEP_CS_BT601;
     put_u32le(surface + IOSURFACE_STRIDE_OFFSET, stride);
     surface[IOSURFACE_PIX_SIZE_OFFSET] = 4u;
     surface[IOSURFACE_PEL_W_OFFSET] = 1u;
@@ -660,12 +668,15 @@ int asi_dcpep_swap_submit_v13_5_pack(
         if (index == slot) {
             pack_linear_surface(surface, config->surface_id, config->width,
                                 config->height, config->stride,
-                                (uint32_t)buffer_size64);
+                                (uint32_t)buffer_size64,
+                                config->surface_fourcc,
+                                config->surface_xfer_func,
+                                config->surface_colorspace);
         } else if (config->cursor_visible && index == cursor_slot) {
             pack_linear_surface(
                 surface, config->cursor_surface_id, config->cursor_width,
                 config->cursor_height, config->cursor_stride,
-                config->cursor_stride * config->cursor_height);
+                config->cursor_stride * config->cursor_height, 0u, 0u, 0u);
         } else {
             memset(surface, 0, ASI_DCPEP_IOSURFACE_V13_5_SIZE);
         }

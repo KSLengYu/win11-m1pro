@@ -367,6 +367,44 @@ static int DoIomfb(void)
     return 0;
 }
 
+static int DoHdr(int modeArg)
+{
+    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("ERR: CreateFile(%s) failed: %lu\n", APPLE_DISPEXT_WIN32_DEVICE_NAME, GetLastError());
+        return 1;
+    }
+    DWORD br = 0;
+    if (modeArg >= 0) {
+        APPLE_DISPEXT_HDR_REQ req;
+        req.EnableHdr = (uint32_t)(modeArg ? 1u : 0u);
+        if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_SET_HDR_MODE, &req, sizeof(req), NULL, 0, &br, NULL)) {
+            printf("ERR: IOCTL_SET_HDR_MODE(%u) failed: %lu\n", req.EnableHdr, GetLastError());
+            CloseHandle(h);
+            return 1;
+        }
+    }
+    APPLE_DISPEXT_HDR_INFO info;
+    memset(&info, 0, sizeof(info));
+    if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_HDR_INFO, NULL, 0, &info, sizeof(info), &br, NULL)) {
+        printf("ERR: IOCTL_GET_HDR_INFO failed: %lu\n", GetLastError());
+        CloseHandle(h);
+        return 1;
+    }
+    CloseHandle(h);
+    char fcc[5];
+    fcc[0] = (char)(info.SurfaceFourcc & 0xFFu);
+    fcc[1] = (char)((info.SurfaceFourcc >> 8) & 0xFFu);
+    fcc[2] = (char)((info.SurfaceFourcc >> 16) & 0xFFu);
+    fcc[3] = (char)((info.SurfaceFourcc >> 24) & 0xFFu);
+    fcc[4] = '\0';
+    printf("HDR: Supported=%u Active=%u HdrIdx=%u SdrIdx=%u ActiveIdx=%u Fourcc=%s\n",
+           info.Supported, info.Active, info.HdrColorIdx, info.SdrColorIdx,
+           info.ActiveColorIdx, fcc);
+    return 0;
+}
+
 static int DoStress(uint32_t frames, uint32_t delayMs)
 {
     HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
@@ -707,6 +745,14 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "iomfb") == 0) {
         return DoIomfb();
     }
+    if (strcmp(argv[1], "hdr") == 0) {
+        int m = -1;
+        if (argc >= 3) {
+            if (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "1") == 0) m = 1;
+            else if (strcmp(argv[2], "off") == 0 || strcmp(argv[2], "0") == 0) m = 0;
+        }
+        return DoHdr(m);
+    }
     if (strcmp(argv[1], "stress") == 0) {
         uint32_t frames = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 2000u;
         uint32_t delayMs = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 0u;
@@ -718,7 +764,7 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "install-root") == 0 && argc >= 4) {
         return DoInstallRoot(argv[2], argv[3]);
     }
-    printf("Usage: dispext_ctl.exe [status | iomfb | perf | crashlog | trace | stress [n] [ms] | edid | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
+    printf("Usage: dispext_ctl.exe [status | iomfb | hdr [on|off] | perf | crashlog | trace | stress [n] [ms] | edid | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
     return 1;
 }
 

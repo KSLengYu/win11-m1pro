@@ -431,6 +431,13 @@ int asi_dcpep_cb_parse(const uint8_t *chan_buf, size_t chan_buf_len, uint32_t of
 #define ASI_DCPEP_CURSOR_SURFACE_MAX_WIDTH 128u
 #define ASI_DCPEP_CURSOR_SURFACE_MAX_HEIGHT 128u
 
+#define ASI_DCPEP_FOURCC_BGRA  UINT32_C(0x42475241) /* "ARGB" LE bytes */
+#define ASI_DCPEP_FOURCC_L10R  UINT32_C(0x6C313072) /* "r01l" LE bytes (ARGB2101010) */
+#define ASI_DCPEP_XFER_SDR     13u
+#define ASI_DCPEP_XFER_HDR     16u
+#define ASI_DCPEP_CS_BT601     1u
+#define ASI_DCPEP_CS_BT2020    9u
+
 struct asi_dcpep_swap_submit_v13_5 {
     uint32_t swap_id;
     uint32_t surface_id;
@@ -468,6 +475,10 @@ struct asi_dcpep_swap_submit_v13_5 {
     uint32_t cursor_dst_y;
     uint32_t cursor_rect_width;
     uint32_t cursor_rect_height;
+    /* Optional linear primary surface format overrides; 0 uses BGRA/SDR/BT601. */
+    uint32_t surface_fourcc;
+    uint8_t  surface_xfer_func;
+    uint8_t  surface_colorspace;
 };
 
 /* Validate all geometry/timestamp/backlight invariants without writing the

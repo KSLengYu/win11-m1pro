@@ -383,6 +383,9 @@ typedef struct _DISPEXT_CONTEXT {
     uint32_t ColorModeCount;
     uint32_t ActiveTimingIdx;
     uint32_t ActiveColorIdx;
+    BOOLEAN  HdrActive;
+    uint32_t SdrColorIdx;
+    uint32_t HdrColorIdx;
     uint32_t LayerFmt;
     uint32_t LayerColorspace;
     uint32_t LayerEotf;
@@ -396,6 +399,7 @@ typedef struct _DISPEXT_CONTEXT {
     uint32_t PendingFb;
     uint32_t InFlightFb;
     uint32_t ModeGen;
+    PEPROCESS LastPresentProcess;
 
     /* High-resolution timers for backbuffer retirement and iBoot polling */
     PEX_TIMER RetireTimer;
@@ -515,6 +519,7 @@ static VOID DispExtInvalidatePendingAndMarkDirty(_Inout_ PDISPEXT_CONTEXT Ctx)
     KeWaitForSingleObject(&Ctx->FbLock, Executive, KernelMode, FALSE, NULL);
     Ctx->ModeGen++;
     Ctx->PendingFb = DISPEXT_FB_NONE;
+    Ctx->LastPresentProcess = NULL;
     DispExtMarkAllFbFullDirtyLocked(Ctx);
     KeReleaseMutex(&Ctx->FbLock, FALSE);
 }
@@ -3340,6 +3345,11 @@ static NTSTATUS DispExtIomfbDoSwap(
     Cfg.stride = Ctx->Status.ActiveStride;
     Cfg.use_timestamps = false;
     Cfg.use_backlight = false;
+    if (Ctx->HdrActive) {
+        Cfg.surface_fourcc = ASI_DCPEP_FOURCC_L10R;
+        Cfg.surface_xfer_func = (uint8_t)ASI_DCPEP_XFER_HDR;
+        Cfg.surface_colorspace = (uint8_t)ASI_DCPEP_CS_BT2020;
+    }
 
     Rc = asi_dcpep_swap_submit_v13_5_pack(&Cfg, Head->IomfbA408InBuf);
     if (Rc != ASI_DCPEP_OK) {
@@ -4972,6 +4982,8 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         uint32_t Count = 0;
         uint32_t BestColor = 0;
         uint32_t BestColorScore = 0;
+        uint32_t BestHdrColor = 0xFFFFFFFFu;
+        uint32_t BestHdrScore = 0u;
         (void)asi_dcp_ib_color_modes_count_parse(Body, BodyLen, &Count);
         if (Count > 16u) Count = 16u;
         Ctx->ColorModeCount = Count;
@@ -4997,6 +5009,13 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                         } else {
                             CScore = 20u;
                         }
+                        if (Col == 3u && Eotf == 2u && Bpp >= 40u) {
+                            uint32_t HScore = Bpp;
+                            if (HScore > BestHdrScore) {
+                                BestHdrScore = HScore;
+                                BestHdrColor = i;
+                            }
+                        }
                     } else if (Enc == ASI_DCP_ENC_YCBCR_444 && Col == ASI_DCP_CLR_BT601_709 &&
                                Eotf == ASI_DCP_EOTF_GAMMA_SDR && Bpp == 32u) {
                         CScore = 100u;
@@ -5009,6 +5028,9 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             }
         }
         Ctx->ActiveColorIdx = BestColor;
+        Ctx->SdrColorIdx = BestColor;
+        Ctx->HdrColorIdx = BestHdrColor;
+        Ctx->HdrActive = FALSE;
     }
 
     Ctx->ActiveTimingIdx = BestIdx;
@@ -6130,6 +6152,118 @@ static VOID DispExtEvtIoDeviceControl(
         break;
     }
 
+    case IOCTL_APPLE_DISPEXT_GET_HDR_INFO: {
+        APPLE_DISPEXT_HDR_INFO *OutHdr = NULL;
+        if (OutputBufferLength < sizeof(APPLE_DISPEXT_HDR_INFO)) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(APPLE_DISPEXT_HDR_INFO), (PVOID *)&OutHdr, NULL);
+        if (!NT_SUCCESS(Status)) break;
+        RtlZeroMemory(OutHdr, sizeof(*OutHdr));
+        OutHdr->Supported = (Ctx->HdrColorIdx < Ctx->ColorModeCount) ? 1u : 0u;
+        OutHdr->Active = Ctx->HdrActive ? 1u : 0u;
+        OutHdr->HdrColorIdx = Ctx->HdrColorIdx;
+        OutHdr->SdrColorIdx = Ctx->SdrColorIdx;
+        OutHdr->ActiveColorIdx = Ctx->ActiveColorIdx;
+        OutHdr->SurfaceFourcc = Ctx->HdrActive ? ASI_DCPEP_FOURCC_L10R : ASI_DCPEP_FOURCC_BGRA;
+        BytesReturned = sizeof(APPLE_DISPEXT_HDR_INFO);
+        break;
+    }
+
+    case IOCTL_APPLE_DISPEXT_SET_HDR_MODE: {
+        APPLE_DISPEXT_HDR_REQ *HdrReq = NULL;
+        if (InputBufferLength < sizeof(APPLE_DISPEXT_HDR_REQ)) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        Status = WdfRequestRetrieveInputBuffer(Request, sizeof(APPLE_DISPEXT_HDR_REQ), (PVOID *)&HdrReq, NULL);
+        if (!NT_SUCCESS(Status)) break;
+        {
+            LARGE_INTEGER LockTmo;
+            LockTmo.QuadPart = -(5000LL * 10000LL);
+            if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+                Status = STATUS_DEVICE_BUSY;
+                break;
+            }
+        }
+        if (Ctx->Status.State != APPLE_DISPEXT_STATE_STREAMING || Ctx->ActiveHead == NULL) {
+            Status = STATUS_DEVICE_NOT_READY;
+        } else {
+            BOOLEAN WantHdr = (HdrReq->EnableHdr != 0u) ? TRUE : FALSE;
+            uint32_t TargetColorIdx = WantHdr ? Ctx->HdrColorIdx : Ctx->SdrColorIdx;
+            if (TargetColorIdx >= Ctx->ColorModeCount) {
+                Status = STATUS_NOT_SUPPORTED;
+            } else if (WantHdr != Ctx->HdrActive || Ctx->ActiveColorIdx != TargetColorIdx) {
+                PDISPEXT_HEAD Head = Ctx->ActiveHead;
+                uint8_t Req[128];
+                size_t ReqLen = asi_dcp_ib_set_mode_pack(
+                    Ctx->RawTimingModes[Ctx->ActiveTimingIdx],
+                    Ctx->RawColorModes[TargetColorIdx],
+                    Req);
+                int rc = DispExtIbootCmd(Head, ASI_DCP_IB_OP_SET_MODE, Req, ReqLen, NULL, 0u, NULL, TRUE);
+                if (rc != ASI_DCP_IBOOT_RUNTIME_OK) {
+                    Ctx->Status.LastError = rc;
+                    Status = STATUS_IO_DEVICE_ERROR;
+                } else {
+                    ULONG Polls;
+                    uint32_t Back = (Ctx->FrontFb + 1u) % DISPEXT_FB_COUNT;
+                    uint32_t Black = WantHdr ? 0xC0000000u : 0xFF000000u;
+                    for (Polls = 0u; Polls < 10u; Polls++) {
+                        DispExtPumpOnce(Head);
+                        DispExtDrainAllRx(Head);
+                        DispExtSleepMs(2u);
+                    }
+                    Ctx->ActiveColorIdx = TargetColorIdx;
+                    Ctx->HdrActive = WantHdr;
+                    Head->IomfbFirstSwapClearDone = FALSE;
+                    if (Ctx->Fb[Back].CpuVa != NULL &&
+                        (uint64_t)Ctx->Status.ActiveHeight * (uint64_t)Ctx->Status.ActiveStride <= Ctx->Fb[Back].Size) {
+                        uint32_t y, x;
+                        uint32_t W = Ctx->Status.ActiveWidth;
+                        uint32_t H = Ctx->Status.ActiveHeight;
+                        uint32_t Stride = Ctx->Status.ActiveStride;
+                        for (y = 0u; y < H; y++) {
+                            uint32_t *Row = (uint32_t *)(Ctx->Fb[Back].CpuVa + (size_t)y * Stride);
+                            for (x = 0u; x < W; x++) Row[x] = Black;
+                        }
+                        DispExtDrainWriteCombine();
+                        Status = DispExtSwapBuffer(Ctx, Head, Back);
+                    } else {
+                        Status = DispExtSwapBuffer(Ctx, Head, Ctx->FrontFb);
+                    }
+                    if (!NT_SUCCESS(Status) && WantHdr) {
+                        size_t RbLen = asi_dcp_ib_set_mode_pack(
+                            Ctx->RawTimingModes[Ctx->ActiveTimingIdx],
+                            Ctx->RawColorModes[Ctx->SdrColorIdx],
+                            Req);
+                        Ctx->HdrActive = FALSE;
+                        Ctx->ActiveColorIdx = Ctx->SdrColorIdx;
+                        Head->IomfbFirstSwapClearDone = FALSE;
+                        (void)DispExtIbootCmd(Head, ASI_DCP_IB_OP_SET_MODE, Req, RbLen, NULL, 0u, NULL, TRUE);
+                        Status = STATUS_IO_DEVICE_ERROR;
+                    } else if (NT_SUCCESS(Status)) {
+                        DispExtInvalidatePendingAndMarkDirty(Ctx);
+                    }
+                }
+            }
+        }
+        if (NT_SUCCESS(Status) && OutputBufferLength >= sizeof(APPLE_DISPEXT_HDR_INFO)) {
+            APPLE_DISPEXT_HDR_INFO *OutHdr = NULL;
+            if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(APPLE_DISPEXT_HDR_INFO), (PVOID *)&OutHdr, NULL))) {
+                OutHdr->Supported = (Ctx->HdrColorIdx < Ctx->ColorModeCount) ? 1u : 0u;
+                OutHdr->Active = Ctx->HdrActive ? 1u : 0u;
+                OutHdr->HdrColorIdx = Ctx->HdrColorIdx;
+                OutHdr->SdrColorIdx = Ctx->SdrColorIdx;
+                OutHdr->ActiveColorIdx = Ctx->ActiveColorIdx;
+                OutHdr->SurfaceFourcc = Ctx->HdrActive ? ASI_DCPEP_FOURCC_L10R : ASI_DCPEP_FOURCC_BGRA;
+                BytesReturned = sizeof(APPLE_DISPEXT_HDR_INFO);
+            }
+        }
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        break;
+    }
+
     case IOCTL_APPLE_DISPEXT_GET_PERF: {
         APPLE_DISPEXT_PERF *OutPerf = NULL;
         if (OutputBufferLength < sizeof(APPLE_DISPEXT_PERF)) {
@@ -6832,6 +6966,15 @@ static VOID DispExtHandlePresentFast(
                 return;
             }
 
+            {
+                PEPROCESS CurProc = PsGetCurrentProcess();
+                if (Ctx->LastPresentProcess != CurProc) {
+                    Ctx->LastPresentProcess = CurProc;
+                    DispExtMarkAllFbFullDirtyLocked(Ctx);
+                    Req.Flags |= APPLE_DISPEXT_PRESENT_FAST_FULL;
+                }
+            }
+
             Direct = DispExtUsesDirectScanout(Ctx);
             ActiveW = Ctx->Status.ActiveWidth;
             ActiveH = Ctx->Status.ActiveHeight;
@@ -7326,6 +7469,7 @@ static NTSTATUS DispExtEvtDeviceAdd(
 
     Ctx->PortIndex = 0u;
     Ctx->UseSetSurface = 1u;
+    Ctx->HdrColorIdx = 0xFFFFFFFFu;
     Ctx->Status.Version = 1u;
     Ctx->Status.PortIndex = 0u;
     Ctx->Status.LinkRateMbps = 5400u;

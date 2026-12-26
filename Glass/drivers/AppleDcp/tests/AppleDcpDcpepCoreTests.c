@@ -760,6 +760,21 @@ static void test_j414s_swap_payload(void)
                          ASI_DCPEP_SWAP_PRIMARY_SLOT + 11u,
                  "ARGB", 4) == 0,
           "A408 BGRA fourcc wire bytes");
+    /* Optional 10-bit HDR10 surface format override (L10R / PQ / BT.2020). */
+    {
+        struct asi_dcpep_swap_submit_v13_5 hdr_cfg = config;
+        uint8_t hdr_payload[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE];
+        size_t hdr_surf = 0x468u + ASI_DCPEP_IOSURFACE_V13_5_SIZE * ASI_DCPEP_SWAP_PRIMARY_SLOT;
+        hdr_cfg.surface_fourcc = ASI_DCPEP_FOURCC_L10R;
+        hdr_cfg.surface_xfer_func = ASI_DCPEP_XFER_HDR;
+        hdr_cfg.surface_colorspace = ASI_DCPEP_CS_BT2020;
+        check(asi_dcpep_swap_submit_v13_5_pack(&hdr_cfg, hdr_payload) == ASI_DCPEP_OK,
+              "A408 L10R HDR10 pack");
+        check(memcmp(hdr_payload + hdr_surf + 11u, "r01l", 4) == 0 &&
+              hdr_payload[hdr_surf + 19u] == ASI_DCPEP_XFER_HDR &&
+              hdr_payload[hdr_surf + 20u] == ASI_DCPEP_CS_BT2020,
+              "A408 L10R HDR10 wire bytes");
+    }
     check(test_get_u64le(payload + 0x468u +
                          ASI_DCPEP_IOSURFACE_V13_5_SIZE *
                              ASI_DCPEP_SWAP_PRIMARY_SLOT + 0x51u) == 1u &&

@@ -178,16 +178,248 @@ static int DoPerf(void)
     CloseHandle(h);
 
     uint32_t avgCopy = p.TotalFrames ? (uint32_t)(p.CopyUsTotal / p.TotalFrames) : 0u;
-    uint32_t avgSwap = p.TotalFrames ? (uint32_t)(p.SwapUsTotal / p.TotalFrames) : 0u;
+    uint32_t swapDen = p.SwappedFrames ? p.SwappedFrames : (uint32_t)p.TotalFrames;
+    uint32_t avgSwap = swapDen ? (uint32_t)(p.SwapUsTotal / swapDen) : 0u;
     uint32_t avgWait = p.WaitRetireCount ? (uint32_t)(p.WaitRetireUsTotal / p.WaitRetireCount) : 0u;
     uint32_t avgPx = p.TotalFrames ? (uint32_t)(p.DirtyPixelsTotal / p.TotalFrames) : 0u;
-    printf("DispExtPerf: ActiveFps=%u Total=%u Fast=%u Skipped=%u WaitCnt=%u\n",
+    printf("DispExtPerf: ActiveFps=%u Total=%u Fast=%u Swapped=%u Skipped=%u WaitCnt=%u\n",
            p.ActiveFps, (uint32_t)p.TotalFrames, (uint32_t)p.FastFrames,
-           (uint32_t)p.SkippedFrames, (uint32_t)p.WaitRetireCount);
+           p.SwappedFrames, (uint32_t)p.SkippedFrames, (uint32_t)p.WaitRetireCount);
     printf("  WaitUs: avg=%u last=%u | CopyUs: avg=%u last=%u | SwapUs: avg=%u last=%u\n",
            avgWait, p.LastWaitUs, avgCopy, p.LastCopyUs, avgSwap, p.LastSwapUs);
     printf("  DirtyPx: avg=%u last=%u\n", avgPx, p.LastDirtyPixels);
     return 0;
+}
+
+static int DoCrashlog(void)
+{
+    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("ERR: CreateFile(%s) failed: %lu\n", APPLE_DISPEXT_WIN32_DEVICE_NAME, GetLastError());
+        return 1;
+    }
+    static APPLE_DISPEXT_CRASHLOG cl;
+    DWORD br = 0;
+    memset(&cl, 0, sizeof(cl));
+    if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_CRASHLOG, NULL, 0, &cl, sizeof(cl), &br, NULL)) {
+        printf("ERR: IOCTL_GET_CRASHLOG failed: %lu\n", GetLastError());
+        CloseHandle(h);
+        return 1;
+    }
+    CloseHandle(h);
+    printf("CrashLog: CrashCount=%u RecoveryCount=%u LastSlot=%u LastSwapCount=%u\n",
+           cl.CrashCount, cl.RecoveryCount, cl.LastSlotIndex, cl.LastSwapCount);
+    printf("  LastCrashIova=0x%08X%08X LastCrashSize=%u DataLen=%u\n",
+           (uint32_t)(cl.LastCrashIova >> 32), (uint32_t)cl.LastCrashIova,
+           cl.LastCrashSize, cl.DataLength);
+    if (cl.Summary[0] != '\0') {
+        printf("  Summary: %s\n", cl.Summary);
+    }
+    if (cl.DataLength > 0u) {
+        uint32_t dump = (cl.DataLength < 64u) ? cl.DataLength : 64u;
+        printf("  Data[0..%u]:", dump - 1u);
+        for (uint32_t i = 0u; i < dump; i++) {
+            printf(" %02X", cl.Data[i]);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+
+static const char *DptxCallName(uint32_t t)
+{
+    switch (t) {
+    case 0:  return "ACTIVATE";
+    case 1:  return "DEACTIVATE";
+    case 2:  return "GET_MAX_DRIVE";
+    case 3:  return "SET_DRIVE";
+    case 4:  return "GET_DRIVE";
+    case 5:  return "WILL_CHANGE_CFG";
+    case 6:  return "DID_CHANGE_CFG";
+    case 7:  return "GET_MAX_RATE";
+    case 8:  return "GET_RATE";
+    case 9:  return "SET_RATE";
+    case 10: return "GET_MAX_LANES";
+    case 11: return "GET_ACTIVE_LANES";
+    case 12: return "SET_ACTIVE_LANES";
+    case 13: return "GET_SUPP_DS";
+    case 14: return "GET_DS";
+    case 15: return "SET_DS";
+    case 16: return "GET_SUPP_LMAP";
+    case 17: return "SET_LMAP";
+    case 18: return "GET_SUPP_HPD";
+    case 19: return "FORCE_HPD";
+    case 20: return "INACTIVE_SINK";
+    case 21: return "SET_TILED_HINTS";
+    case 22: return "DEV_NO_RESP";
+    case 23: return "DEV_BUSY_TMO";
+    case 24: return "DEV_NOT_STARTED";
+    case 26: return "GET_VIRT_MODE";
+    default: return "UNKNOWN";
+    }
+}
+
+static int DoTrace(void)
+{
+    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("ERR: CreateFile(%s) failed: %lu\n", APPLE_DISPEXT_WIN32_DEVICE_NAME, GetLastError());
+        return 1;
+    }
+    static APPLE_DISPEXT_DPTX_TRACE tr;
+    DWORD br = 0;
+    memset(&tr, 0, sizeof(tr));
+    if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_DPTX_TRACE, NULL, 0, &tr, sizeof(tr), &br, NULL)) {
+        printf("ERR: IOCTL_GET_DPTX_TRACE failed: %lu\n", GetLastError());
+        CloseHandle(h);
+        return 1;
+    }
+    CloseHandle(h);
+    printf("DptxTrace: TotalCalls=%u FirstCount=%u Count=%u\n", tr.TotalCalls, tr.FirstCount, tr.Count);
+    if (tr.FirstCount > 0u) {
+        printf("--- First %u calls of cycle ---\n", tr.FirstCount);
+        for (uint32_t i = 0u; i < tr.FirstCount && i < APPLE_DISPEXT_MAX_DPTX_TRACE; i++) {
+            const APPLE_DISPEXT_DPTX_TRACE_ENTRY *e = &tr.FirstEntries[i];
+            uint32_t rate = e->Extra & 0xFFFFu;
+            uint32_t lanes = (e->Extra >> 16) & 0x1Fu;
+            uint32_t step = (e->Extra >> 21) & 0x0Fu;
+            uint32_t inCfg = (e->Extra >> 25) & 1u;
+            uint32_t skip = (e->Extra >> 26) & 1u;
+            uint32_t st = (e->Extra >> 27) & 0x1Fu;
+            printf("  #%4u t=%2u %-16s arg=0x%02X a1=0x%08X a2=0x%08X rate=%4u lanes=%u step=%2u inCfg=%u skip=%u st=%u +%ums\n",
+                   e->Seq, e->CallType, DptxCallName(e->CallType), e->Arg0, e->Arg1, e->Arg2,
+                   rate, lanes, step, inCfg, skip, st, e->DeltaMs);
+        }
+    }
+    printf("--- Last %u calls ---\n", tr.Count);
+    for (uint32_t i = 0u; i < tr.Count && i < APPLE_DISPEXT_MAX_DPTX_TRACE; i++) {
+        const APPLE_DISPEXT_DPTX_TRACE_ENTRY *e = &tr.Entries[i];
+        uint32_t rate = e->Extra & 0xFFFFu;
+        uint32_t lanes = (e->Extra >> 16) & 0x1Fu;
+        uint32_t step = (e->Extra >> 21) & 0x0Fu;
+        uint32_t inCfg = (e->Extra >> 25) & 1u;
+        uint32_t skip = (e->Extra >> 26) & 1u;
+        uint32_t st = (e->Extra >> 27) & 0x1Fu;
+        printf("  #%4u t=%2u %-16s arg=0x%02X a1=0x%08X a2=0x%08X rate=%4u lanes=%u step=%2u inCfg=%u skip=%u st=%u +%ums\n",
+               e->Seq, e->CallType, DptxCallName(e->CallType), e->Arg0, e->Arg1, e->Arg2,
+               rate, lanes, step, inCfg, skip, st, e->DeltaMs);
+    }
+    return 0;
+}
+
+static int DoStress(uint32_t frames, uint32_t delayMs)
+{
+    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("ERR: CreateFile(%s) failed: %lu\n", APPLE_DISPEXT_WIN32_DEVICE_NAME, GetLastError());
+        return 1;
+    }
+    static APPLE_DISPEXT_STATUS st0, st1;
+    APPLE_DISPEXT_PERF p0, p1;
+    DWORD br = 0;
+    memset(&st0, 0, sizeof(st0));
+    if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_STATUS, NULL, 0, &st0, sizeof(st0), &br, NULL) ||
+        st0.State != APPLE_DISPEXT_STATE_STREAMING ||
+        st0.ActiveWidth == 0u || st0.ActiveHeight == 0u) {
+        printf("ERR: DispExt not streaming (State=%u Err=%d)\n", st0.State, st0.LastError);
+        CloseHandle(h);
+        return 1;
+    }
+    uint32_t w = st0.ActiveWidth;
+    uint32_t hpx = st0.ActiveHeight;
+    uint32_t pitch = w * 4u;
+    size_t bytes = (size_t)pitch * (size_t)hpx;
+    uint8_t *buf = (uint8_t *)VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (buf == NULL) {
+        printf("ERR: VirtualAlloc(%u) failed\n", (uint32_t)bytes);
+        CloseHandle(h);
+        return 1;
+    }
+    memset(&p0, 0, sizeof(p0));
+    DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_PERF, NULL, 0, &p0, sizeof(p0), &br, NULL);
+
+    /* One full-frame seed present */
+    APPLE_DISPEXT_PRESENT_FAST_REQ req;
+    memset(&req, 0, sizeof(req));
+    req.UserPixels = (uint64_t)(uintptr_t)buf;
+    req.Width = w;
+    req.Height = hpx;
+    req.Pitch = pitch;
+    req.Flags = APPLE_DISPEXT_PRESENT_FAST_FULL;
+    if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_PRESENT_FAST, &req, sizeof(req), NULL, 0, &br, NULL)) {
+        printf("ERR: seed PRESENT_FAST failed: %lu\n", GetLastError());
+        VirtualFree(buf, 0, MEM_RELEASE);
+        CloseHandle(h);
+        return 1;
+    }
+
+    uint32_t barW = (w >= 256u) ? 256u : w;
+    uint32_t barH = (hpx >= 256u) ? 256u : hpx;
+    uint64_t tStart = GetTickCount64();
+    uint32_t okFrames = 0u;
+    uint32_t failFrames = 0u;
+
+    for (uint32_t i = 0u; i < frames; i++) {
+        uint32_t x0 = (w > barW) ? ((i * 16u) % (w - barW)) : 0u;
+        uint32_t y0 = (hpx > barH) ? (((i * 7u) / 4u) % (hpx - barH)) : 0u;
+        uint32_t color = 0xFF000000u | ((i * 53u & 0xFFu) << 16) | ((i * 97u & 0xFFu) << 8) | (i * 193u & 0xFFu);
+        for (uint32_t y = y0; y < y0 + barH; y++) {
+            uint32_t *row = (uint32_t *)(buf + (size_t)y * pitch) + x0;
+            for (uint32_t x = 0u; x < barW; x++) {
+                row[x] = color;
+            }
+        }
+        memset(&req, 0, sizeof(req));
+        req.UserPixels = (uint64_t)(uintptr_t)buf;
+        req.Width = w;
+        req.Height = hpx;
+        req.Pitch = pitch;
+        req.Flags = 0u;
+        req.DirtyCount = 1u;
+        req.Dirty[0].Left = x0;
+        req.Dirty[0].Top = y0;
+        req.Dirty[0].Right = x0 + barW;
+        req.Dirty[0].Bottom = y0 + barH;
+        if (DeviceIoControl(h, IOCTL_APPLE_DISPEXT_PRESENT_FAST, &req, sizeof(req), NULL, 0, &br, NULL)) {
+            okFrames++;
+        } else {
+            failFrames++;
+            if (failFrames >= 5u) break;
+        }
+        if (delayMs > 0u) {
+            Sleep(delayMs);
+        }
+    }
+    uint64_t elapsedMs = GetTickCount64() - tStart;
+    Sleep(30); /* let last queued swap settle */
+
+    memset(&st1, 0, sizeof(st1));
+    memset(&p1, 0, sizeof(p1));
+    DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_STATUS, NULL, 0, &st1, sizeof(st1), &br, NULL);
+    DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_PERF, NULL, 0, &p1, sizeof(p1), &br, NULL);
+    VirtualFree(buf, 0, MEM_RELEASE);
+    CloseHandle(h);
+
+    uint32_t dSwaps = st1.SwapCount - st0.SwapCount;
+    uint32_t dTotal = (uint32_t)(p1.TotalFrames - p0.TotalFrames);
+    uint32_t dSwappedPerf = p1.SwappedFrames - p0.SwappedFrames;
+    uint32_t dWaits = (uint32_t)(p1.WaitRetireCount - p0.WaitRetireCount);
+    uint64_t dCopyUs = p1.CopyUsTotal - p0.CopyUsTotal;
+    uint64_t dSwapUs = p1.SwapUsTotal - p0.SwapUsTotal;
+    uint32_t presFps = elapsedMs ? (uint32_t)(((uint64_t)okFrames * 1000ULL) / elapsedMs) : 0u;
+    uint32_t swapFps = elapsedMs ? (uint32_t)(((uint64_t)dSwaps * 1000ULL) / elapsedMs) : 0u;
+    uint32_t avgCopy = dTotal ? (uint32_t)(dCopyUs / dTotal) : 0u;
+    uint32_t avgSwap = dSwappedPerf ? (uint32_t)(dSwapUs / dSwappedPerf) : 0u;
+    printf("Stress %ux%u@%uHz: req=%u ok=%u fail=%u wallMs=%u delayMs=%u\n",
+           w, hpx, st1.ActiveFps, frames, okFrames, failFrames, (uint32_t)elapsedMs, delayMs);
+    printf("  PresentedFps=%u SwappedFps=%u dSwaps=%u dSwappedPerf=%u dWaits=%u\n",
+           presFps, swapFps, dSwaps, dSwappedPerf, dWaits);
+    printf("  avgCopyUs=%u avgSwapUs=%u finalState=%u (%s) lastErr=%d\n",
+           avgCopy, avgSwap, st1.State, StateName(st1.State), st1.LastError);
+    return (failFrames == 0u && st1.State == APPLE_DISPEXT_STATE_STREAMING) ? 0 : 1;
 }
 
 static int DoPattern(uint32_t variant)
@@ -408,13 +640,24 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "perf") == 0) {
         return DoPerf();
     }
+    if (strcmp(argv[1], "crashlog") == 0) {
+        return DoCrashlog();
+    }
+    if (strcmp(argv[1], "trace") == 0) {
+        return DoTrace();
+    }
+    if (strcmp(argv[1], "stress") == 0) {
+        uint32_t frames = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 2000u;
+        uint32_t delayMs = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 0u;
+        return DoStress(frames, delayMs);
+    }
     if (strcmp(argv[1], "typec") == 0) {
         return DoTypeC();
     }
     if (strcmp(argv[1], "install-root") == 0 && argc >= 4) {
         return DoInstallRoot(argv[2], argv[3]);
     }
-    printf("Usage: dispext_ctl.exe [status | perf | edid | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
+    printf("Usage: dispext_ctl.exe [status | perf | crashlog | trace | stress [n] [ms] | edid | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
     return 1;
 }
 

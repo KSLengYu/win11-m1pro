@@ -15,7 +15,7 @@
 | GPU 离屏共享纹理（`AppleAgxWddm`） | 冷启已过，唤醒待测 | **0.1.960.10**（`oem89.inf`，保留 **oem20.inf** `0.1.960.6` 回滚），配合 `aura` `HV_GPU_TLBI_CTL_MAGIC` HVC，`0.1.960.9` 基线下 v4 `CASE1..CASE4` 全部 `3686400/3686400`；`0.1.960.10` 新增 D0 唤醒暂缓解黑屏与 250 ms 光标 holdoff |
 | SDXC 读卡器（`AppleSdHost`） | 已实测 | **0.54.0.1**（`oem91.inf`，`NtasiSdHostDartMode=3`），T6000 `dart-apcie1` 两级动态 16 KiB 页表 + 50 MHz ADMA2；64 GB `SL64G` 裸盘 16 MiB 读 `1.05` -> `17.00 MB/s`、64 MiB 读 `19.70 MB/s`，无缓冲 16 MiB 写 `14.42 MB/s`、读 `20.02 MB/s`，`sha_match=True`；实体热插拔通过（`D:` 重挂，`CARD_ISR=2`，`ADMA=71`，`MAPPED=71`，`ERR_CNT=0`，`ADMA_ERR=0x00`） |
 | 左侧 USB-C / USB4 | 已加载，未测 USB4 设备 | `AppleTypeC` **0.4.0.6**（`oem61.inf`）+ `AppleUsb4` **1.1.4.4**（`oem58.inf`） |
-| 外接 DP 显示器（`dcpext`） | 已实测（`2560x1440 @ 200 Hz`） | `AppleDisplayExt` **0.1.31.0**（`oem92.inf`）+ `AppleDisplayExtIdd` **0.1.26.0**（`oem93.inf`），LG UltraGear（`DISPLAY\GSM5C95`，Port 1，`Link=8100Mbps x4Lanes`）；`EX_TIMER_HIGH_RESOLUTION`、`PRESENT_FAST`（`0x809`）、脏矩形、MMCSS 与 `AgxwFirstDrawAll=0x4631334A`（`WUDFHost` 加载 Triton/DXVK/Vulkan，无 WARP，`WS=44 MB`），`WaitUs avg=1133 last=572`、`CopyUs avg=2318 last=2835`、`SwapUs avg=973 last=1279` |
+| 外接 DP 显示器（`dcpext`） | 已实测（`2560x1440 @ 200 Hz`） | `AppleDisplayExt` **0.1.36.0**（`oem99.inf`）+ `AppleDisplayExtIdd` **0.1.27.0**（`oem95.inf`），LG UltraGear（`DISPLAY\GSM5C95`，Port 1，`Link=8100Mbps x4Lanes`）；Phase A（`AgxwFirstDrawAll` 未设置，默认 `0`，`WUDFHost` `WS=45.5 MB`）；墙钟 `DispExtPumpForMs` 实现 3/3 一次锁链（`27` 次 DPTX 调用）；T6000 AFKv1 单缓冲原地 WC 写扫出，`2 x 50000` 帧压测全过（`PresentedFps=3874`/`8962`，`avgCopyUs=101`/`46`，`avgSwapUs=0`，`SwapCount=100130`，`CrashCount=0`） |
 | 摄像头（`AppleIsp`） | 已实测 | **0.3.22.0**（`oem88.inf`，`ROOT\CAMERA\0000`），`calib=1` 全范围 BT.709 `MF RGB32`/`NV12` 与多轮 `isp-capture` 通过 |
 | 视频硬解（`AppleAvd`） | 已实测 | `avd-fw-v3-t0`（`65536` B，MIT），`hw=0x30001`，`caps=0x7`，`vp_pool=[0xf,0xf0,0x100,0x0]`；**tools/aurora-avd-mft/**（`GPL-2.0-only`）提供完整 H.264 硬解与 `AuroraVideoDecMft.dll`（已注册，`MFTEnumEx` 硬件枚举命中 `[0]`），6 路码流（含 `AppleAve` 720p/1080p 与 VideoToolbox I+P+B/CAVLC 多 slice）均 `max_err=0`、`dart_err=0x0` |
 | 视频硬编（`AppleAve`） | 已实测 | `6070.11.1`（`22G74`，masked CRC `0x460c7a7c`），`dart,t6000` SID 0 与 T8020 DAPF；`ave-test.exe` 7/7 共 360 帧零报错（WDDM Node 2），`AuroraVideoEncMft.dll` H.264/HEVC 720p 各 30/30 帧，VideoToolbox `4x60/60` 软解通过（Y PSNR `38.62..43.81 dB`）；`mft-camera-mp4-test.exe` 实拍封装 H.264 (`919942` B) / HEVC (`556938` B) `.mp4` 均 `ave_delta=61`、`dart_err=0x0` 并经 `AVFoundation` 核验可播 |
@@ -71,7 +71,7 @@
 
 - `AppleAopSensors` `Redbird` 环境光与 `AppleIsp` 标定依赖从 macOS 导出的每机独立文件（`aop-als-cal.bin`、`isp_1921_01XX.dat`），不入库。
 - `ADRT` 亮度遥测 `pending=1` 滞后到下次 Present。
-- `AppleDisplayExt` **0.1.31.0** 外接 DP（`LG ULTRAGEAR` `2560x1440 @ 200 Hz`）冷/热重启时偶发 `-159` 重试后落回 `8100Mbps x4Lanes`（`State=4 STREAMING`），因 T6000 AFK v1 PHY 均衡参数尚未下发；`AppleTypeC` 交接约 `84 s`。
+- `AppleDisplayExt` **0.1.36.0** / `AppleDisplayExtIdd` **0.1.27.0** 外接 DP（`LG ULTRAGEAR` `2560x1440 @ 200 Hz`）在 T6000 `dcpext1` AFKv1 上因固件每帧 `SET_SURFACE` 泄漏（`0.1.35.0` 在 `23522` 帧崩溃，`LastError=-156`），目前使用单缓冲原地 WC 写扫出，待 `dcpext` 原生 `EP 0x37` IOMFB 打通后再切回硬件翻页；RTKit 崩溃后需热重启恢复；`AppleTypeC` 交接约 `84 s`。
 - `tools/j316s-installer/` 尚未在实机走全新磁盘分区安装流程。
 - `AppleCpuFreqPep` 已原生响应 Windows 11 最佳能效 overlay（`EPM=1` -> `Active=1`）和 `GUID_MAX_POWER_SAVINGS` 电源计划；交流电源下仅改 `GUID_ENERGY_SAVER_POLICY=1` 仍保持 `EPM=2`、`Active=0`。
 - `AppleCpuFreqPep` 注册表 `LowPowerPkgMw` 仅在 LPM/EPM 状态切换时刷新（本次切换前 `4700 mW`、最佳能效 `4404 mW`、恢复平衡 `4483 mW`），稳态 8 线程负载下不会持续更新；`LowPowerTargetMw` 保持 `0`（T6000 ADT 无 `pkg-lpm-power-target`，可按需设 `LowPowerTargetMwOverride`）。

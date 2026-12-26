@@ -97,6 +97,10 @@ WriteFile
 GetCommandLineA
 ExitProcess
 MultiByteToWideChar
+VirtualAlloc
+VirtualFree
+GetTickCount64
+Sleep
 DEF
 cat > "$out/ctl_user32.def" <<'DEF'
 LIBRARY user32.dll

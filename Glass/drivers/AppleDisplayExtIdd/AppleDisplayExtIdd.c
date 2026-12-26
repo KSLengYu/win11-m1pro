@@ -944,6 +944,8 @@ static VOID ScaleBgraAspectFit(
 typedef HANDLE (WINAPI *PFN_AvSetMmThreadCharacteristicsW)(LPCWSTR, LPDWORD);
 typedef BOOL (WINAPI *PFN_AvRevertMmThreadCharacteristics)(HANDLE);
 
+#define IDD_MAX_QUERY_DIRTY_RECTS 64u
+
 static VOID QueryDirtyRectsForSwapChain(
     _In_ IDDCX_SWAPCHAIN SwapChain,
     _In_ UINT32 MetaDirtyCount,
@@ -951,14 +953,15 @@ static VOID QueryDirtyRectsForSwapChain(
     _Out_ UINT32 *OutCount,
     _Out_ BOOL *OutForceFull)
 {
-    RECT RawRects[APPLE_DISPEXT_MAX_DIRTY_RECTS];
+    RECT RawRects[IDD_MAX_QUERY_DIRTY_RECTS];
     IDARG_IN_GETDIRTYRECTS In;
     IDARG_OUT_GETDIRTYRECTS Out;
+    UINT32 ValidCount = 0u;
     UINT32 i;
 
     *OutCount = 0u;
     *OutForceFull = TRUE;
-    if (MetaDirtyCount == 0u || MetaDirtyCount > APPLE_DISPEXT_MAX_DIRTY_RECTS) {
+    if (MetaDirtyCount == 0u || MetaDirtyCount > IDD_MAX_QUERY_DIRTY_RECTS) {
         return;
     }
     memset(RawRects, 0, sizeof(RawRects));
@@ -967,7 +970,7 @@ static VOID QueryDirtyRectsForSwapChain(
     In.DirtyRectInCount = MetaDirtyCount;
     In.pDirtyRects = RawRects;
     if (FAILED(IddCxSwapChainGetDirtyRects(SwapChain, &In, &Out)) ||
-        Out.DirtyRectOutCount == 0u || Out.DirtyRectOutCount > APPLE_DISPEXT_MAX_DIRTY_RECTS) {
+        Out.DirtyRectOutCount == 0u || Out.DirtyRectOutCount > IDD_MAX_QUERY_DIRTY_RECTS) {
         return;
     }
     for (i = 0u; i < Out.DirtyRectOutCount; i++) {
@@ -978,13 +981,46 @@ static VOID QueryDirtyRectsForSwapChain(
         if (l < 0) l = 0;
         if (t < 0) t = 0;
         if (r <= l || b <= t) continue;
-        OutRects[*OutCount].Left   = (UINT32)l;
-        OutRects[*OutCount].Top    = (UINT32)t;
-        OutRects[*OutCount].Right  = (UINT32)r;
-        OutRects[*OutCount].Bottom = (UINT32)b;
-        (*OutCount)++;
+        if (ValidCount < APPLE_DISPEXT_MAX_DIRTY_RECTS) {
+            OutRects[ValidCount].Left   = (UINT32)l;
+            OutRects[ValidCount].Top    = (UINT32)t;
+            OutRects[ValidCount].Right  = (UINT32)r;
+            OutRects[ValidCount].Bottom = (UINT32)b;
+            ValidCount++;
+        } else {
+            /* Merge overflow rects into a single bounding box to avoid full-screen copy. */
+            if (ValidCount == APPLE_DISPEXT_MAX_DIRTY_RECTS) {
+                UINT32 k;
+                UINT32 ml = OutRects[0].Left, mt = OutRects[0].Top;
+                UINT32 mr = OutRects[0].Right, mb = OutRects[0].Bottom;
+                for (k = 1u; k < APPLE_DISPEXT_MAX_DIRTY_RECTS; k++) {
+                    if (OutRects[k].Left < ml) ml = OutRects[k].Left;
+                    if (OutRects[k].Top < mt) mt = OutRects[k].Top;
+                    if (OutRects[k].Right > mr) mr = OutRects[k].Right;
+                    if (OutRects[k].Bottom > mb) mb = OutRects[k].Bottom;
+                }
+                OutRects[0].Left = ml;
+                OutRects[0].Top = mt;
+                OutRects[0].Right = mr;
+                OutRects[0].Bottom = mb;
+                if ((UINT32)l < OutRects[0].Left) OutRects[0].Left = (UINT32)l;
+                if ((UINT32)t < OutRects[0].Top) OutRects[0].Top = (UINT32)t;
+                if ((UINT32)r > OutRects[0].Right) OutRects[0].Right = (UINT32)r;
+                if ((UINT32)b > OutRects[0].Bottom) OutRects[0].Bottom = (UINT32)b;
+                ValidCount = APPLE_DISPEXT_MAX_DIRTY_RECTS + 1u;
+            } else {
+                if ((UINT32)l < OutRects[0].Left) OutRects[0].Left = (UINT32)l;
+                if ((UINT32)t < OutRects[0].Top) OutRects[0].Top = (UINT32)t;
+                if ((UINT32)r > OutRects[0].Right) OutRects[0].Right = (UINT32)r;
+                if ((UINT32)b > OutRects[0].Bottom) OutRects[0].Bottom = (UINT32)b;
+            }
+        }
     }
-    if (*OutCount > 0u) {
+    if (ValidCount > APPLE_DISPEXT_MAX_DIRTY_RECTS) {
+        *OutCount = 1u;
+        *OutForceFull = FALSE;
+    } else if (ValidCount > 0u) {
+        *OutCount = ValidCount;
         *OutForceFull = FALSE;
     }
 }

@@ -164,10 +164,51 @@ typedef struct _APPLE_DISPEXT_PERF {
     uint32_t LastSwapUs;
     uint32_t LastDirtyPixels;
     uint32_t ActiveFps;
-    uint32_t Reserved;
+    uint32_t SwappedFrames;
 } APPLE_DISPEXT_PERF;
 
 #define IOCTL_APPLE_DISPEXT_PRESENT_FAST \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_DISPEXT_GET_PERF \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80A, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define APPLE_DISPEXT_MAX_CRASHLOG_BYTES 1024u
+
+typedef struct _APPLE_DISPEXT_CRASHLOG {
+    uint32_t CrashCount;
+    uint32_t RecoveryCount;
+    uint32_t LastSlotIndex;
+    uint32_t LastSwapCount;
+    uint64_t LastCrashIova;
+    uint32_t LastCrashSize;
+    uint32_t DataLength;
+    uint8_t  Data[APPLE_DISPEXT_MAX_CRASHLOG_BYTES];
+    char     Summary[256];
+} APPLE_DISPEXT_CRASHLOG;
+
+#define IOCTL_APPLE_DISPEXT_GET_CRASHLOG \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80B, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define APPLE_DISPEXT_MAX_DPTX_TRACE 64u
+
+typedef struct _APPLE_DISPEXT_DPTX_TRACE_ENTRY {
+    uint32_t Seq;
+    uint32_t CallType;
+    uint32_t Arg0;
+    uint32_t Arg1;
+    uint32_t Arg2;
+    uint32_t Extra;   /* bits 0..15: rateMbps, 16..20: lanes, 21..24: LastStep, 25: inCfg, 26: skip, 27..31: State */
+    uint32_t DeltaMs;
+} APPLE_DISPEXT_DPTX_TRACE_ENTRY;
+
+typedef struct _APPLE_DISPEXT_DPTX_TRACE {
+    uint32_t TotalCalls;
+    uint32_t Count;
+    uint32_t FirstCount;
+    uint32_t Reserved;
+    APPLE_DISPEXT_DPTX_TRACE_ENTRY FirstEntries[APPLE_DISPEXT_MAX_DPTX_TRACE];
+    APPLE_DISPEXT_DPTX_TRACE_ENTRY Entries[APPLE_DISPEXT_MAX_DPTX_TRACE];
+} APPLE_DISPEXT_DPTX_TRACE;
+
+#define IOCTL_APPLE_DISPEXT_GET_DPTX_TRACE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80C, METHOD_BUFFERED, FILE_ANY_ACCESS)

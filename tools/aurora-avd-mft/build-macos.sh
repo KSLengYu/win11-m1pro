@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Cross-build avd-h264-dec.exe, AuroraVideoDecMft.dll, and mft-decode-test.exe (ARM64)
+# Cross-build avd-h264-dec.exe, avd-hevc-dec.exe, AuroraVideoDecMft.dll, and mft-decode-test.exe (ARM64)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,12 +22,21 @@ if [[ -z "${CXX_ARM64}" || ! -x "${CXX_ARM64}" ]]; then
     exit 1
 fi
 
-CORE_SRCS=(
+H264_CORE_SRCS=(
     "${SCRIPT_DIR}/avd_h264_bitstream.c"
     "${SCRIPT_DIR}/avd_h264_dpb.c"
     "${SCRIPT_DIR}/avd_h264_pack.c"
     "${SCRIPT_DIR}/avd_h264_session.c"
 )
+
+HEVC_CORE_SRCS=(
+    "${SCRIPT_DIR}/avd_hevc_bitstream.c"
+    "${SCRIPT_DIR}/avd_hevc_dpb.c"
+    "${SCRIPT_DIR}/avd_hevc_pack.c"
+    "${SCRIPT_DIR}/avd_hevc_session.c"
+)
+
+CORE_SRCS=("${H264_CORE_SRCS[@]}" "${HEVC_CORE_SRCS[@]}")
 
 INC_FLAGS=(
     "-I${SCRIPT_DIR}"
@@ -37,9 +46,16 @@ INC_FLAGS=(
 
 "${CC_ARM64}" -O2 -std=c11 -Wall -Wextra -Werror \
     -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
-    "${INC_FLAGS[@]}" "${CORE_SRCS[@]}" \
+    "${INC_FLAGS[@]}" "${H264_CORE_SRCS[@]}" \
     "${SCRIPT_DIR}/avd-h264-dec.c" \
     -o "${OUT_DIR}/avd-h264-dec.exe" \
+    -lgdi32
+
+"${CC_ARM64}" -O2 -std=c11 -Wall -Wextra -Werror \
+    -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
+    "${INC_FLAGS[@]}" "${HEVC_CORE_SRCS[@]}" \
+    "${SCRIPT_DIR}/avd-hevc-dec.c" \
+    -o "${OUT_DIR}/avd-hevc-dec.exe" \
     -lgdi32
 
 # Compile core C sources once as C objects for linking into the C++ DLL
@@ -68,10 +84,11 @@ done
     "${INC_FLAGS[@]}" \
     "${SCRIPT_DIR}/mft-decode-test.cpp" \
     "${OUT_DIR}/avd_h264_bitstream.o" \
+    "${OUT_DIR}/avd_hevc_bitstream.o" \
     -o "${OUT_DIR}/mft-decode-test.exe" \
     -static-libgcc -static-libstdc++ \
     -lmf -lmfplat -lmfreadwrite -lmfuuid -lstrmiids -lole32 -luuid -lgdi32
 
 rm -f "${OBJ_FILES[@]}"
-shasum -a 256 "${OUT_DIR}/avd-h264-dec.exe" "${OUT_DIR}/AuroraVideoDecMft.dll" "${OUT_DIR}/mft-decode-test.exe"
+shasum -a 256 "${OUT_DIR}/avd-h264-dec.exe" "${OUT_DIR}/avd-hevc-dec.exe" "${OUT_DIR}/AuroraVideoDecMft.dll" "${OUT_DIR}/mft-decode-test.exe"
 echo "Built under: ${OUT_DIR}"

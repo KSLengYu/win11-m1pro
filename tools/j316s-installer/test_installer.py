@@ -126,6 +126,12 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertIn("AppleAvd", self.manifest["non_pnp_kernel_services"])
         self.assertIn("AppleAve", self.manifest["non_pnp_kernel_services"])
         self.assertEqual([m["name"] for m in self.manifest["mft_dlls"]], ["AuroraVideoEncMft.dll", "AuroraVideoDecMft.dll"])
+        dec_mft = next(m for m in self.manifest["mft_dlls"] if m["name"] == "AuroraVideoDecMft.dll")
+        self.assertEqual(
+            dec_mft["clsids"],
+            ["{A5D81420-4832-4634-8001-4155524F5241}", "{A5D81420-4845-5643-8002-4155524F5241}"],
+        )
+        self.assertIn("avd-hevc-dec.exe", self.manifest["optional_tools"])
         mic_reg = next(r for r in self.manifest["registry_settings"] if r["name"] == "MicGainShift")
         self.assertTrue(mic_reg.get("optional"))
         self.assertIn("AppleSdHost", self.manifest["offline_pnp_drivers"])

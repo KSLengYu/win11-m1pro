@@ -75,7 +75,8 @@ static BOOL identity_is_ours(const struct agxw_adapter_identity *identity)
            identity->version == AGXW_ADAPTER_IDENTITY_VERSION &&
            identity->struct_size == sizeof(*identity) &&
            identity->contract_version == AGXW_CONTRACT_VERSION &&
-           identity->params_blob_size == AGXW_PARAMS_GLOBAL_SIZE &&
+           (identity->params_blob_size == AGXW_PARAMS_GLOBAL_SIZE ||
+            identity->params_blob_size == AGXW_PARAMS_GLOBAL_G17_SIZE) &&
            identity->reserved == 0;
 }
 

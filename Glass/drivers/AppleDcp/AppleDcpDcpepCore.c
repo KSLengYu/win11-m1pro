@@ -544,7 +544,34 @@ int asi_dcpep_swap_submit_v13_5_validate(
         config->backlight_power != ASI_DCPEP_BACKLIGHT_POWER_ON) {
         return ASI_DCPEP_ERR_ARGUMENT;
     }
+    if ((config->dst_width != 0u) != (config->dst_height != 0u)) {
+        return ASI_DCPEP_ERR_RANGE;
+    }
+    if (config->dst_width != 0u) {
+        if (config->dst_x > UINT32_MAX - config->dst_width ||
+            config->dst_y > UINT32_MAX - config->dst_height ||
+            (uint64_t)config->width > 2u * (uint64_t)config->dst_width ||
+            (uint64_t)config->dst_width > 4u * (uint64_t)config->width ||
+            (uint64_t)config->height > 2u * (uint64_t)config->dst_height ||
+            (uint64_t)config->dst_height > 4u * (uint64_t)config->height) {
+            return ASI_DCPEP_ERR_RANGE;
+        }
+    } else if (config->dst_x != 0u || config->dst_y != 0u) {
+        return ASI_DCPEP_ERR_RANGE;
+    }
     if (config->cursor_visible) {
+        uint32_t bound_w = (config->dst_width != 0u)
+                               ? (config->dst_x + config->dst_width)
+                               : config->width;
+        uint32_t bound_h = (config->dst_height != 0u)
+                               ? (config->dst_y + config->dst_height)
+                               : config->height;
+        uint32_t cdst_w = (config->cursor_dst_width != 0u)
+                              ? config->cursor_dst_width
+                              : config->cursor_rect_width;
+        uint32_t cdst_h = (config->cursor_dst_height != 0u)
+                              ? config->cursor_dst_height
+                              : config->cursor_rect_height;
         if (config->cursor_surface_id == 0u ||
             config->cursor_surface_id == config->surface_id ||
             config->cursor_iova == 0u ||
@@ -555,18 +582,22 @@ int asi_dcpep_swap_submit_v13_5_validate(
             config->cursor_stride % ASI_DCPEP_BLEND_PITCH_ALIGNMENT != 0u ||
             config->cursor_rect_width < ASI_DCPEP_BLEND_MIN_WIDTH ||
             config->cursor_rect_height < ASI_DCPEP_BLEND_MIN_HEIGHT ||
+            cdst_w < ASI_DCPEP_BLEND_MIN_WIDTH ||
+            cdst_h < ASI_DCPEP_BLEND_MIN_HEIGHT ||
+            (uint64_t)config->cursor_rect_width > 2u * (uint64_t)cdst_w ||
+            (uint64_t)cdst_w > 4u * (uint64_t)config->cursor_rect_width ||
+            (uint64_t)config->cursor_rect_height > 2u * (uint64_t)cdst_h ||
+            (uint64_t)cdst_h > 4u * (uint64_t)config->cursor_rect_height ||
             config->cursor_src_x >= config->cursor_width ||
             config->cursor_src_y >= config->cursor_height ||
             config->cursor_rect_width >
                 config->cursor_width - config->cursor_src_x ||
             config->cursor_rect_height >
                 config->cursor_height - config->cursor_src_y ||
-            config->cursor_dst_x >= config->width ||
-            config->cursor_dst_y >= config->height ||
-            config->cursor_rect_width >
-                config->width - config->cursor_dst_x ||
-            config->cursor_rect_height >
-                config->height - config->cursor_dst_y) {
+            config->cursor_dst_x >= bound_w ||
+            config->cursor_dst_y >= bound_h ||
+            cdst_w > bound_w - config->cursor_dst_x ||
+            cdst_h > bound_h - config->cursor_dst_y) {
             return ASI_DCPEP_ERR_RANGE;
         }
     }
@@ -614,10 +645,22 @@ int asi_dcpep_swap_submit_v13_5_pack(
     put_rect(swap_record, SWAP_REC_SRC_RECTS_OFFSET + slot * SWAP_REC_RECT_SIZE,
              config->width, config->height);
     put_u32le(swap_record + SWAP_REC_SURF_FLAGS_OFFSET + slot * 4u, 1u);
-    put_rect(swap_record, SWAP_REC_DST_RECTS_OFFSET + slot * SWAP_REC_RECT_SIZE,
-             config->width, config->height);
+    if (config->dst_width != 0u) {
+        put_positioned_rect(
+            swap_record, SWAP_REC_DST_RECTS_OFFSET + slot * SWAP_REC_RECT_SIZE,
+            config->dst_x, config->dst_y, config->dst_width, config->dst_height);
+    } else {
+        put_rect(swap_record, SWAP_REC_DST_RECTS_OFFSET + slot * SWAP_REC_RECT_SIZE,
+                 config->width, config->height);
+    }
     swap_enabled = UINT32_C(1) << slot;
     if (config->cursor_visible) {
+        uint32_t cdst_w = (config->cursor_dst_width != 0u)
+                              ? config->cursor_dst_width
+                              : config->cursor_rect_width;
+        uint32_t cdst_h = (config->cursor_dst_height != 0u)
+                              ? config->cursor_dst_height
+                              : config->cursor_rect_height;
         put_u32le(swap_record + SWAP_REC_SURF_IDS_OFFSET + cursor_slot * 4u,
                   config->cursor_surface_id);
         put_positioned_rect(
@@ -632,7 +675,7 @@ int asi_dcpep_swap_submit_v13_5_pack(
             swap_record,
             SWAP_REC_DST_RECTS_OFFSET + cursor_slot * SWAP_REC_RECT_SIZE,
             config->cursor_dst_x, config->cursor_dst_y,
-            config->cursor_rect_width, config->cursor_rect_height);
+            cdst_w, cdst_h);
         swap_enabled |= UINT32_C(1) << cursor_slot;
     } else if (config->cursor_clear) {
         /* Explicitly update cursor_slot with zeroed surface/rects/IOVA so DCP
@@ -640,14 +683,18 @@ int asi_dcpep_swap_submit_v13_5_pack(
          * cursor image frozen on screen when Windows hides/switches cursor. */
         swap_enabled |= UINT32_C(1) << cursor_slot;
     }
-    if (config->clear_surfaces)
+    if (config->clear_surfaces) {
         swap_enabled |= ASI_DCPEP_SWAP_SET_BACKGROUND |
                         ASI_DCPEP_SWAP_STARTUP_CLEAR_MASK;
+    } else if (config->set_background) {
+        swap_enabled |= ASI_DCPEP_SWAP_SET_BACKGROUND;
+    }
     put_u32le(swap_record + SWAP_REC_SWAP_ENABLED_OFFSET, swap_enabled);
     /* "These fields should be set together." */
     put_u32le(swap_record + SWAP_REC_SWAP_COMPLETED_OFFSET, swap_enabled);
     put_u32le(swap_record + SWAP_REC_BG_COLOR_OFFSET,
-              config->clear_surfaces ? UINT32_C(0xFF000000) : 0u);
+              (config->clear_surfaces || config->set_background)
+                  ? UINT32_C(0xFF000000) : 0u);
     put_u64le(swap_record + SWAP_REC_BL_UNK_OFFSET, 1u);
     put_u32le(swap_record + SWAP_REC_BL_VALUE_OFFSET,
               config->use_backlight ? config->backlight_dac

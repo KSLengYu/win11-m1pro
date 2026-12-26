@@ -1041,9 +1041,11 @@ static VOID AppleDisplayPumpCursorLocked(
     HardwareVisible = FALSE;
     if (RequestedVisible && ShapeValid && Device->SourceVisible &&
         Device->DcpPlatform.Rtkit.PanelPowered) {
+        uint32_t ClipW = 0u;
+        uint32_t ClipH = 0u;
+        AppleDisplayGetActiveSourceSize(Device, &ClipW, &ClipH);
         if (asi_disp_cursor_clip(
-                &Shape, X, Y, Device->FrameBuffer.width,
-                Device->FrameBuffer.height, &Rects) !=
+                &Shape, X, Y, ClipW, ClipH, &Rects) !=
             ASI_DISP_CURSOR_OK) {
             goto CursorPumpReleaseShadow;
         }
@@ -1245,9 +1247,11 @@ VOID AppleDisplayFoldCursorForPrimarySwapLocked(
         HardwareVisible = FALSE;
         if (RequestedVisible && ShapeValid && Device->SourceVisible &&
             Device->DcpPlatform.Rtkit.PanelPowered) {
+            uint32_t ClipW = 0u;
+            uint32_t ClipH = 0u;
+            AppleDisplayGetActiveSourceSize(Device, &ClipW, &ClipH);
             if (asi_disp_cursor_clip(
-                    &Shape, X, Y, Device->FrameBuffer.width,
-                    Device->FrameBuffer.height, &Rects) !=
+                    &Shape, X, Y, ClipW, ClipH, &Rects) !=
                 ASI_DISP_CURSOR_OK) {
                 goto FoldReleaseShadow;
             }

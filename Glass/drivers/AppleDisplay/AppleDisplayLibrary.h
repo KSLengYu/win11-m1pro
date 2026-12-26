@@ -84,5 +84,11 @@ BOOLEAN AppleDisplayLibraryIsCommitted(_In_ const PVOID Context);
 VOID AppleDisplayLibraryBlankForTopologyRelease(_In_ const PVOID Context);
 VOID AppleDisplayLibraryGetActiveSourceMode(
     _In_ const VOID *Context, _Out_ UINT *Width, _Out_ UINT *Height);
+BOOLEAN AppleDisplayLibraryScaledModesEnabled(
+    _In_ const PAPPLE_DISPLAY_DEVICE Device);
+NTSTATUS AppleDisplayLibraryReconfigureScanout(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+    _In_ uint32_t Width, _In_ uint32_t Height, _In_ uint32_t Stride);
 
 #endif /* ASI_APPLE_DISPLAY_LIBRARY_H */

@@ -775,6 +775,58 @@ static void test_j414s_swap_payload(void)
               hdr_payload[hdr_surf + 20u] == ASI_DCPEP_CS_BT2020,
               "A408 L10R HDR10 wire bytes");
     }
+
+    /* Optional scaled primary dst_rect, set_background (no startup clear mask),
+     * and scaled cursor destination dimensions. */
+    {
+        struct asi_dcpep_swap_submit_v13_5 sc_cfg = config;
+        uint8_t sc_payload[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE];
+        uint32_t enabled;
+        sc_cfg.width = 2560u;
+        sc_cfg.height = 1600u;
+        sc_cfg.stride = 10240u;
+        sc_cfg.dst_x = 0u;
+        sc_cfg.dst_y = 74u;
+        sc_cfg.dst_width = 3456u;
+        sc_cfg.dst_height = 2160u;
+        sc_cfg.set_background = true;
+        sc_cfg.cursor_visible = true;
+        sc_cfg.cursor_surface_id = 4u;
+        sc_cfg.cursor_iova = UINT64_C(0x10020000);
+        sc_cfg.cursor_width = 128u;
+        sc_cfg.cursor_height = 128u;
+        sc_cfg.cursor_stride = 512u;
+        sc_cfg.cursor_rect_width = 32u;
+        sc_cfg.cursor_rect_height = 32u;
+        sc_cfg.cursor_dst_x = 100u;
+        sc_cfg.cursor_dst_y = 200u;
+        sc_cfg.cursor_dst_width = 44u;
+        sc_cfg.cursor_dst_height = 44u;
+        check(asi_dcpep_swap_submit_v13_5_pack(&sc_cfg, sc_payload) == ASI_DCPEP_OK,
+              "A408 scaled dst_rect + cursor pack");
+        enabled = test_get_u32le(sc_payload + 0x104u);
+        check(enabled == (ASI_DCPEP_SWAP_SET_BACKGROUND |
+                          (UINT32_C(1) << ASI_DCPEP_SWAP_PRIMARY_SLOT) |
+                          (UINT32_C(1) << (ASI_DCPEP_SWAP_PRIMARY_SLOT - 1u))),
+              "A408 scaled swap sets background without startup clear slot 0");
+        check(test_get_u32le(sc_payload + 0x10Cu) == UINT32_C(0xFF000000),
+              "A408 scaled swap sets opaque black background");
+        /* Primary slot 2 dst_rect at 0xC4 + 2*0x10 = 0xE4 */
+        check(test_get_u32le(sc_payload + 0xE4u) == 0u &&
+                  test_get_u32le(sc_payload + 0xE8u) == 74u &&
+                  test_get_u32le(sc_payload + 0xECu) == 3456u &&
+                  test_get_u32le(sc_payload + 0xF0u) == 2160u,
+              "A408 scaled primary dst_rect wire bytes");
+        /* Cursor slot 1 dst_rect at 0xC4 + 1*0x10 = 0xD4 */
+        check(test_get_u32le(sc_payload + 0xD4u) == 100u &&
+                  test_get_u32le(sc_payload + 0xD8u) == 200u &&
+                  test_get_u32le(sc_payload + 0xDCu) == 44u &&
+                  test_get_u32le(sc_payload + 0xE0u) == 44u,
+              "A408 scaled cursor dst_rect wire bytes");
+        sc_cfg.dst_width = 12000u; /* >4x upscale rejected */
+        check(asi_dcpep_swap_submit_v13_5_validate(&sc_cfg) == ASI_DCPEP_ERR_RANGE,
+              "A408 rejects >4x primary upscale");
+    }
     check(test_get_u64le(payload + 0x468u +
                          ASI_DCPEP_IOSURFACE_V13_5_SIZE *
                              ASI_DCPEP_SWAP_PRIMARY_SLOT + 0x51u) == 1u &&

@@ -877,6 +877,26 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
         key == NULL)
         return;
 
+    {
+        static const DEVPROPKEY kAgxwDevpkeyFriendlyName = {
+            { 0xa45c254eu, 0xdf1cu, 0x4efdu,
+              { 0x80u, 0x20u, 0x67u, 0xd1u, 0x46u, 0xa8u, 0x50u, 0xe0u } },
+            14u
+        };
+        SIZE_T chars = 0u;
+        ULONG adapterByteLen;
+        while (adapterString[chars] != L'\0' && chars < 255u)
+            chars++;
+        adapterByteLen = (ULONG)((chars + 1u) * sizeof(WCHAR));
+        (VOID)IoSetDevicePropertyData(
+            Adapter->PhysicalDeviceObject, &kAgxwDevpkeyFriendlyName,
+            LOCALE_NEUTRAL, 0u, DEVPROP_TYPE_STRING, adapterByteLen,
+            (PVOID)adapterString);
+        RtlInitUnicodeString(&valueName, L"DriverDesc");
+        (VOID)ZwSetValueKey(key, &valueName, 0, REG_SZ,
+                            (PVOID)adapterString, adapterByteLen);
+    }
+
     AgxwWriteHardwareInfoString(key, L"HardwareInformation.AdapterString",
                                 adapterString);
     AgxwWriteHardwareInfoString(key, L"HardwareInformation.ChipType",

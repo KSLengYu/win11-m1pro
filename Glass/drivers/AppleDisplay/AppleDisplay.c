@@ -3649,10 +3649,36 @@ static BOOLEAN AppleDisplayScaledModesEnabled(
         return FALSE;
     }
 #if APPLE_DISPLAY_DIRECT_SESSION
-    return AppleDisplayDirectOwnerActive();
-#else
-    return FALSE;
+    if (AppleDisplayDirectOwnerActive()) {
+        return TRUE;
+    }
 #endif
+    return (BOOLEAN)(Device->DcpTakeoverActive &&
+                     Device->DcpPlatform.Rtkit.DcpepReady &&
+                     Device->DcpPlatform.Rtkit.IomfbClientOpen);
+}
+
+VOID AppleDisplayGetActiveSourceSize(
+    _In_ const PAPPLE_DISPLAY_DEVICE Device,
+    _Out_ uint32_t *WidthOut, _Out_ uint32_t *HeightOut)
+{
+    uint32_t w = (uint32_t)InterlockedCompareExchange(
+        &g_AppleDisplayActiveSourceWidth, 0, 0);
+    uint32_t h = (uint32_t)InterlockedCompareExchange(
+        &g_AppleDisplayActiveSourceHeight, 0, 0);
+
+    if (WidthOut != NULL) {
+        *WidthOut = (w != 0u) ? w : (Device != NULL ? Device->FrameBuffer.width : 0u);
+    }
+    if (HeightOut != NULL) {
+        *HeightOut = (h != 0u) ? h : (Device != NULL ? Device->FrameBuffer.height : 0u);
+    }
+}
+
+BOOLEAN AppleDisplayLibraryScaledModesEnabled(
+    _In_ const PAPPLE_DISPLAY_DEVICE Device)
+{
+    return AppleDisplayScaledModesEnabled(Device);
 }
 
 static enum asi_disp_scaling AppleDisplayNormalizeScaling(
@@ -5577,6 +5603,8 @@ static NTSTATUS AppleDisplayCommitVidPnInner(
             (VOID)InterlockedExchange(&g_AppleDisplayActiveSourceHeight, 0);
             (VOID)InterlockedExchange(&g_AppleDisplayActiveScaling,
                                       (LONG)ASI_DISP_SCALING_IDENTITY);
+            AppleDisplayRtkitPlatformSetActiveScaling(
+                (uint8_t)ASI_DISP_SCALING_IDENTITY);
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
 #if APPLE_DISPLAY_DIRECT_SESSION
@@ -5728,6 +5756,8 @@ ReleaseSourceModeSet:
                                       (LONG)CommittedSrcH);
             (VOID)InterlockedExchange(&g_AppleDisplayActiveScaling,
                                       (LONG)CommittedScaling);
+            AppleDisplayRtkitPlatformSetActiveScaling(
+                (uint8_t)CommittedScaling);
             Device->Committed = TRUE;
             Device->HasEverCommitted = TRUE;
             /* The first frame (and every new orientation below) must rebuild
@@ -5810,6 +5840,7 @@ static NTSTATUS AppleDisplayUpdateActiveVidPnPresentPathInner(
     }
     (VOID)InterlockedExchange(&g_AppleDisplayActiveScaling,
                               (LONG)UpdatedScaling);
+    AppleDisplayRtkitPlatformSetActiveScaling((uint8_t)UpdatedScaling);
     Device->FullscreenPresentPending = TRUE;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
 #if APPLE_DISPLAY_DIRECT_SESSION

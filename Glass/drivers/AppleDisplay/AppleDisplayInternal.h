@@ -248,5 +248,8 @@ NTSTATUS AppleDisplaySelectCursorBufferLocked(
 
 NTSTATUS AppleDisplayBeginScanoutQuiesce(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+VOID AppleDisplayGetActiveSourceSize(
+    _In_ const PAPPLE_DISPLAY_DEVICE Device,
+    _Out_ uint32_t *WidthOut, _Out_ uint32_t *HeightOut);
 
 #endif /* APPLE_DISPLAY_INTERNAL_H */

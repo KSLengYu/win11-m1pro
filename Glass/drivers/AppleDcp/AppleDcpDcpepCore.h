@@ -479,6 +479,15 @@ struct asi_dcpep_swap_submit_v13_5 {
     uint32_t surface_fourcc;
     uint8_t  surface_xfer_func;
     uint8_t  surface_colorspace;
+    /* Optional primary destination rect on the panel; 0x0 uses (0,0,width,height). */
+    uint32_t dst_x;
+    uint32_t dst_y;
+    uint32_t dst_width;
+    uint32_t dst_height;
+    bool set_background;
+    /* Optional cursor destination size on the panel; 0x0 uses cursor_rect_{width,height}. */
+    uint32_t cursor_dst_width;
+    uint32_t cursor_dst_height;
 };
 
 /* Validate all geometry/timestamp/backlight invariants without writing the

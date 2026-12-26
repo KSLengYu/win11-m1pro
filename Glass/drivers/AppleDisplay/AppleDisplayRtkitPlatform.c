@@ -38,6 +38,8 @@ typedef struct _APPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT {
  * adapter's pinned crash-dump ABI.  Publish/primary transactions are already
  * serialized by the owning display runtime lock. */
 static APPLE_DISPLAY_PLATFORM_CURSOR_CONTEXT AppleDisplayPlatformCursor;
+static volatile LONG AppleDisplayRtkitActiveScaling =
+    (LONG)ASI_DISP_SCALING_IDENTITY;
 static struct asi_disp_transaction_core AppleDisplayTransactions;
 static PAPPLE_DISPLAY_RTKIT_PLATFORM AppleDisplayTransactionOwner;
 static uint64_t AppleDisplayAcceptedCursorDva;
@@ -2982,54 +2984,102 @@ static NTSTATUS AppleDisplayTransactionStartRequest(
     AppleDisplaySwapSubmitCtx.Config.height = Request.height;
     AppleDisplaySwapSubmitCtx.Config.stride = Request.stride;
     {
-        APPLE_DISPLAY_IOMFB_MODE_CONTEXT *ModeContext =
-            AppleDisplayIomfbModeFor(Platform);
+        uint32_t PanelW = Platform->SurfaceWidth;
+        uint32_t PanelH = Platform->SurfaceHeight;
+        struct asi_disp_rect PrimaryDst = { 0u, 0u, Request.width, Request.height };
+        BOOLEAN CursorVisible;
 
-        AppleDisplaySwapSubmitCtx.Config.use_timestamps =
-            ModeContext != NULL && ModeContext->Selected
-                ? ModeContext->SelectedMode.use_swap_timestamps != 0u
-                : asi_dcpep_j414s_uses_timestamps(
-                      Request.width, Request.height, EffectiveRefreshHz);
+        if (PanelW != 0u && PanelH != 0u &&
+            (Request.width != PanelW || Request.height != PanelH)) {
+            enum asi_disp_scaling Scaling =
+                (enum asi_disp_scaling)InterlockedCompareExchange(
+                    &AppleDisplayRtkitActiveScaling, 0, 0);
+            if (Scaling == ASI_DISP_SCALING_IDENTITY) {
+                Scaling = ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX;
+            }
+            if (asi_disp_compute_scaled_dst_rect(
+                    Request.width, Request.height, PanelW, PanelH,
+                    Scaling, &PrimaryDst) != ASI_DISP_OK) {
+                (VOID)asi_disp_compute_scaled_dst_rect(
+                    Request.width, Request.height, PanelW, PanelH,
+                    ASI_DISP_SCALING_ASPECT_RATIO_CENTERED_MAX, &PrimaryDst);
+            }
+        }
+        AppleDisplaySwapSubmitCtx.Config.dst_x = PrimaryDst.x;
+        AppleDisplaySwapSubmitCtx.Config.dst_y = PrimaryDst.y;
+        AppleDisplaySwapSubmitCtx.Config.dst_width = PrimaryDst.width;
+        AppleDisplaySwapSubmitCtx.Config.dst_height = PrimaryDst.height;
+        AppleDisplaySwapSubmitCtx.Config.set_background =
+            (PanelW != 0u && PanelH != 0u &&
+             (PrimaryDst.x != 0u || PrimaryDst.y != 0u ||
+              PrimaryDst.width != PanelW || PrimaryDst.height != PanelH))
+                ? true : false;
+        {
+            APPLE_DISPLAY_IOMFB_MODE_CONTEXT *ModeContext =
+                AppleDisplayIomfbModeFor(Platform);
+
+            AppleDisplaySwapSubmitCtx.Config.use_timestamps =
+                ModeContext != NULL && ModeContext->Selected
+                    ? ModeContext->SelectedMode.use_swap_timestamps != 0u
+                    : asi_dcpep_j414s_uses_timestamps(
+                          Request.width, Request.height, EffectiveRefreshHz);
+        }
+        AppleDisplaySwapSubmitCtx.Config.timestamp =
+            AppleDisplaySwapSubmitCtx.Config.use_timestamps
+                ? (uint64_t)EffectiveRefreshHz
+                : 0u;
+        AppleDisplaySwapSubmitCtx.Config.use_backlight = true;
+        AppleDisplaySwapSubmitCtx.Config.backlight_dac =
+            AppleDisplaySwapSubmitCtx.BrightnessDac;
+        AppleDisplaySwapSubmitCtx.Config.backlight_power =
+            ASI_DCPEP_BACKLIGHT_POWER_ON;
+        Cursor = AppleDisplayPlatformCursorFor(Platform);
+        AppleDisplaySwapSubmitCtx.CursorGeneration =
+            Cursor != NULL ? Cursor->Generation : 0u;
+        CursorVisible = (BOOLEAN)(Cursor != NULL && Cursor->Visible != FALSE);
+        if (CursorVisible) {
+            if (Cursor->DstX < Request.width &&
+                Cursor->DstY < Request.height &&
+                Cursor->RectWidth <= Request.width - Cursor->DstX &&
+                Cursor->RectHeight <= Request.height - Cursor->DstY) {
+                struct asi_disp_rect CursorSrc = {
+                    Cursor->DstX, Cursor->DstY,
+                    Cursor->RectWidth, Cursor->RectHeight
+                };
+                struct asi_disp_rect CursorPanelDst;
+                if (asi_disp_scale_cursor_rect(
+                        Request.width, Request.height, &PrimaryDst,
+                        &CursorSrc, &CursorPanelDst) == ASI_DISP_OK &&
+                    CursorPanelDst.width >= ASI_DCPEP_BLEND_MIN_WIDTH &&
+                    CursorPanelDst.height >= ASI_DCPEP_BLEND_MIN_HEIGHT) {
+                    AppleDisplaySwapSubmitCtx.Config.cursor_visible = true;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_surface_id = 4u;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_iova = Cursor->Dva;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_width = Cursor->Width;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_height = Cursor->Height;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_stride = Cursor->Stride;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_src_x = Cursor->SrcX;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_src_y = Cursor->SrcY;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_dst_x = CursorPanelDst.x;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_dst_y = CursorPanelDst.y;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_rect_width = Cursor->RectWidth;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_rect_height = Cursor->RectHeight;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_dst_width = CursorPanelDst.width;
+                    AppleDisplaySwapSubmitCtx.Config.cursor_dst_height = CursorPanelDst.height;
+                } else {
+                    CursorVisible = FALSE;
+                }
+            } else {
+                CursorVisible = FALSE;
+            }
+        }
+        if (!CursorVisible) {
+            AppleDisplaySwapSubmitCtx.Config.cursor_visible = false;
+            AppleDisplaySwapSubmitCtx.Config.cursor_clear =
+                (AppleDisplayAcceptedCursor.Valid &&
+                 AppleDisplayAcceptedCursor.Visible != FALSE) ? true : false;
+        }
     }
-    AppleDisplaySwapSubmitCtx.Config.timestamp =
-        AppleDisplaySwapSubmitCtx.Config.use_timestamps
-            ? (uint64_t)EffectiveRefreshHz
-            : 0u;
-    AppleDisplaySwapSubmitCtx.Config.use_backlight = true;
-    AppleDisplaySwapSubmitCtx.Config.backlight_dac =
-        AppleDisplaySwapSubmitCtx.BrightnessDac;
-    AppleDisplaySwapSubmitCtx.Config.backlight_power =
-        ASI_DCPEP_BACKLIGHT_POWER_ON;
-    Cursor = AppleDisplayPlatformCursorFor(Platform);
-    AppleDisplaySwapSubmitCtx.CursorGeneration =
-        Cursor != NULL ? Cursor->Generation : 0u;
-    AppleDisplaySwapSubmitCtx.Config.cursor_visible =
-        Cursor != NULL && Cursor->Visible != FALSE;
-    AppleDisplaySwapSubmitCtx.Config.cursor_clear =
-        (!AppleDisplaySwapSubmitCtx.Config.cursor_visible &&
-         AppleDisplayAcceptedCursor.Valid &&
-         AppleDisplayAcceptedCursor.Visible != FALSE) ? true : false;
-    AppleDisplaySwapSubmitCtx.Config.cursor_surface_id = 4u;
-    AppleDisplaySwapSubmitCtx.Config.cursor_iova =
-        Cursor != NULL ? Cursor->Dva : 0u;
-    AppleDisplaySwapSubmitCtx.Config.cursor_width =
-        Cursor != NULL ? Cursor->Width : 0u;
-    AppleDisplaySwapSubmitCtx.Config.cursor_height =
-        Cursor != NULL ? Cursor->Height : 0u;
-    AppleDisplaySwapSubmitCtx.Config.cursor_stride =
-        Cursor != NULL ? Cursor->Stride : 0u;
-    AppleDisplaySwapSubmitCtx.Config.cursor_src_x =
-        Cursor != NULL ? Cursor->SrcX : 0u;
-    AppleDisplaySwapSubmitCtx.Config.cursor_src_y =
-        Cursor != NULL ? Cursor->SrcY : 0u;
-    AppleDisplaySwapSubmitCtx.Config.cursor_dst_x =
-        Cursor != NULL ? Cursor->DstX : 0u;
-    AppleDisplaySwapSubmitCtx.Config.cursor_dst_y =
-        Cursor != NULL ? Cursor->DstY : 0u;
-    AppleDisplaySwapSubmitCtx.Config.cursor_rect_width =
-        Cursor != NULL ? Cursor->RectWidth : 0u;
-    AppleDisplaySwapSubmitCtx.Config.cursor_rect_height =
-        Cursor != NULL ? Cursor->RectHeight : 0u;
     CoreStatus = asi_disp_transaction_token_set_cursors(
         &AppleDisplayTransactions, Request.host_token,
         AppleDisplayAcceptedCursorDva,
@@ -3689,19 +3739,33 @@ static BOOLEAN AppleDisplayRtkitPlatformIrqlTooHigh(VOID)
     return KeGetCurrentIrql() > APC_LEVEL;
 }
 
+VOID AppleDisplayRtkitPlatformSetActiveScaling(_In_ uint8_t ScalingMode)
+{
+    (VOID)InterlockedExchange(&AppleDisplayRtkitActiveScaling, (LONG)ScalingMode);
+}
+
 static NTSTATUS AppleDisplayRtkitPlatformValidateSurface(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint64_t DeviceAddress,
     uint32_t Stride, uint32_t Width, uint32_t Height)
 {
     uint64_t MinimumStride;
+    BOOLEAN Native;
+    BOOLEAN ScaledOk = FALSE;
 
     if (Platform == NULL || !Platform->Initialized || !Platform->Booted ||
         !Platform->IbootReady || !Platform->PanelPowered ||
         AppleDisplayRtkitPlatformIrqlTooHigh() || DeviceAddress == 0 ||
         (DeviceAddress & (NTASI_DART_PAGE_SIZE - 1u)) != 0 ||
-        Width == 0 || Height == 0 ||
-        Width != Platform->SurfaceWidth ||
-        Height != Platform->SurfaceHeight) {
+        Width == 0 || Height == 0) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    Native = (BOOLEAN)(Width == Platform->SurfaceWidth &&
+                       Height == Platform->SurfaceHeight);
+    if (!Native && Platform->DcpepReady && Platform->IomfbClientOpen) {
+        ScaledOk = asi_disp_mode_is_supported_for_panel(
+            Platform->SurfaceWidth, Platform->SurfaceHeight, Width, Height);
+    }
+    if (!Native && !ScaledOk) {
         return STATUS_INVALID_DEVICE_STATE;
     }
     if (AppleDisplayRtkitPlatformHasCrashed(Platform)) {
@@ -3709,7 +3773,8 @@ static NTSTATUS AppleDisplayRtkitPlatformValidateSurface(
     }
     MinimumStride = (uint64_t)Width * 4u;
     if (MinimumStride > UINT32_MAX || Stride != (uint32_t)MinimumStride ||
-        Stride != Platform->SurfaceStride) {
+        (Native && Stride != Platform->SurfaceStride) ||
+        (!Native && (Stride & 63u) != 0u)) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     }
     return STATUS_SUCCESS;
@@ -4156,12 +4221,12 @@ NTSTATUS AppleDisplayRtkitPlatformStageCursorLocked(
          RectHeight < ASI_DCPEP_BLEND_MIN_HEIGHT ||
          SrcX >= Width || SrcY >= Height ||
          RectWidth > Width - SrcX || RectHeight > Height - SrcY ||
-         (Platform->CurrentSurfaceWidth != 0u &&
-          (DstX >= Platform->CurrentSurfaceWidth ||
-           RectWidth > Platform->CurrentSurfaceWidth - DstX)) ||
-         (Platform->CurrentSurfaceHeight != 0u &&
-          (DstY >= Platform->CurrentSurfaceHeight ||
-           RectHeight > Platform->CurrentSurfaceHeight - DstY)))) {
+         (Platform->SurfaceWidth != 0u &&
+          (DstX >= Platform->SurfaceWidth ||
+           RectWidth > Platform->SurfaceWidth - DstX)) ||
+         (Platform->SurfaceHeight != 0u &&
+          (DstY >= Platform->SurfaceHeight ||
+           RectHeight > Platform->SurfaceHeight - DstY)))) {
         return STATUS_INVALID_PARAMETER;
     }
     Cursor = AppleDisplayPlatformCursorFor(Platform);
@@ -4234,10 +4299,10 @@ NTSTATUS AppleDisplayRtkitPlatformPublishCursor(
          RectHeight < ASI_DCPEP_BLEND_MIN_HEIGHT ||
          SrcX >= Width || SrcY >= Height ||
          RectWidth > Width - SrcX || RectHeight > Height - SrcY ||
-         DstX >= Platform->CurrentSurfaceWidth ||
-         DstY >= Platform->CurrentSurfaceHeight ||
-         RectWidth > Platform->CurrentSurfaceWidth - DstX ||
-         RectHeight > Platform->CurrentSurfaceHeight - DstY)) {
+         DstX >= ((Platform->SurfaceWidth != 0u) ? Platform->SurfaceWidth : Platform->CurrentSurfaceWidth) ||
+         DstY >= ((Platform->SurfaceHeight != 0u) ? Platform->SurfaceHeight : Platform->CurrentSurfaceHeight) ||
+         RectWidth > ((Platform->SurfaceWidth != 0u) ? Platform->SurfaceWidth : Platform->CurrentSurfaceWidth) - DstX ||
+         RectHeight > ((Platform->SurfaceHeight != 0u) ? Platform->SurfaceHeight : Platform->CurrentSurfaceHeight) - DstY)) {
         return STATUS_INVALID_PARAMETER;
     }
 

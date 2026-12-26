@@ -3664,22 +3664,21 @@ static NTSTATUS AgxwDisplayRefillSnapshotSlot(
         if (AppleDisplayDirectOwnerActive()) {
             status = AppleDisplayDirectScanoutReconfigure(
                 target->Handle, Width, Height, Stride);
-            if (!NT_SUCCESS(status)) {
-                return AgxwDisplayGetOrMapResult(
-                    Adapter, status,
-                    AGXW_DISPLAY_GET_OR_MAP_STAGE_MAP_SCANOUT);
-            }
-            target->Width = Width;
-            target->Height = Height;
-            target->Stride = Stride;
-            target->Size = Length;
         } else
 #endif
         {
-            return AgxwDisplayGetOrMapResult(
-                Adapter, STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE,
-                AGXW_DISPLAY_GET_OR_MAP_STAGE_VALIDATE_VIEW);
+            status = AppleDisplayLibraryReconfigureScanout(
+                &Adapter->Display, target->Handle, Width, Height, Stride);
         }
+        if (!NT_SUCCESS(status)) {
+            return AgxwDisplayGetOrMapResult(
+                Adapter, status,
+                AGXW_DISPLAY_GET_OR_MAP_STAGE_MAP_SCANOUT);
+        }
+        target->Width = Width;
+        target->Height = Height;
+        target->Stride = Stride;
+        target->Size = Length;
     }
     (VOID)AgxwDisplayGetOrMapResult(
         Adapter, STATUS_PENDING, AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES);
@@ -3751,13 +3750,11 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
     }
     length = (uint64_t)scanout_stride * View->Height;
     mode_ok = (View->Width == mode_w && View->Height == mode_h);
-#if APPLE_DISPLAY_DIRECT_SESSION
-    if (!mode_ok && AppleDisplayDirectOwnerActive() &&
+    if (!mode_ok && AppleDisplayLibraryScaledModesEnabled(&Adapter->Display) &&
         panel_w != 0u && panel_h != 0u) {
         mode_ok = asi_disp_mode_is_supported_for_panel(
             panel_w, panel_h, View->Width, View->Height);
     }
-#endif
     format_ok = (View->Format == D3DDDIFMT_A8R8G8B8 ||
                  View->Format == D3DDDIFMT_X8R8G8B8 ||
                  View->Format == D3DDDIFMT_A8B8G8R8

@@ -638,3 +638,4 @@ VOID AppleDisplayDirectV3Snapshot(
 VOID AppleDisplayDirectV3RecordPresentEventEnqueue(VOID);
 VOID AppleDisplayDirectV3RecordPresentEventDrop(
     enum apple_display_present_event_drop_reason Reason);
+VOID AppleDisplayRtkitPlatformSetActiveScaling(_In_ uint8_t ScalingMode);

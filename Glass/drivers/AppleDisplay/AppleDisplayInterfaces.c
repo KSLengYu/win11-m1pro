@@ -769,13 +769,24 @@ static NTSTATUS AppleDisplayMapScanoutCommon(
         Status = STATUS_DEVICE_HARDWARE_ERROR;
         goto MapExit;
     }
-    if (Format != APPLE_DISPLAY_FMT_BGRA8888 ||
-        Width != Device->FrameBuffer.width ||
-        Height != Device->FrameBuffer.height ||
-        Stride != Device->FrameBuffer.stride ||
-        (uint64_t)Width * 4u != Stride) {
-        Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
-        goto MapExit;
+    {
+        BOOLEAN Native = (BOOLEAN)(Width == Device->FrameBuffer.width &&
+                                   Height == Device->FrameBuffer.height &&
+                                   Stride == Device->FrameBuffer.stride);
+        BOOLEAN ScaledOk = FALSE;
+        if (!Native && Device->DcpPlatform.Rtkit.DcpepReady &&
+            Device->DcpPlatform.Rtkit.IomfbClientOpen &&
+            (Stride & 63u) == 0u) {
+            ScaledOk = asi_disp_mode_is_supported_for_panel(
+                Device->FrameBuffer.width, Device->FrameBuffer.height,
+                Width, Height);
+        }
+        if (Format != APPLE_DISPLAY_FMT_BGRA8888 ||
+            (uint64_t)Width * 4u != Stride ||
+            (!Native && !ScaledOk)) {
+            Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+            goto MapExit;
+        }
     }
     SurfaceLength = (uint64_t)Stride * Height;
     RequiredPages =
@@ -2335,4 +2346,57 @@ NTSTATUS AppleDisplayCollectDbgInfo(
     AppleDisplayCaptureDebugSnapshot(Device, pCollectDbgInfo->Reason,
                                      Snapshot);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleDisplayLibraryReconfigureScanout(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+    _In_ uint32_t Width, _In_ uint32_t Height, _In_ uint32_t Stride)
+{
+    PAPPLE_DISPLAY_SCANOUT Scanout;
+    uint64_t Length;
+    BOOLEAN Native;
+    BOOLEAN ScaledOk = FALSE;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (Device == NULL || Handle == NULL || Width == 0u || Height == 0u ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Length = (uint64_t)Stride * Height;
+    if ((uint64_t)Width * 4u != Stride || (Stride & 63u) != 0u ||
+        Length == 0u) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+    }
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    Scanout = AppleDisplayFindScanoutLocked(Device, Handle);
+    if (Scanout == NULL || !Scanout->Mapping.ready ||
+        Scanout->Mapping.release_pending) {
+        Status = STATUS_INVALID_HANDLE;
+        goto ReconfExit;
+    }
+    Native = (BOOLEAN)(Width == Device->FrameBuffer.width &&
+                       Height == Device->FrameBuffer.height &&
+                       Stride == Device->FrameBuffer.stride);
+    if (!Native && Device->DcpPlatform.Rtkit.DcpepReady &&
+        Device->DcpPlatform.Rtkit.IomfbClientOpen) {
+        ScaledOk = asi_disp_mode_is_supported_for_panel(
+            Device->FrameBuffer.width, Device->FrameBuffer.height,
+            Width, Height);
+    }
+    if (!Native && !ScaledOk) {
+        Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+        goto ReconfExit;
+    }
+    if (Length > Scanout->Mapping.length) {
+        Status = STATUS_INVALID_BUFFER_SIZE;
+        goto ReconfExit;
+    }
+    Scanout->Width = Width;
+    Scanout->Height = Height;
+    Scanout->Stride = Stride;
+
+ReconfExit:
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    return Status;
 }

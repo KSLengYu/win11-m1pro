@@ -3426,7 +3426,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 12/15/2026,0.1.959.0
+DriverVer   = 12/26/2026,0.1.960.20
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -3508,7 +3508,7 @@ HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M1 G13G"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M1 G13G"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
-HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple Silicon UEFI"
 
 [AppleAgxWddm_T6031_Device.NT]
 FeatureScore = D6
@@ -3531,7 +3531,7 @@ HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Max G15C"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max G15C"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
-HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple Silicon UEFI"
 
 [AppleAgxWddm_T6030_Device.NT]
 FeatureScore = D6
@@ -3554,7 +3554,7 @@ HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Pro G15S"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Pro G15S"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
-HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple Silicon UEFI"
 
 [AppleAgxWddm_T8142_Device.NT]
 FeatureScore = D6
@@ -3577,7 +3577,7 @@ HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 G17G"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M5 G17G"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
-HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple Silicon UEFI"
 
 [AppleAgxWddm_T8152_Device.NT]
 FeatureScore = D6
@@ -3600,7 +3600,7 @@ HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M6 G18G"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M6 G18G"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
-HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple Silicon UEFI"
 
 [AppleAgxWddm_T8152_Render_Device.NT]
 FeatureScore = D6
@@ -3622,7 +3622,7 @@ HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M6 G18G"
 HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M6 G18G"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
-HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple Silicon UEFI"
 
 [AppleAgxWddm_Unified_Common]
 HKR,, AgxwStartMode, %REG_DWORD%, 2
@@ -3631,7 +3631,7 @@ HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
-HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple Silicon UEFI"
 
 [AppleAgxWddm_T8112_Device.NT]
 FeatureScore = D6
@@ -4073,10 +4073,10 @@ HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\asahi_d3dkmt_icd.json",%REG_DWORD%,
 HKLM,"SYSTEM\CurrentControlSet\Control\TimeZoneInformation","RealTimeIsUniversal",%REG_DWORD%,1
 
 [Strings]
-ProviderString                = "Aurora Silicon"
-StdMfg                        = "Aurora Silicon"
-DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
-AppleAgxWddm.DeviceDesc       = "Apple M1 Pro G13S / M2 Pro G14S"
+ProviderString                = "Apple Inc."
+StdMfg                        = "Apple Inc."
+DiskName                      = "Apple Silicon Graphics Driver Installation Disk"
+AppleAgxWddm.DeviceDesc       = "Apple M1 Pro G13S"
 AppleAgxWddm.T6030DeviceDesc  = "Apple M3 Pro G15S"
 AppleAgxWddm.T6031DeviceDesc  = "Apple M3 Max G15C"
 AppleAgxWddm.T8103DeviceDesc  = "Apple M1 G13G"

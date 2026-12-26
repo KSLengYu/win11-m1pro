@@ -904,7 +904,7 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
     AgxwWriteHardwareInfoString(key, L"HardwareInformation.DacType",
                                 L"Integrated RAMDAC");
     AgxwWriteHardwareInfoString(key, L"HardwareInformation.BiosString",
-                                L"Aurora Mu UEFI");
+                                L"Apple Silicon UEFI");
 
     RtlInitUnicodeString(&valueName, L"HardwareInformation.MemorySize");
     (VOID)ZwSetValueKey(key, &valueName, 0, REG_BINARY,
@@ -4124,6 +4124,224 @@ static NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3Ddi(
     return status;
 }
 
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
+static NTSTATUS AgxwSetTimingsFromVidPn(
+    const HANDLE hAdapter,
+    DXGKARG_SETTIMINGSFROMVIDPN *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    NTSTATUS status;
+    BOOLEAN displayPowerTransition = FALSE;
+    BOOLEAN wasPowered = FALSE;
+
+    if (adapter == NULL || !adapter->DisplayStarted || Args == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    (VOID)InterlockedIncrement(&adapter->SetTimingsCount);
+    AgxwTopoBlankCancel(adapter, FALSE);
+    wasPowered = AppleDisplayLibraryIsPanelPowered(&adapter->Display);
+    if (!wasPowered) {
+        if (NT_SUCCESS(AgxwBeginDisplayPowerWakeTransition(adapter))) {
+            displayPowerTransition = TRUE;
+        }
+    }
+    status = AppleDisplayLibrarySetTimingsFromVidPn(&adapter->Display, Args);
+    if (displayPowerTransition) {
+        BOOLEAN nowPowered = AppleDisplayLibraryIsPanelPowered(&adapter->Display);
+        (VOID)AgxwEndDisplayPowerWakeTransition(
+            adapter, NT_SUCCESS(status) && nowPowered);
+    }
+    if (NT_SUCCESS(status)) {
+        AgxwUnifiedNoteShown(adapter);
+        if (adapter->TopoBlankInit && !adapter->Stopping &&
+            InterlockedCompareExchange(&adapter->TopoBlankStopping, 0, 0) == 0 &&
+            !AppleDisplayLibraryIsCommitted(&adapter->Display) &&
+            AppleDisplayLibraryIsPanelPowered(&adapter->Display)) {
+            LARGE_INTEGER due;
+            (VOID)InterlockedExchange(
+                &adapter->TopoBlankExpectedSeq,
+                InterlockedCompareExchange(&adapter->TopoBlankSeq, 0, 0));
+            due.QuadPart = -7000000LL;
+            KeSetTimer(&adapter->TopoBlankTimer, due, &adapter->TopoBlankDpc);
+        }
+    }
+    return status;
+}
+
+static NTSTATUS AgxwSetTargetGamma(
+    const HANDLE hAdapter,
+    const DXGKARG_SETTARGETGAMMA *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    if (adapter == NULL || Args == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Args->TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        && Args->TargetId != APPLE_DISPLAY_EXT_VIDPN_TARGET_ID
+#endif
+    ) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    (VOID)InterlockedIncrement(&adapter->SetTargetGammaCount);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwSetTargetContentType(
+    const HANDLE hAdapter,
+    const DXGKARG_SETTARGETCONTENTTYPE *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    if (adapter == NULL || Args == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Args->TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        && Args->TargetId != APPLE_DISPLAY_EXT_VIDPN_TARGET_ID
+#endif
+    ) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwSetTargetAnalogCopyProtection(
+    const HANDLE hAdapter,
+    const DXGKARG_SETTARGETANALOGCOPYPROTECTION *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    if (adapter == NULL || Args == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Args->TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        && Args->TargetId != APPLE_DISPLAY_EXT_VIDPN_TARGET_ID
+#endif
+    ) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwSetTargetAdjustedColorimetry(
+    const HANDLE hAdapter,
+    D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+    DXGK_COLORIMETRY AdjustedColorimetry)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    UNREFERENCED_PARAMETER(AdjustedColorimetry);
+    if (adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        && TargetId != APPLE_DISPLAY_EXT_VIDPN_TARGET_ID
+#endif
+    ) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    (VOID)InterlockedIncrement(&adapter->SetTargetColorimetryCount);
+    return STATUS_SUCCESS;
+}
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_5)
+static NTSTATUS AgxwSetTargetAdjustedColorimetry2(
+    const HANDLE hAdapter,
+    DXGKARG_SETTARGETADJUSTEDCOLORIMETRY2 *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    if (adapter == NULL || Args == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Args->TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        && Args->TargetId != APPLE_DISPLAY_EXT_VIDPN_TARGET_ID
+#endif
+    ) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    (VOID)InterlockedIncrement(&adapter->SetTargetColorimetryCount);
+    return STATUS_SUCCESS;
+}
+#endif
+
+static NTSTATUS AgxwDisplayDetectControl(
+    const HANDLE hAdapter,
+    const DXGKARG_DISPLAYDETECTCONTROL *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    if (adapter == NULL || Args == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    (VOID)InterlockedIncrement(&adapter->DisplayDetectControlCount);
+    return AppleDisplayLibraryDisplayDetectControl(&adapter->Display, Args);
+}
+
+static NTSTATUS AgxwQueryConnectionChange(
+    const HANDLE hAdapter,
+    DXGKARG_QUERYCONNECTIONCHANGE *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    if (adapter == NULL || Args == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    (VOID)InterlockedIncrement(&adapter->QueryConnectionChangeCount);
+    return AppleDisplayLibraryQueryConnectionChange(&adapter->Display, Args);
+}
+#endif
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
+static NTSTATUS AgxwControlInterrupt2(
+    const HANDLE hAdapter,
+    const DXGKARG_CONTROLINTERRUPT2 InterruptControl)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    BOOLEAN enable;
+
+    if (adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (InterruptControl.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
+        InterruptControl.InterruptType ==
+            DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY ||
+        InterruptControl.InterruptType ==
+            DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
+        enable = (InterruptControl.CrtcVsyncState == DXGK_VSYNC_ENABLE);
+    } else {
+        enable = (InterruptControl.InterruptState == DXGK_INTERRUPT_ENABLE);
+    }
+    return AgxwControlDisplayVsync(
+        adapter, InterruptControl.InterruptType, enable);
+}
+#endif
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
+static NTSTATUS AgxwControlInterrupt3(
+    const HANDLE hAdapter,
+    const DXGKARG_CONTROLINTERRUPT3 *InterruptControl)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    BOOLEAN enable;
+
+    if (adapter == NULL || InterruptControl == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    (VOID)InterlockedIncrement(&adapter->ControlInterrupt3Count);
+    if (InterruptControl->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
+        InterruptControl->InterruptType ==
+            DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY ||
+        InterruptControl->InterruptType ==
+            DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
+        enable = (InterruptControl->CrtcVsyncState == DXGK_VSYNC_ENABLE);
+    } else {
+        enable = (InterruptControl->InterruptState == DXGK_INTERRUPT_ENABLE);
+    }
+    return AgxwControlDisplayVsyncForSource(
+        adapter, InterruptControl->InterruptType, enable,
+        InterruptControl->VidPnSourceId);
+}
+#endif
+
 static NTSTATUS AgxwUpdateActiveVidPnPresentPath(
     const HANDLE hAdapter,
     const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *Args)
@@ -5019,6 +5237,24 @@ static NTSTATUS AgxwQueryAdapterInfoDdi(const HANDLE hAdapter,
     if (adapter == NULL || pQueryAdapterInfo == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_6)
+    /* dxgkrnl sends DXGKQAITYPE_WDDMDEVICECAPS after AddDevice and BEFORE StartDevice. */
+    if (pQueryAdapterInfo->Type == DXGKQAITYPE_WDDMDEVICECAPS) {
+        if (pQueryAdapterInfo->pOutputData == NULL) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_WDDMDEVICECAPS)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        {
+            DXGK_WDDMDEVICECAPS *wc =
+                (DXGK_WDDMDEVICECAPS *)pQueryAdapterInfo->pOutputData;
+            RtlZeroMemory(wc, pQueryAdapterInfo->OutputDataSize);
+            wc->WDDMVersion = DXGKDDI_WDDMv2_7;
+        }
+        return STATUS_SUCCESS;
+    }
+#endif
     if (!adapter->Started ||
         adapter->StartPolicy.answer_capability_queries == 0u) {
         return STATUS_DEVICE_NOT_READY;
@@ -6069,6 +6305,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     init.DxgkDdiCollectDbgInfo = AgxwCollectDbgInfo;
     init.DxgkDdiGetScanLine = AgxwGetScanLine;
     init.DxgkDdiControlInterrupt = AgxwControlInterrupt;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
+    init.DxgkDdiControlInterrupt2 = AgxwControlInterrupt2;
+#endif
     init.DxgkDdiStopDeviceAndReleasePostDisplayOwnership =
         AgxwStopDeviceAndReleasePostDisplayOwnership;
     init.DxgkDdiSetPointerPosition = AgxwSetPointerPosition;
@@ -6189,7 +6428,27 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         AgxwCreatePeriodicFrameNotification;
     init.DxgkDdiDestroyPeriodicFrameNotification =
         AgxwDestroyPeriodicFrameNotification;
+#if APPLE_DISPLAY_USE_WDDM22_TIMINGS
+    init.DxgkDdiSetTimingsFromVidPn = AgxwSetTimingsFromVidPn;
+    init.DxgkDdiSetTargetGamma = AgxwSetTargetGamma;
+    init.DxgkDdiSetTargetContentType = AgxwSetTargetContentType;
+    init.DxgkDdiSetTargetAnalogCopyProtection =
+        AgxwSetTargetAnalogCopyProtection;
+    init.DxgkDdiSetTargetAdjustedColorimetry =
+        AgxwSetTargetAdjustedColorimetry;
+    init.DxgkDdiDisplayDetectControl = AgxwDisplayDetectControl;
+    init.DxgkDdiQueryConnectionChange = AgxwQueryConnectionChange;
+#endif /* APPLE_DISPLAY_USE_WDDM22_TIMINGS */
 #endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_5) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
+    init.DxgkDdiSetTargetAdjustedColorimetry2 =
+        AgxwSetTargetAdjustedColorimetry2;
+#endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_5 && APPLE_DISPLAY_USE_WDDM22_TIMINGS */
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
+    init.DxgkDdiControlInterrupt3 = AgxwControlInterrupt3;
+#endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_7 */
 
     /*
      * Deliberately left NULL by the RtlZeroMemory above:

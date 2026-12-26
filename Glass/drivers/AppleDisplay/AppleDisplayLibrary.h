@@ -116,9 +116,25 @@ VOID AppleDisplayLibraryGetExtVSyncFrequency(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _Out_ UINT *Numerator,
     _Out_ UINT *Denominator);
+VOID AppleDisplayLibraryGetExtVrr(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _Out_opt_ BOOLEAN *OutVrrSupported,
+    _Out_opt_ uint32_t *OutMinHz,
+    _Out_opt_ uint32_t *OutMaxHz);
 NTSTATUS AppleDisplayLibraryExtSetBlank(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _In_ BOOLEAN Blank);
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
+NTSTATUS AppleDisplayLibrarySetTimingsFromVidPn(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _Inout_ DXGKARG_SETTIMINGSFROMVIDPN *Args);
+NTSTATUS AppleDisplayLibraryDisplayDetectControl(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const DXGKARG_DISPLAYDETECTCONTROL *Args);
+NTSTATUS AppleDisplayLibraryQueryConnectionChange(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _Inout_ DXGKARG_QUERYCONNECTIONCHANGE *Args);
+#endif
 #endif
 
 #endif /* ASI_APPLE_DISPLAY_LIBRARY_H */

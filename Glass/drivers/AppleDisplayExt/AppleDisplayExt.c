@@ -493,6 +493,9 @@ typedef struct _DISPEXT_CONTEXT {
     /* Raw physical monitor EDID retrieved from dcpav-service-epic (EP 0x28) */
     uint32_t EdidLength;
     uint8_t  EdidData[APPLE_DISPEXT_MAX_EDID_SIZE];
+    BOOLEAN  VrrSupported;
+    uint32_t VrrMinHz;
+    uint32_t VrrMaxHz;
 
     /* In-kernel native scanout client (AppleDisplay / AppleAgxWddm) */
     KSPIN_LOCK                      NativeCbLock;
@@ -2848,6 +2851,75 @@ static VOID DispExtReadRealEdid(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDISPEXT_H
             Ctx->EdidData[0x7Fu] = (uint8_t)(0u - Sum);
         }
         Ctx->EdidLength = CopyBytes;
+        Ctx->VrrSupported = FALSE;
+        Ctx->VrrMinHz = 0u;
+        Ctx->VrrMaxHz = 0u;
+        if (CopyBytes >= 128u) {
+            BOOLEAN VrrFound = FALSE;
+            uint32_t MinV = 0u, MaxV = 0u;
+            uint32_t DescOff;
+            /* Check Continuous Frequency (Adaptive-Sync) bit in EDID base block feature support */
+            if ((Ctx->EdidData[0x18] & 0x01u) != 0u) {
+                for (DescOff = 0x36u; DescOff <= 0x6Cu; DescOff += 18u) {
+                    const uint8_t *D = Ctx->EdidData + DescOff;
+                    if (D[0] == 0u && D[1] == 0u && D[2] == 0u && D[3] == 0xFDu) {
+                        uint32_t rMin = (uint32_t)D[5] + ((D[4] & 0x01u) ? 255u : 0u);
+                        uint32_t rMax = (uint32_t)D[6] + ((D[4] & 0x02u) ? 255u : 0u);
+                        if (rMin >= 24u && rMax > rMin && rMax <= 480u) {
+                            VrrFound = TRUE;
+                            MinV = rMin;
+                            MaxV = rMax;
+                        }
+                        break;
+                    }
+                }
+            }
+            /* Check CTA-861 extension blocks for AMD FreeSync VSDB (OUI 0x1A,0x00,0x00) */
+            {
+                uint32_t BlkOff;
+                for (BlkOff = 128u; BlkOff + 128u <= CopyBytes; BlkOff += 128u) {
+                    const uint8_t *Blk = Ctx->EdidData + BlkOff;
+                    uint32_t DtdStart, Pos;
+                    if (Blk[0] != 0x02u) {
+                        continue;
+                    }
+                    DtdStart = Blk[2];
+                    if (DtdStart > 127u) {
+                        DtdStart = 127u;
+                    }
+                    Pos = 4u;
+                    while (Pos < DtdStart) {
+                        uint8_t Hdr = Blk[Pos];
+                        uint8_t Tag = (Hdr >> 5) & 0x07u;
+                        uint8_t Len = Hdr & 0x1Fu;
+                        if (Pos + 1u + Len > DtdStart) {
+                            break;
+                        }
+                        if (Tag == 3u && Len >= 7u &&
+                            Blk[Pos + 1u] == 0x1Au &&
+                            Blk[Pos + 2u] == 0x00u &&
+                            Blk[Pos + 3u] == 0x00u) {
+                            uint32_t FsMin = Blk[Pos + 6u];
+                            uint32_t FsMax = Blk[Pos + 7u];
+                            if (FsMin >= 24u && FsMax > FsMin && FsMax <= 480u) {
+                                VrrFound = TRUE;
+                                MinV = FsMin;
+                                MaxV = FsMax;
+                            }
+                        }
+                        Pos += 1u + Len;
+                    }
+                }
+            }
+            if (VrrFound) {
+                Ctx->VrrSupported = TRUE;
+                Ctx->VrrMinHz = MinV;
+                Ctx->VrrMaxHz = MaxV;
+                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                           "AppleDisplayExt: EDID VRR/Adaptive-Sync detected: %u-%u Hz\n",
+                           MinV, MaxV);
+            }
+        }
     }
 }
 
@@ -5884,6 +5956,9 @@ static VOID DispExtRecoverCrashedHeadLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout
         Ctx->TimingModeCount = 0u;
         Ctx->ColorModeCount = 0u;
         Ctx->EdidLength = 0u;
+        Ctx->VrrSupported = FALSE;
+        Ctx->VrrMinHz = 0u;
+        Ctx->VrrMaxHz = 0u;
         Ctx->Status.State = APPLE_DISPEXT_STATE_INIT;
         Ctx->Status.LastError = 0;
     }
@@ -5955,6 +6030,9 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_opt_ PDISPE
         Ctx->TimingModeCount = 0u;
         Ctx->ColorModeCount = 0u;
         Ctx->EdidLength = 0u;
+        Ctx->VrrSupported = FALSE;
+        Ctx->VrrMinHz = 0u;
+        Ctx->VrrMaxHz = 0u;
         Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
         InterlockedExchange(&Ctx->PendingNativeNotify, 1);
     }
@@ -6320,6 +6398,9 @@ static NTSTATUS DispExtNativeQuerySnapshot(
     OutSnapshot->HdrSupported = (Ctx->HdrColorIdx < Ctx->ColorModeCount);
     OutSnapshot->HdrActive = Ctx->HdrActive;
     OutSnapshot->ModeGeneration = Ctx->ModeGen;
+    OutSnapshot->VrrSupported = Ctx->VrrSupported;
+    OutSnapshot->VrrMinHz = Ctx->VrrMinHz;
+    OutSnapshot->VrrMaxHz = Ctx->VrrMaxHz;
     if (OutSnapshot->Connected) {
         uint32_t CopyEdid = Ctx->EdidLength;
         if (CopyEdid > APPLE_DISPEXT_MAX_EDID_BYTES) {

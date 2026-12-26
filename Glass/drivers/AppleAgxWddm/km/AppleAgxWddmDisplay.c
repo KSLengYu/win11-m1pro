@@ -2914,12 +2914,34 @@ static VOID AgxwDisplayVsyncTimerCallback(
 }
 
 _Use_decl_annotations_
-NTSTATUS AgxwControlDisplayVsync(
+NTSTATUS AgxwControlDisplayVsyncForSource(
     PAGXW_ADAPTER Adapter, DXGK_INTERRUPT_TYPE InterruptType,
-    BOOLEAN EnableInterrupt)
+    BOOLEAN EnableInterrupt, D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId)
 {
     LONG period100ns;
     ULONG suppress = 0;
+
+    if (VidPnSourceId == APPLE_DISPLAY_VIDPN_SOURCE_ID) {
+        goto HandleSource0;
+    }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    if (VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
+        return AgxwExtControlVsync(Adapter, InterruptType, EnableInterrupt);
+    }
+#endif
+    if (VidPnSourceId == D3DDDI_ID_ALL) {
+        NTSTATUS st0;
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        NTSTATUS st1 = AgxwExtControlVsync(Adapter, InterruptType, EnableInterrupt);
+        (VOID)st1;
+#endif
+        st0 = AgxwControlDisplayVsyncForSource(
+            Adapter, InterruptType, EnableInterrupt, APPLE_DISPLAY_VIDPN_SOURCE_ID);
+        return st0;
+    }
+    return STATUS_INVALID_PARAMETER;
+
+HandleSource0:
 
     /* Evidence first, decisions second: the synthesized CRTC_VSYNC timer is
      * this adapter's ONLY interrupt-shaped display event, so a boot that goes
@@ -3065,10 +3087,16 @@ NTSTATUS AgxwControlDisplayVsync(
             (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
         }
     }
-#if APPLE_DISPLAY_HAS_EXT_TARGET
-    AgxwExtDisplaySyncVsyncTimer(Adapter);
-#endif
     return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwControlDisplayVsync(
+    PAGXW_ADAPTER Adapter, DXGK_INTERRUPT_TYPE InterruptType,
+    BOOLEAN EnableInterrupt)
+{
+    return AgxwControlDisplayVsyncForSource(
+        Adapter, InterruptType, EnableInterrupt, D3DDDI_ID_ALL);
 }
 
 _Use_decl_annotations_
@@ -6640,8 +6668,28 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
     plane->OutputFlags.Value = 0u;
 #if APPLE_DISPLAY_HAS_EXT_TARGET
     if (Args->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
+        BOOLEAN eVrr = FALSE;
+        uint32_t eVrrMin = 0u, eVrrMax = 0u;
         if (plane->LayerIndex != 0u || plane->InputFlags.FlipImmediate) {
             return STATUS_INVALID_PARAMETER;
+        }
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+        if (Args->pHDRMetaData != NULL &&
+            Args->pHDRMetaData->Type == D3DDDI_HDR_METADATA_TYPE_HDR10) {
+            (VOID)InterlockedIncrement(&adapter->HdrMetadataCount);
+        }
+#endif
+        AppleDisplayLibraryGetExtVrr(&adapter->Display, &eVrr, &eVrrMin, &eVrrMax);
+        if (eVrr && eVrrMax > eVrrMin && eVrrMin > 0u &&
+            Args->Duration != 0u && Args->Duration != (UINT)-1) {
+            UINT minPeriod = 10000000u / eVrrMax;
+            UINT maxPeriod = 10000000u / eVrrMin;
+            UINT clamped = Args->Duration;
+            if (clamped < minPeriod) clamped = minPeriod;
+            if (clamped > maxPeriod) clamped = maxPeriod;
+            (VOID)InterlockedExchange(&adapter->ExtPipe.ActiveVrrPeriod100ns, (LONG)clamped);
+        } else {
+            (VOID)InterlockedExchange(&adapter->ExtPipe.ActiveVrrPeriod100ns, 0);
         }
         RtlZeroMemory(&mpo_state, sizeof(mpo_state));
         mpo_state.Kind = AGXW_DISPLAY_MPO3;
@@ -6822,12 +6870,25 @@ NTSTATUS AgxwUpdateMonitorLinkInfo(
 #if APPLE_DISPLAY_HAS_EXT_TARGET
     if (Args->VideoPresentTargetId == APPLE_DISPLAY_EXT_VIDPN_TARGET_ID) {
         BOOLEAN eHdr = FALSE;
+        BOOLEAN eVrr = FALSE;
+        uint32_t eVrrMin = 0u, eVrrMax = 0u;
         AppleDisplayLibraryGetExtActiveMode(&adapter->Display, NULL, NULL, NULL, &eHdr, NULL, NULL);
+        AppleDisplayLibraryGetExtVrr(&adapter->Display, &eVrr, &eVrrMin, &eVrrMax);
         Args->MonitorLinkInfo.Capabilities.Value = 0u;
         if (eHdr) {
             Args->MonitorLinkInfo.Capabilities.WideColorSpace = 1u;
             Args->MonitorLinkInfo.Capabilities.HighColorSpace = 1u;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
+            Args->MonitorLinkInfo.Capabilities.DynamicColorSpace = 1u;
+            Args->MonitorLinkInfo.Capabilities.DynamicBitsPerColorChannel = 1u;
+            Args->MonitorLinkInfo.Capabilities.DynamicColorEncodingFormat = 1u;
+#endif
         }
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_6)
+        if (eVrr && eVrrMax > eVrrMin) {
+            Args->MonitorLinkInfo.Capabilities.VariableRefresh = 1u;
+        }
+#endif
         return STATUS_SUCCESS;
     }
 #endif

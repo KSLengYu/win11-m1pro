@@ -44,6 +44,9 @@
  * mechanism that makes them move together, not this comment.
  */
 #define APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0x9006
+#ifndef APPLE_DISPLAY_USE_WDDM22_TIMINGS
+#define APPLE_DISPLAY_USE_WDDM22_TIMINGS 0
+#endif
 #if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY) || defined(APPLE_AGX_WDDM_H)
 #if defined(DXGKDDI_INTERFACE_VERSION)
 #if DXGKDDI_INTERFACE_VERSION != APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION
@@ -325,6 +328,19 @@ typedef struct _APPLE_DISPLAY_EXT_STATE {
     uint32_t CommittedVsyncNum;
     uint32_t CommittedVsyncDen;
     uint32_t CommittedVsyncPeriod100ns;
+    BOOLEAN  VrrSupported;
+    uint32_t VrrMinHz;
+    uint32_t VrrMaxHz;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    FAST_MUTEX ConnChangeLock;
+    ULONGLONG NextConnChangeId;
+    BOOLEAN HpdEnabled;
+    BOOLEAN InitialConnReported[APPLE_DISPLAY_CHILD_COUNT];
+    DXGK_CONNECTION_CHANGE LastReportedState[APPLE_DISPLAY_CHILD_COUNT];
+    DXGK_CONNECTION_CHANGE ConnQueue[16];
+    ULONG ConnQueueHead;
+    ULONG ConnQueueCount;
+#endif
     VOID (*OnStateChanged)(_In_opt_ PVOID Ctx, _In_ BOOLEAN Connected, _In_ BOOLEAN Committed);
     PVOID OnStateChangedCtx;
 } APPLE_DISPLAY_EXT_STATE, *PAPPLE_DISPLAY_EXT_STATE;

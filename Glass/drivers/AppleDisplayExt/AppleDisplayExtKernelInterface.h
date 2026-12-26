@@ -43,6 +43,9 @@ typedef struct _APPLE_DISPEXT_KERNEL_SNAPSHOT {
     uint32_t ActiveStride;
     uint32_t ModeCount;
     APPLE_DISPEXT_TIMING_MODE Modes[APPLE_DISPEXT_MAX_MODES];
+    BOOLEAN  VrrSupported;
+    uint32_t VrrMinHz;
+    uint32_t VrrMaxHz;
 } APPLE_DISPEXT_KERNEL_SNAPSHOT, *PAPPLE_DISPEXT_KERNEL_SNAPSHOT;
 
 /*

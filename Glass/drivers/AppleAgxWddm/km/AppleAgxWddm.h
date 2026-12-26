@@ -4447,6 +4447,11 @@ typedef struct _AGXW_ADAPTER {
         volatile LONG Stopping;
         volatile LONG Active;
         volatile LONG Period100ns;
+        volatile LONG ActiveVrrPeriod100ns;
+        volatile LONG VsyncEnabled;
+        volatile LONG VsyncLegacyEnabled;
+        volatile LONG VsyncMpoEnabled;
+        volatile LONG VsyncMpo2Enabled;
         volatile LONG InPresent;
         volatile LONG NeedInvalidateHandles;
         volatile LONG VsyncRundownDone;
@@ -4512,6 +4517,15 @@ typedef struct _AGXW_ADAPTER {
         } Snapshots[2];
     } ExtPipe;
 #endif
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    volatile LONG ControlInterrupt3Count;
+    volatile LONG SetTimingsCount;
+    volatile LONG SetTargetGammaCount;
+    volatile LONG SetTargetColorimetryCount;
+    volatile LONG DisplayDetectControlCount;
+    volatile LONG QueryConnectionChangeCount;
+    volatile LONG HdrMetadataCount;
+#endif
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #if APPLE_DISPLAY_HAS_EXT_TARGET
@@ -4525,6 +4539,10 @@ NTSTATUS AgxwExtDisplayStart(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwExtDisplayQuiesce(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwExtDisplayFinalize(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwExtDisplaySyncVsyncTimer(_Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwExtControlVsync(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ DXGK_INTERRUPT_TYPE InterruptType,
+    _In_ BOOLEAN EnableInterrupt);
 NTSTATUS AgxwExtSetVidPnSourceAddress(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKARG_SETVIDPNSOURCEADDRESS *Args,
@@ -6670,6 +6688,11 @@ NTSTATUS AgxwBeginDisplayPowerWakeTransition(
 NTSTATUS AgxwEndDisplayPowerWakeTransition(
     _Inout_ PAGXW_ADAPTER Adapter, BOOLEAN PromoteNewest);
 VOID AgxwDisplayVsyncScheduleInit(VOID);
+NTSTATUS AgxwControlDisplayVsyncForSource(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ DXGK_INTERRUPT_TYPE InterruptType,
+    _In_ BOOLEAN EnableInterrupt,
+    _In_ D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId);
 NTSTATUS AgxwControlDisplayVsync(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ DXGK_INTERRUPT_TYPE InterruptType,

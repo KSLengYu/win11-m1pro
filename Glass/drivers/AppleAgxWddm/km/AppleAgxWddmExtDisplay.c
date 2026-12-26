@@ -81,7 +81,7 @@ static VOID AgxwExtDeliverVsync(
     }
 
     if (PresentId != 0u) {
-        if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
+        if (InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) == 0) {
             AgxwExtLatchPendingPresentId(Adapter, PresentId);
             return;
         }
@@ -125,24 +125,24 @@ static VOID AgxwExtDeliverVsync(
             AgxwExtLatchPendingPresentId(Adapter, PresentId);
         }
         if (Delivered && (!ForceLegacyIfEnabled ||
-            InterlockedCompareExchange(&Adapter->DisplayVsyncLegacyEnabled, 0, 0) == 0 ||
+            InterlockedCompareExchange(&Adapter->ExtPipe.VsyncLegacyEnabled, 0, 0) == 0 ||
             InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0)) {
             return;
         }
     }
 
-    if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0 ||
+    if (InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) == 0 ||
         InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0) {
         return;
     }
 
     RtlZeroMemory(&N, sizeof(N));
     N.Adapter = Adapter;
-    if (InterlockedCompareExchange(&Adapter->DisplayVsyncLegacyEnabled, 0, 0) != 0) {
+    if (InterlockedCompareExchange(&Adapter->ExtPipe.VsyncLegacyEnabled, 0, 0) != 0) {
         N.Data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
         N.Data.CrtcVsync.VidPnTargetId = APPLE_DISPLAY_EXT_VIDPN_TARGET_ID;
         N.Data.CrtcVsync.PhysicalAddress.QuadPart = PhysicalAddress;
-    } else if (InterlockedCompareExchange(&Adapter->DisplayVsyncMpo2Enabled, 0, 0) != 0) {
+    } else if (InterlockedCompareExchange(&Adapter->ExtPipe.VsyncMpo2Enabled, 0, 0) != 0) {
         uint64_t CounterNs = 0u;
         if (agxw_clock_ticks_to_ns(
                 (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0),
@@ -160,7 +160,7 @@ static VOID AgxwExtDeliverVsync(
             AGXW_GPU_TIMESTAMP_FREQUENCY_HZ;
         N.Data.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = CounterNs;
         N.Data.Flags.ValidPhysicalAdapterMask = 1u;
-    } else if (InterlockedCompareExchange(&Adapter->DisplayVsyncMpoEnabled, 0, 0) != 0) {
+    } else if (InterlockedCompareExchange(&Adapter->ExtPipe.VsyncMpoEnabled, 0, 0) != 0) {
         N.Data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY;
         N.Data.CrtcVsyncWithMultiPlaneOverlay.VidPnTargetId =
             APPLE_DISPLAY_EXT_VIDPN_TARGET_ID;
@@ -202,7 +202,7 @@ static VOID AgxwExtArmVsyncTimer(_Inout_ PAGXW_ADAPTER Adapter, _In_ LONG Due100
 
     if (Adapter->ExtPipe.VsyncTimer == NULL || Due100ns <= 0 ||
         InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0 ||
-        InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0 ||
+        InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) == 0 ||
         InterlockedCompareExchange(&Adapter->ExtPipe.Stopping, 0, 0) != 0) {
         return;
     }
@@ -221,12 +221,15 @@ static VOID AgxwExtVsyncTimerCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Conte
         !ExAcquireRundownProtection(&Adapter->ExtPipe.VsyncRundown)) {
         return;
     }
-    Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);
+    Period = InterlockedCompareExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0, 0);
+    if (Period <= 0) {
+        Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);
+    }
     if (Period > 0) {
         AgxwExtArmVsyncTimer(Adapter, Period);
     }
     if (InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) != 0 &&
-        InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) != 0 &&
+        InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) != 0 &&
         InterlockedCompareExchange(&Adapter->ExtPipe.InPresent, 0, 0) == 0) {
         KeSetEvent(&Adapter->ExtPipe.VsyncEvent, IO_NO_INCREMENT, FALSE);
     }
@@ -585,7 +588,10 @@ static VOID AgxwExtProcessFlipSlot(
     ExReleaseFastMutex(&Adapter->ExtPipe.SurfaceLock);
 
     if (NT_SUCCESS(St) && ExtHandle != NULL) {
-        LONG Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);
+        LONG Period = InterlockedCompareExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0, 0);
+        if (Period <= 0) {
+            Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);
+        }
         LONGLONG EffectivePa;
         (VOID)InterlockedExchangePointer(&Adapter->ExtPipe.DisplayedAllocation, View.Allocation);
         if (PrimaryAddress.QuadPart != 0) {
@@ -765,14 +771,68 @@ VOID AgxwExtDisplaySyncVsyncTimer(_Inout_ PAGXW_ADAPTER Adapter)
         Adapter->ExtPipe.VsyncTimer == NULL) {
         return;
     }
-    if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) != 0 &&
+    if (InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) != 0 &&
         InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) != 0) {
-        Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);
+        Period = InterlockedCompareExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0, 0);
+        if (Period <= 0) {
+            Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);
+        }
         if (Period <= 0) Period = 50000;
         AgxwExtArmVsyncTimer(Adapter, Period);
     } else {
         (VOID)ExCancelTimer(Adapter->ExtPipe.VsyncTimer, NULL);
     }
+}
+
+NTSTATUS AgxwExtControlVsync(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ DXGK_INTERRUPT_TYPE InterruptType,
+    _In_ BOOLEAN EnableInterrupt)
+{
+    if (Adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (InterruptType != DXGK_INTERRUPT_CRTC_VSYNC &&
+        InterruptType != DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY &&
+        InterruptType != DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (EnableInterrupt) {
+        if (InterlockedCompareExchange(&Adapter->TunableSuppressVsync, 0, 0) != 0) {
+            (VOID)InterlockedExchange(&Adapter->ExtPipe.VsyncEnabled, 0);
+            (VOID)InterlockedExchange(&Adapter->ExtPipe.VsyncLegacyEnabled, 0);
+            (VOID)InterlockedExchange(&Adapter->ExtPipe.VsyncMpoEnabled, 0);
+            (VOID)InterlockedExchange(&Adapter->ExtPipe.VsyncMpo2Enabled, 0);
+            if (Adapter->ExtPipe.VsyncTimer != NULL) {
+                (VOID)ExCancelTimer(Adapter->ExtPipe.VsyncTimer, NULL);
+            }
+            return STATUS_SUCCESS;
+        }
+        if (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
+            (VOID)InterlockedExchange(&Adapter->ExtPipe.VsyncLegacyEnabled, 1);
+        } else if (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY) {
+            (VOID)InterlockedExchange(&Adapter->ExtPipe.VsyncMpoEnabled, 1);
+        } else {
+            (VOID)InterlockedExchange(&Adapter->ExtPipe.VsyncMpo2Enabled, 1);
+        }
+        (VOID)InterlockedExchange(&Adapter->ExtPipe.VsyncEnabled, 1);
+    } else {
+        LONG anyEnabled;
+        if (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
+            (VOID)InterlockedExchange(&Adapter->ExtPipe.VsyncLegacyEnabled, 0);
+        } else if (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY) {
+            (VOID)InterlockedExchange(&Adapter->ExtPipe.VsyncMpoEnabled, 0);
+        } else {
+            (VOID)InterlockedExchange(&Adapter->ExtPipe.VsyncMpo2Enabled, 0);
+        }
+        anyEnabled =
+            InterlockedCompareExchange(&Adapter->ExtPipe.VsyncLegacyEnabled, 0, 0) |
+            InterlockedCompareExchange(&Adapter->ExtPipe.VsyncMpoEnabled, 0, 0) |
+            InterlockedCompareExchange(&Adapter->ExtPipe.VsyncMpo2Enabled, 0, 0);
+        (VOID)InterlockedExchange(&Adapter->ExtPipe.VsyncEnabled, anyEnabled != 0 ? 1 : 0);
+    }
+    AgxwExtDisplaySyncVsyncTimer(Adapter);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS AgxwExtSetVidPnSourceAddress(
@@ -950,6 +1010,11 @@ VOID AgxwExtDisplayQuiesce(_Inout_ PAGXW_ADAPTER Adapter)
     AppleDisplayLibraryRegisterExtStateCallback(&Adapter->Display, NULL, NULL);
     InterlockedExchange(&Adapter->ExtPipe.Active, 0);
     InterlockedExchange(&Adapter->ExtPipe.Stopping, 1);
+    InterlockedExchange(&Adapter->ExtPipe.VsyncEnabled, 0);
+    InterlockedExchange(&Adapter->ExtPipe.VsyncLegacyEnabled, 0);
+    InterlockedExchange(&Adapter->ExtPipe.VsyncMpoEnabled, 0);
+    InterlockedExchange(&Adapter->ExtPipe.VsyncMpo2Enabled, 0);
+    InterlockedExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0);
     (VOID)InterlockedExchangePointer(&Adapter->ExtPipe.DisplayedAllocation, NULL);
     (VOID)InterlockedExchangePointer(&Adapter->ExtPipe.PendingBltAllocation, NULL);
     (VOID)InterlockedExchange64(&Adapter->ExtPipe.DroppedMpoPresentId, 0);

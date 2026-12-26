@@ -130,7 +130,22 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * mismatch that produced STATUS_REVISION_MISMATCH when the two last
      * disagreed in the other direction.
      */
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
+    caps->WDDMVersion = DXGKDDI_WDDMv2_7;
+#else
     caps->WDDMVersion = DXGKDDI_WDDMv2_4;
+#endif
+#if APPLE_DISPLAY_USE_WDDM22_TIMINGS
+    caps->ColorTransformCaps.Value = 0u;
+    caps->ColorTransformCaps.Gamma_Rgb256x3x16 = 1u;
+    caps->ColorTransformCaps.Gamma_Dxgi1 = 1u;
+    caps->ColorTransformCaps.Transform_3x4Matrix = 1u;
+    caps->ColorTransformCaps.Transform_3x4Matrix_WideColor = 1u;
+    caps->ColorTransformCaps.Transform_3x4Matrix_HighColor = 1u;
+#endif
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
+    caps->MiscCaps.IndependentVidPnVSyncControl = 1u;
+#endif
 
     /* --- memory management: the load-bearing block --- */
     caps->MemoryManagementCaps.VirtualAddressingSupported = 1;
@@ -4399,13 +4414,12 @@ static NTSTATUS AgxwQueryDisplayDriverCapsExtension(
     caps = (DXGK_DISPLAY_DRIVERCAPS_EXTENSION *)Query->pOutputData;
     RtlZeroMemory(caps, Query->OutputDataSize);
 
-    /* This is a mandatory WDDM 2.0 query once StartDevice publishes a
-     * display source.  Zero is a complete, truthful capability set: the
-     * driver supports neither secure display nor virtual modes, and the
-     * forbidden NonSpecificPrimarySupport bit remains clear.  Refusing the
-     * query made dxgkrnl collapse an otherwise successful StartDevice into
-     * STATUS_DEVICE_CONFIGURATION_ERROR after its system context was
-     * created. */
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_5)
+    caps->HdrARGB10ScanoutSupport = 1u;
+#endif
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
+    caps->Hdr10MetadataSupport = 1u;
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -4612,6 +4626,77 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
             &Adapter->Probe, AGXW_PROBE_QAI_GPUVERSION);
         status = AgxwQueryGpuVersion(Adapter, Query);
         break;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_5)
+    case DXGKQAITYPE_DEVICE_TYPE_CAPS:
+        if (Query->OutputDataSize < sizeof(DXGK_DEVICE_TYPE_CAPS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            DXGK_DEVICE_TYPE_CAPS *dt = (DXGK_DEVICE_TYPE_CAPS *)Query->pOutputData;
+            RtlZeroMemory(dt, Query->OutputDataSize);
+            dt->Discrete = 0u;
+            dt->Detachable = 0u;
+            status = STATUS_SUCCESS;
+        }
+        break;
+#endif
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_6)
+    case DXGKQAITYPE_WDDMDEVICECAPS:
+        if (Query->OutputDataSize < sizeof(DXGK_WDDMDEVICECAPS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            DXGK_WDDMDEVICECAPS *wc = (DXGK_WDDMDEVICECAPS *)Query->pOutputData;
+            RtlZeroMemory(wc, Query->OutputDataSize);
+            wc->WDDMVersion = DXGKDDI_WDDMv2_7;
+            status = STATUS_SUCCESS;
+        }
+        break;
+    case DXGKQAITYPE_QUERYTARGETGAMMACAPS:
+        if (Query->pInputData == NULL ||
+            Query->InputDataSize < sizeof(DXGK_QUERYTARGETGAMMACAPSIN)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (Query->OutputDataSize < sizeof(DXGK_TARGET_GAMMA_CAPS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            const DXGK_QUERYTARGETGAMMACAPSIN *in =
+                (const DXGK_QUERYTARGETGAMMACAPSIN *)Query->pInputData;
+            if (in->TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+                && in->TargetId != APPLE_DISPLAY_EXT_VIDPN_TARGET_ID
+#endif
+            ) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                DXGK_TARGET_GAMMA_CAPS *gc = (DXGK_TARGET_GAMMA_CAPS *)Query->pOutputData;
+                RtlZeroMemory(gc, Query->OutputDataSize);
+                gc->Version = DXGK_TARGET_GAMMA_CAPS_VERSION_NOT_SUPPORTED;
+                status = STATUS_SUCCESS;
+            }
+        }
+        break;
+    case DXGKQAITYPE_SCANOUT_CAPS:
+        if (Query->pInputData == NULL ||
+            Query->InputDataSize < sizeof(DXGK_QUERY_SCANOUT_CAPS_IN)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (Query->OutputDataSize < sizeof(DXGK_QUERY_SCANOUT_CAPS_OUT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            const DXGK_QUERY_SCANOUT_CAPS_IN *in =
+                (const DXGK_QUERY_SCANOUT_CAPS_IN *)Query->pInputData;
+            if (in->Source != APPLE_DISPLAY_VIDPN_SOURCE_ID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+                && in->Source != APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID
+#endif
+            ) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                DXGK_QUERY_SCANOUT_CAPS_OUT *sc =
+                    (DXGK_QUERY_SCANOUT_CAPS_OUT *)Query->pOutputData;
+                RtlZeroMemory(sc, Query->OutputDataSize);
+                status = STATUS_SUCCESS;
+            }
+        }
+        break;
+#endif
     default:
         /* Refuse rather than zero-fill: a zero-filled cap block reads as a
          * definite "no" for capabilities we have not considered. */

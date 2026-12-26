@@ -44,7 +44,6 @@
     {
       "name": "peripherals",
       "drivers": [
-        "AppleBcmCommon",
         "AppleBcmWifi",
         "AppleBcmBluetooth",
         "AppleSdHost",
@@ -70,6 +69,11 @@
       ]
     }
   ],
+  "sys_only_drivers": [
+    "HalExtAppleInterruptController",
+    "AppleTso",
+    "AppleCpuFreqPep"
+  ],
   "offline_pnp_drivers": [
     "AppleSerial",
     "AppleDart",
@@ -89,14 +93,12 @@
     "AppleAgxWddm",
     "AppleDisplayExt",
     "AppleDpAudio",
-    "AppleBcmCommon",
     "AppleBcmWifi",
     "AppleBcmBluetooth",
     "AppleMcaAudio",
     "AppleAopAudio",
     "AppleAopSensors",
     "AppleUsb4",
-    "AppleCpuFreqPep",
     "AppleAne",
     "AppleIsp",
     "AppleNvram"

@@ -114,15 +114,12 @@ if ($Phase -eq 'All' -or $Phase -eq 'SetupComplete') {
     Install-DriverByName 'AppleSmcButtons'
     Install-DriverByName 'AppleSmcSensors'
     Install-DriverByName 'AppleKbdBacklight'
-    Install-DriverByName 'AppleTso'
-    Install-DriverByName 'AppleCpuFreqPep'
     Install-DriverByName 'ApplePmp'
     Install-DriverByName 'AppleSepAttest'
     Install-DriverByName 'AppleDisplay'
     Install-DriverByName 'AppleAgxWddm'
 
     Write-Host '=== Tier: peripherals ==='
-    Install-DriverByName 'AppleBcmCommon'
     Install-DriverByName 'AppleBcmWifi'
     Install-DriverByName 'AppleBcmBluetooth'
     Install-DriverByName 'AppleSdHost'
@@ -132,7 +129,7 @@ if ($Phase -eq 'All' -or $Phase -eq 'SetupComplete') {
     Install-DriverByName 'AppleTypeC'
     Install-DriverByName 'AppleUsb4'
     Install-DriverByName 'AppleDisplayExt'
-    Install-DriverByName 'AppleDisplayExtIdd'
+    Install-DriverByName 'AppleDpAudio'
     Install-DriverByName 'AppleAne'
     Install-DriverByName 'AppleIsp'
     Install-DriverByName 'AppleNvram'
@@ -140,11 +137,17 @@ if ($Phase -eq 'All' -or $Phase -eq 'SetupComplete') {
     Write-Host '=== Tier: optional ==='
     if ($IncludeOptional) {
         Install-DriverByName 'AppleMesaBio'
+        Install-DriverByName 'AppleDisplayExtIdd'
     }
 
     Write-Host '=== Install Aurora Tools to C:\Program Files\Aurora ==='
     $toolNames = @(
         'speakerguardd-j316s.exe', 'mic-dsp-ctl.exe', 'aurora-bless.exe',
+        'aurora-auto-light.exe', 'avd-test.exe', 'ave-test.exe',
+        'mft-probe.exe', 'mft-encode-test.exe', 'mft-camera-mp4-test.exe',
+        'AuroraVideoEncMft.dll', 'AuroraVideoDecMft.dll', 'obs-aurora-ave.dll',
+        'avd-h264-dec.exe', 'avd-hevc-dec.exe', 'mft-decode-test.exe',
+        'dispext_ctl.exe', 'dpaudio_ctl.exe',
         'smc-fan-ctl.exe', 'isp-capture.exe', 'ane-test.exe',
         'aop-sensors-ctl.exe', 'usb4-status.exe', 'j316s-brightness-ctl.ps1',
         'NotchGuard.cs', 'NotchGuard.exe', 'fix-fonts.ps1', 'fix-notch-and-power.ps1'
@@ -158,9 +161,9 @@ if ($Phase -eq 'All' -or $Phase -eq 'SetupComplete') {
     Add-ToSystemPath $ToolsDir
 
     Write-Host '=== Apply Required J316s Registry Settings ==='
-    # GL9755 SDXC 50 MHz PIO mode (T6000 41-bit RAM vs 36-bit dart-apcie1)
+    # GL9755 SDXC 50 MHz ADMA2 via T6000 dart-apcie1 dynamic 2-level page tables
     if (-not (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\AppleSdHost\Parameters')) { New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\AppleSdHost\Parameters' -Force | Out-Null }
-    New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\AppleSdHost\Parameters' -Name 'NtasiSdHostDartMode' -PropertyType DWord -Value 2 -Force | Out-Null
+    New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\AppleSdHost\Parameters' -Name 'NtasiSdHostDartMode' -PropertyType DWord -Value 3 -Force | Out-Null
     # +30.1 dB digital preamp gain for 3-mic PDM array
     if (-not (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0081\0\Device Parameters')) { New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0081\0\Device Parameters' -Force | Out-Null }
     New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0081\0\Device Parameters' -Name 'MicGainShift' -PropertyType DWord -Value 5 -Force | Out-Null
@@ -247,6 +250,39 @@ if ($Phase -eq 'All' -or $Phase -eq 'SetupComplete') {
         }
     } else {
         Write-Warning 'speakerguardd-j316s.exe not found; speakers remain fail-closed.'
+    }
+
+    Write-Host '=== Non-PnP Kernel Services (AppleAvd / AppleAve) ==='
+    $kSvcNames = @('AppleAvd', 'AppleAve')
+    foreach ($ks in $kSvcNames) {
+        $sysFile = Get-ChildItem -LiteralPath $DriverRoot -Filter "$ks.sys" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($sysFile) {
+            $dstSys = Join-Path 'C:\Windows\System32\drivers' "$ks.sys"
+            Copy-Item -LiteralPath $sysFile.FullName -Destination $dstSys -Force
+            if (-not (Get-Service -Name $ks -ErrorAction SilentlyContinue)) {
+                & sc.exe create $ks type= kernel start= auto binPath= "System32\drivers\$ks.sys" | Out-Null
+            } else {
+                & sc.exe config $ks type= kernel start= auto binPath= "System32\drivers\$ks.sys" | Out-Null
+            }
+            & sc.exe start $ks | Out-Null
+        }
+    }
+
+    Write-Host '=== Register Media Foundation MFT DLLs ==='
+    $mftPaths = @('C:\Program Files\Aurora\AuroraVideoEncMft.dll', 'C:\Program Files\Aurora\AuroraVideoDecMft.dll')
+    foreach ($mp in $mftPaths) {
+        if (Test-Path -LiteralPath $mp) {
+            & regsvr32.exe /s "$mp" | Out-Null
+        }
+    }
+
+    Write-Host '=== AuroraAutoLight Service ==='
+    $alExe = Join-Path $ToolsDir 'aurora-auto-light.exe'
+    if (Test-Path -LiteralPath $alExe) {
+        if (-not (Get-Service -Name 'AuroraAutoLight' -ErrorAction SilentlyContinue)) {
+            & sc.exe create AuroraAutoLight binPath= "\"$alExe\" --service" start= auto DisplayName= "Aurora Auto Light" | Out-Null
+        }
+        Start-Service -Name 'AuroraAutoLight' -ErrorAction SilentlyContinue
     }
 
     Write-Host '=== Configure Mic APO Mode (balanced) ==='

@@ -224,6 +224,7 @@ def verify_driver_bundle(
     for p in all_files:
         by_lower.setdefault(p.name.lower(), []).append(p)
 
+    sys_only = set(manifest.get("sys_only_drivers", ["HalExtAppleInterruptController", "AppleTso", "AppleCpuFreqPep"]))
     for tier in manifest["tiers"]:
         is_optional = bool(tier.get("optional", False))
         for drv in tier["drivers"]:
@@ -232,7 +233,7 @@ def verify_driver_bundle(
             has_sys_or_dll = (f"{stem}.sys" in by_lower) or (f"{stem}.dll" in by_lower)
             has_cat = f"{stem}.cat" in by_lower
             ok = has_inf and has_sys_or_dll and has_cat
-            if drv == "HalExtAppleInterruptController":
+            if drv in sys_only:
                 ok = has_sys_or_dll
             elif drv == "AppleAopMicApo":
                 # AppleAopMicApo.dll may ship inside AppleAopAudio package (co-installed by AppleAopAudio.inf).
@@ -451,6 +452,7 @@ def render_postboot_ps1(manifest: Dict[str, Any]) -> str:
         "",
     ]
 
+    sys_only = set(manifest.get("sys_only_drivers", ["HalExtAppleInterruptController", "AppleTso", "AppleCpuFreqPep"]))
     for tier in manifest["tiers"]:
         tier_name = tier["name"]
         optional = bool(tier.get("optional", False))
@@ -458,7 +460,7 @@ def render_postboot_ps1(manifest: Dict[str, Any]) -> str:
         if optional:
             lines.append("    if ($IncludeOptional) {")
         for drv in tier["drivers"]:
-            if drv in ("HalExtAppleInterruptController", "AppleAopMicApo"):
+            if drv in sys_only or drv == "AppleAopMicApo":
                 continue
             indent = "        " if optional else "    "
             lines.append(f"{indent}Install-DriverByName '{drv}'")
@@ -472,7 +474,9 @@ def render_postboot_ps1(manifest: Dict[str, Any]) -> str:
         "        'speakerguardd-j316s.exe', 'mic-dsp-ctl.exe', 'aurora-bless.exe',",
         "        'aurora-auto-light.exe', 'avd-test.exe', 'ave-test.exe',",
         "        'mft-probe.exe', 'mft-encode-test.exe', 'mft-camera-mp4-test.exe',",
-        "        'AuroraVideoEncMft.dll', 'obs-aurora-ave.dll',",
+        "        'AuroraVideoEncMft.dll', 'AuroraVideoDecMft.dll', 'obs-aurora-ave.dll',",
+        "        'avd-h264-dec.exe', 'avd-hevc-dec.exe', 'mft-decode-test.exe',",
+        "        'dispext_ctl.exe', 'dpaudio_ctl.exe',",
         "        'smc-fan-ctl.exe', 'isp-capture.exe', 'ane-test.exe',",
         "        'aop-sensors-ctl.exe', 'usb4-status.exe', 'j316s-brightness-ctl.ps1',",
         "        'NotchGuard.cs', 'NotchGuard.exe', 'fix-fonts.ps1', 'fix-notch-and-power.ps1'",

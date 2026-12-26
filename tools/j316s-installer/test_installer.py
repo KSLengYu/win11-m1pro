@@ -40,6 +40,7 @@ def _mock_disk(apfs_gib=200, min_gib=80, rec_min_gib=100):
 
 
 def _populate_mock_bundle(root: Path, manifest, include_optional=False, drop_driver=None, coinstall_apo=False):
+    sys_only = set(manifest.get("sys_only_drivers", ["HalExtAppleInterruptController", "AppleTso", "AppleCpuFreqPep"]))
     for tier in manifest["tiers"]:
         if tier.get("optional") and not include_optional:
             continue
@@ -55,6 +56,8 @@ def _populate_mock_bundle(root: Path, manifest, include_optional=False, drop_dri
             d.mkdir(parents=True, exist_ok=True)
             if drv == "HalExtAppleInterruptController":
                 (d / f"{drv}.dll").write_bytes(b"mz")
+            elif drv in sys_only:
+                (d / f"{drv}.sys").write_bytes(b"mz")
             else:
                 (d / f"{drv}.inf").write_text("[Version]\n", encoding="utf-8")
                 (d / f"{drv}.sys").write_bytes(b"mz")
@@ -140,6 +143,40 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertIn("AppleSdHost", self.manifest["offline_pnp_drivers"])
         self.assertIn("AppleDisplay", self.manifest["postboot_drivers"])
         self.assertIn("oem20.inf", self.manifest["protected_windows_paths"])
+
+    def test_no_bcm_common_and_sys_only_drivers(self):
+        for tier in self.manifest["tiers"]:
+            self.assertNotIn("AppleBcmCommon", tier["drivers"])
+        self.assertNotIn("AppleBcmCommon", self.manifest["postboot_drivers"])
+        self.assertNotIn("AppleCpuFreqPep", self.manifest["postboot_drivers"])
+        target_json = json.loads((HERE.parent.parent / "Glass/targets/j316s/target.json").read_text(encoding="utf-8"))
+        self.assertNotIn("AppleBcmCommon", target_json["baseline_drivers"])
+        self.assertEqual(
+            set(self.manifest["sys_only_drivers"]),
+            {"HalExtAppleInterruptController", "AppleTso", "AppleCpuFreqPep"},
+        )
+        ps = MOD.render_postboot_ps1(self.manifest)
+        self.assertNotIn("AppleBcmCommon", ps)
+        self.assertNotIn("Install-DriverByName 'AppleTso'", ps)
+        self.assertNotIn("Install-DriverByName 'AppleCpuFreqPep'", ps)
+        self.assertIn("AuroraVideoDecMft.dll", ps)
+
+    def test_verify_bundle_sys_only_drivers(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "drivers"
+            _populate_mock_bundle(root, self.manifest)
+            # Confirm AppleTso / AppleCpuFreqPep pass with .sys only (no .inf/.cat)
+            self.assertFalse((root / "AppleTso" / "AppleTso.inf").exists())
+            self.assertFalse((root / "AppleCpuFreqPep" / "AppleCpuFreqPep.inf").exists())
+            res = MOD.verify_driver_bundle(root, self.manifest)
+            self.assertTrue(res["ok"], res["errors"])
+        for missing in ("AppleTso", "AppleCpuFreqPep"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "drivers"
+                _populate_mock_bundle(root, self.manifest, drop_driver=missing)
+                res = MOD.verify_driver_bundle(root, self.manifest)
+                self.assertFalse(res["ok"])
+                self.assertTrue(any(missing in e for e in res["errors"]))
 
     def test_audit_optional_registry_default_and_mismatch(self):
         snap = {

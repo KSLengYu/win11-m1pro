@@ -2732,6 +2732,11 @@ AvdDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
     case IOCTL_AVD_RESET: {
         ExAcquireFastMutex(&g_Avd.HwLock);
         status = AvdResetAndRebootLocked(&g_Avd);
+        if (NT_SUCCESS(status)) {
+            g_Avd.LastError = 0u;
+            g_Avd.LastDartError = 0u;
+            g_Avd.LastDartFaultAddr = 0ULL;
+        }
         ExReleaseFastMutex(&g_Avd.HwLock);
         break;
     }

@@ -75,5 +75,5 @@
 - `tools/j316s-installer/` 尚未在实机走全新磁盘分区安装流程。
 - `AppleCpuFreqPep` 已原生响应 Windows 11 最佳能效 overlay（`EPM=1` -> `Active=1`）和 `GUID_MAX_POWER_SAVINGS` 电源计划；交流电源下仅改 `GUID_ENERGY_SAVER_POLICY=1` 仍保持 `EPM=2`、`Active=0`。
 - `AppleCpuFreqPep` 注册表 `LowPowerPkgMw` 仅在 LPM/EPM 状态切换时刷新（本次切换前 `4700 mW`、最佳能效 `4404 mW`、恢复平衡 `4483 mW`），稳态 8 线程负载下不会持续更新；`LowPowerTargetMw` 保持 `0`（T6000 ADT 无 `pkg-lpm-power-target`，可按需设 `LowPowerTargetMwOverride`）。
-- `j316s-install.py` 已接入 stdin PowerShell 通道（避开 `cmd.exe` 8191 字符限制）并同步检查 `AppleAvd`/`AppleAve` 内核服务与 `AuroraVideoEncMft.dll` COM 注册（`audit-windows --ssh mbp-win` 耗时 `7.0 s`，`15` 驱动 + `2` 内核服务 + `1` MFT 全过）。
+- `j316s-install.py` 已接入 stdin PowerShell 通道（避开 `cmd.exe` 8191 字符限制）并同步检查 `AppleAvd`/`AppleAve` 内核服务与 `AuroraVideoEncMft.dll`/`AuroraVideoDecMft.dll` COM 注册（`audit-windows --ssh Aurora@192.168.1.34` 检查 `17` 驱动 + `2` 内核服务 + `2` MFT）。
 - `AppleAvd` 已通过 **tools/aurora-avd-mft/** 接入完整 H.264 硬解与 `AuroraVideoDecMft.dll`（`IMFSourceReader` 仍因非 WHQL 签名将系统软解排在前面，`avd_delta=0`）；HEVC/VP9/AV1 解码 MFT 尚未实现。

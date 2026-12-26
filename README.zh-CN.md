@@ -63,8 +63,21 @@
 
 ## 未实测与在研项
 
-- USB4 / 雷电（`AppleUsb4` **1.1.4.4**）：在 `ROOT\SYSTEM\0003` 加载为 `OK`，尚未接实体 USB4/雷电设备测试。
-- [tools/j316s-installer/](tools/j316s-installer/)：已同步 `AppleAne` `0.2.10.0`、`AppleIsp` `0.3.22.0`、`AppleAvd`/`AppleAve` 内核服务、`AuroraVideoEncMft.dll`、`AuroraVideoDecMft.dll`、`obs-aurora-ave.dll`、`aurora-auto-light.exe`、`SenseUseRxb`、`MicGainShift` 可选默认值检查、`stage2_flags`、`expected_versions` 与可选标定文件检查，`24/24` 单测通过，经 stdin 传递 PowerShell 的 `audit-windows --ssh` 通过（`17` 个预期驱动、`2` 个内核服务、`2` 个 MFT 全过，`0` warning）；全新分区安装流程尚未实测。
+- Wave 5（`71961ca`）`.inx` 命名切换：源码改了 50 个 `.inx`，实机只重建并安装了 4 个驱动（`AppleAgxWddm` **0.1.960.20**、`AppleDisplayExt` **0.1.44.0**、`AppleNvram` **0.2.0.1**、`AppleSdHost` **0.54.0.2**）；`mbp-win` 上其余 21 个已装 OEM 驱动仍为旧二进制（`Aurora Silicon`），未重建未验证。
+- `AppleAgxWddm` **0.1.960.20**：`agxw-memory-probe.exe` 通过（`chip=0x6000 gen=13 rev=0x20`、`wddm_pages=16`、`uat_pages=4`、`words=16384`），`BUGCHECK_OR_KP41=0`，`NON_OK=0`，System 前 6 线程 `0%` CPU。`AgxwFirstDrawAll=0` / `AgxwFirstDrawAllowList=obs64.exe` 下，`aurora-offscreen-test.exe` 输出 `MISMATCHED_CASES=9`（Triton 输出全 `0x00000000`）。Session 0 SSH 下 `EnumDisplayDevicesW` 返回 0 个设备，`disp0` 缩放分辨率与旋转枚举未在 SSH 验证。**0.1.960.20** 上肉眼观感（内屏闪烁、双屏拖动）、交互切换缩放/旋转与物理 Modern Standby 睡眠唤醒未验证；WDDM 2.7 脚手架启动失败（`0.1.960.17`–`.19`），门控关闭（`APPLE_DISPLAY_USE_WDDM22_TIMINGS=0`）。
+- `AppleDisplayExt` **0.1.44.0**：未抓到实机 EDID `0xFD` / CTA-861 FreeSync VRR 解析范围，VRR 与 HDR10 输出未启用未验证（WDDM 2.7 关闭）；当前未接外屏（`State=0 (INIT)`），**0.1.44.0** / **0.1.960.20** 外屏热插拔未复测。
+- `AppleSdHost` **0.54.0.2**：已验加载（`Status=OK`）与 `Apple Inc.` 命名；SD 卡读写/ADMA2/热插拔数据在 **0.54.0.1** 上测得，当前未插卡，未在 **0.54.0.2** 复测。
+- `AppleNvram` **0.2.0.1** + 新编 `aurora-bless.exe`：只读 `status`（`READ_VERIFY_CRC_MATCH=YES`、`BOOT_VOLUME_MATCH=YES`）通过；写入与 `reboot-macos` 数据在 **0.2.0.0** 上测得，未在 **0.2.0.1** 复测。
+- `AuroraVideoEncMft.dll` / `AuroraVideoDecMft.dll` / `obs-aurora-ave.dll` / `aurora-auto-light.exe`（Wave 5）：
+  - `aurora-auto-light.exe` 已重建（宿主机 `43/43` 普通 + ASan/UBSan）、签名、部署，`AuroraAutoLight` `Running`，`status` 退出码 `0`（`Redbird lux=34.56`、`hinge=92.00 deg`、`screen=10%`）。
+  - `obs-aurora-ave.dll` 已同步至 `C:\Program Files\obs-studio\obs-plugins\64bit\obs-aurora-ave.dll`（SHA-256 `D2299BC8...`），`LoadLibraryEx` 实测 `obs_module_author()="Apple Inc."`。OBS Studio GUI 实录在旧构建上测得，Wave 5 重建版未复测。
+  - `mft-probe.exe` 退出码 `0`（硬件枚举 H.264/HEVC 均为 `[0]`；`ALL` 仍把微软软编排在 `[0]`）。`mft-encode-test.exe` 通过 H.264（`30/30`、`431668` B、`67.7 fps`、Node 2 `313.316 ms`）与 HEVC（`30/30`、`291639` B、`33.9 fps`、Node 2 `743.617 ms`）。
+  - `mft-decode-test.exe --registered --test-negative --test-flush`：H.264 通过（`30/30`、`avd_delta=30`、`dart_err=0x0`、flush 重解 `30/30`）；HEVC 首轮解码通过（`30/30`、`avd_delta=30`、`dart_err=0x0`、负向测试 `0xc00d36b4`），但 flush 重解失败（`ProcessInput(1) hr=0x80004005`、`0/30`、退出码 `5`），`avd_hevc_session_flush` 调用的是 `avd_hevc_dpb_reset`（H.264 调用 `avd_h264_dpb_flush`）。
+  - `mft-camera-mp4-test.exe` 在 H.264 与 HEVC 上均卡死（输出文件停在 `79` B，约 2 分钟后强杀，退出码 `-1`）；Wave 5 编码 MFT 接摄像头封 MP4 未验证通过。
+- 音频（`AppleMcaAudio` / `AppleAopAudio` / `AppleAopMicApo` / `AppleDpAudio`）：本轮按要求未改动未测试。
+- USB4 / 雷电（`AppleUsb4` **1.1.4.4**）：在 `ROOT\SYSTEM\0003` 加载为 `OK`，尚未接实体 USB4/雷电或 USB 3.x 高速外设测试。
+- [tools/j316s-installer/](tools/j316s-installer/)：`24/24` 单测与经 stdin 传递 PowerShell 的 `audit-windows --ssh` 通过（`17` 个预期驱动、`2` 个内核服务、`2` 个 MFT 全过，`0` warning）；全新分区安装/卸载流程尚未实测。
+- `agxw-display-config-supply.c`：已将 `identity->reserved` 改为 `submit_private_max_version >= AGXW_SUBMIT_PRIVATE_VERSION_V3` 并消除 `-DAGXW_VALIDATE_ONLY` 下未使用变量报错；双模式通过 `-Wall -Wextra -Werror` 语法检查，未实机运行。
 
 ## 编译开关、安全默认值与宿主机测试
 

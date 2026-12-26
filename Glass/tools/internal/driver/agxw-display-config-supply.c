@@ -77,7 +77,8 @@ static BOOL identity_is_ours(const struct agxw_adapter_identity *identity)
            identity->contract_version == AGXW_CONTRACT_VERSION &&
            (identity->params_blob_size == AGXW_PARAMS_GLOBAL_SIZE ||
             identity->params_blob_size == AGXW_PARAMS_GLOBAL_G17_SIZE) &&
-           identity->reserved == 0;
+           identity->submit_private_max_version >=
+               AGXW_SUBMIT_PRIVATE_VERSION_V3;
 }
 
 static LONG supplied_call(DISPLAYCONFIG_PATH_INFO *path,
@@ -325,6 +326,9 @@ int main(void)
               query_status, paths, mode_count);
     out(line);
 #if defined(AGXW_VALIDATE_ONLY)
+    (void)apply_internal;
+    (void)apply_auto;
+    (void)apply_exact;
     if (validate_auto == ERROR_SUCCESS || validate_exact == ERROR_SUCCESS)
         exit_code = ERROR_SUCCESS;
     else if (validate_exact != ERROR_CALL_NOT_IMPLEMENTED)
@@ -332,6 +336,7 @@ int main(void)
     else
         exit_code = (UINT)validate_auto;
 #else
+    (void)validate_auto;
     if (apply_internal == ERROR_SUCCESS || apply_auto == ERROR_SUCCESS ||
         apply_exact == ERROR_SUCCESS)
         exit_code = ERROR_SUCCESS;

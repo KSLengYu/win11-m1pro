@@ -12,7 +12,8 @@
 | 传感器（`AppleAopSensors`） | 已实测 | **1.0.357.232**（`oem50.inf`），放入 macOS 导出的 `aop-als-cal.bin`（`193` B，不入库）后 `cal=0x7`，`Redbird` `lux=23.94`、`cct=5560.38 K`、`temp=25.62 C` |
 | CPU 调频与双 P 簇 LPM | 已实测 | `AppleCpuFreqPep` 已接入 `PoRegisterForEffectivePowerModeNotifications`（`EPMReg=1`）；最佳能效 overlay 触发 `EPM=1`、`SrcMask=8`、`Active=1`、`CapMhz=2676`、`CappedMask=6`、`PkgMw=5009`，平衡恢复 `EPM=2`/`3228`，最佳性能 `EPM=4`/`3228` |
 | 麦克风波束成形/降噪 | 已实测并提交 | 提交 `d6d50d5`（`AppleAopMicApo.dll` v7 + `mic-dsp-ctl.exe`） |
-| GPU 离屏共享纹理（`AppleAgxWddm`） | 已实测 | **0.1.960.9**（`oem77.inf`，保留 **oem20.inf** `0.1.960.6` 回滚），配合 `aura` `HV_GPU_TLBI_CTL_MAGIC` HVC，v4 `CASE1..CASE4` 全部 `3686400/3686400` |
+| GPU 离屏共享纹理（`AppleAgxWddm`） | 冷启已过，唤醒待测 | **0.1.960.10**（`oem89.inf`，保留 **oem20.inf** `0.1.960.6` 回滚），配合 `aura` `HV_GPU_TLBI_CTL_MAGIC` HVC，`0.1.960.9` 基线下 v4 `CASE1..CASE4` 全部 `3686400/3686400`；`0.1.960.10` 新增 D0 唤醒暂缓解黑屏与 250 ms 光标 holdoff |
+| SDXC 读卡器（`AppleSdHost`） | 读写已实测，热插拔待复测 | **0.54.0.1**（`oem91.inf`，`NtasiSdHostDartMode=3`），T6000 `dart-apcie1` 两级动态 16 KiB 页表 + 50 MHz ADMA2；64 GB `SL64G` 裸盘 16 MiB 读 `1.05` -> `17.00 MB/s`、64 MiB 读 `19.70 MB/s`，无缓冲 16 MiB 写 `14.42 MB/s`、读 `20.02 MB/s`，`sha_match=True`，`ERR_CNT=0`，`ADMA_ERR=0x00` |
 | 左侧 USB-C / USB4 | 已加载，未测 USB4 设备 | `AppleTypeC` **0.4.0.6**（`oem61.inf`）+ `AppleUsb4` **1.1.4.4**（`oem58.inf`） |
 | 外接 DP 显示器（`dcpext`） | 在研，未出画面 | `AppleDisplayExt` **0.1.30.0**（`oem68.inf`）+ `AppleDisplayExtIdd` **0.1.25.0**（`oem65.inf`），外屏仅亮背光无图像 |
 | 摄像头（`AppleIsp`） | 已实测 | **0.3.22.0**（`oem88.inf`，`ROOT\CAMERA\0000`），`calib=1` 全范围 BT.709 `MF RGB32`/`NV12` 与多轮 `isp-capture` 通过 |

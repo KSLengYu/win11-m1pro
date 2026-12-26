@@ -21,7 +21,7 @@
 /* Bump on every change that alters behaviour or the telemetry layout, and
  * change AppleSdHost.inx's DriverVer in the same commit.  This repo has twice
  * paid for a changed package under an unchanged stamp. */
-#define APPLE_SDHOST_DRIVER_REVISION 0x00350000u /* 0.53.0.0 */
+#define APPLE_SDHOST_DRIVER_REVISION 0x00360001u /* 0.54.0.1 */
 
 /* J414s/T8110 dart-apcie1. This package is board-specific, and its verified
  * ADT describes this exact register aperture and SID for PCI requester 0200.
@@ -199,6 +199,13 @@ typedef struct _APPLE_SDHOST_SLOT {
     BOOLEAN DartBypassEnabled;
     BOOLEAN DartCarrierManaged;
     BOOLEAN DartForcePio;
+    BOOLEAN DartDynamicMode;
+    BOOLEAN DartDynamicEnabled;
+    PUCHAR DartT6000Base;
+    PVOID DartT6000TableRaw;
+    SIZE_T DartT6000TableAllocBytes;
+    struct ntasi_sd_dart_t6000_snapshot DartT6000Snapshot;
+    struct ntasi_sd_dart_t6000_domain DartT6000Domain;
 
     /* ADMA2 is advertised to SDPORT.  Requires DartBypassEnabled plus the
      * controller's own ADMA2 and 64-bit address capability bits. */
@@ -206,6 +213,7 @@ typedef struct _APPLE_SDHOST_SLOT {
     /* Scratch for translating SDPORT's scatter/gather list.  Per-slot rather
      * than on the stack: this is built at DISPATCH_LEVEL under the slot lock,
      * and an array this size is a large fraction of a kernel stack. */
+    struct ntasi_sdhost_sg_element AdmaRawElements[APPLE_SDHOST_ADMA_MAX_DESCRIPTORS];
     struct ntasi_sdhost_sg_element AdmaElements[APPLE_SDHOST_ADMA_MAX_DESCRIPTORS];
 
     ULONG LastAdmaBuildStatus;

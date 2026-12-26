@@ -211,6 +211,151 @@ static NTSTATUS AppleSdHostSetBusMaster(PSD_MINIPORT Miniport, BOOLEAN Enable,
  * TCR and TTBR cleared if it cannot prove the transition, and DMA stays
  * unadvertised unless this returns success.
  */
+static VOID AppleSdHostEnableT6000DynamicDart(PAPPLE_SDHOST_SLOT Slot,
+                                              PSD_MINIPORT Miniport)
+{
+    APPLE_SDHOST_DART_PROBE_CONTEXT context;
+    struct ntasi_sd_dart_io io;
+    PHYSICAL_ADDRESS low;
+    PHYSICAL_ADDRESS high;
+    PHYSICAL_ADDRESS boundary;
+    PHYSICAL_ADDRESS regPa;
+    PHYSICAL_ADDRESS tblPa;
+    SIZE_T allocBytes = 4u * (SIZE_T)NTASI_SD_DART_T6000_PAGE_SIZE;
+    PUCHAR raw = NULL;
+    PUCHAR alignedVa;
+    ULONG64 alignedPa;
+    ULONG_PTR offset;
+    USHORT previousCommand = 0;
+    NTSTATUS status;
+
+    Slot->DartDynamicEnabled = FALSE;
+    Slot->DartBypassEnabled = FALSE;
+    Slot->DartBypassStatus = NTASI_SD_DART_ERR_IO;
+    RtlZeroMemory(&Slot->DartT6000Domain, sizeof(Slot->DartT6000Domain));
+
+    if (Slot->DartProbeStatus != NTASI_SD_DART_OK) {
+        Slot->DartBypassStatus = Slot->DartProbeStatus;
+        return;
+    }
+
+    low.QuadPart = 0;
+    high.QuadPart = 0x7fffffff000LL;
+    boundary.QuadPart = 0;
+    raw = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(
+        allocBytes, low, high, boundary, MmNonCached);
+    if (raw == NULL) {
+        Slot->DartBypassStatus = NTASI_SD_DART_ERR_IO;
+        return;
+    }
+    RtlZeroMemory(raw, allocBytes);
+    tblPa = MmGetPhysicalAddress(raw);
+    alignedPa = ((ULONG64)tblPa.QuadPart + (ULONG64)NTASI_SD_DART_T6000_PAGE_MASK) &
+                ~(ULONG64)NTASI_SD_DART_T6000_PAGE_MASK;
+    offset = (ULONG_PTR)(alignedPa - (ULONG64)tblPa.QuadPart);
+    if (offset + 3u * (SIZE_T)NTASI_SD_DART_T6000_PAGE_SIZE > allocBytes) {
+        MmFreeContiguousMemorySpecifyCache(raw, allocBytes, MmNonCached);
+        Slot->DartBypassStatus = NTASI_SD_DART_ERR_PARAMS;
+        return;
+    }
+    alignedVa = raw + offset;
+
+    regPa.QuadPart = (LONGLONG)NTASI_SD_DART_T6000_BASE;
+    Slot->DartT6000Base = (PUCHAR)MmMapIoSpaceEx(
+        regPa, NTASI_SD_DART_T6000_REG_LENGTH, PAGE_READWRITE | PAGE_NOCACHE);
+    if (Slot->DartT6000Base == NULL) {
+        MmFreeContiguousMemorySpecifyCache(raw, allocBytes, MmNonCached);
+        Slot->DartBypassStatus = NTASI_SD_DART_ERR_IO;
+        return;
+    }
+
+    status = AppleSdHostSetBusMaster(Miniport, FALSE, &previousCommand);
+    if (!NT_SUCCESS(status)) {
+        MmUnmapIoSpace(Slot->DartT6000Base, NTASI_SD_DART_T6000_REG_LENGTH);
+        Slot->DartT6000Base = NULL;
+        MmFreeContiguousMemorySpecifyCache(raw, allocBytes, MmNonCached);
+        Slot->DartBypassStatus = NTASI_SD_DART_ERR_BUS_MASTER_ACTIVE;
+        return;
+    }
+
+    context.Base = Slot->DartT6000Base;
+    context.Length = NTASI_SD_DART_T6000_REG_LENGTH;
+    RtlZeroMemory(&io, sizeof(io));
+    io.context = &context;
+    io.read32 = AppleSdHostDartRead32;
+    io.write32 = AppleSdHostDartWrite32;
+    io.barrier = AppleSdHostDartBarrier;
+
+    Slot->DartBypassStatus = (LONG)ntasi_sd_dart_t6000_enable(
+        &Slot->DartT6000Domain, &io, 1, NTASI_SD_DART_T6000_SID,
+        (uint64_t *)(VOID *)alignedVa, (uint64_t)alignedPa,
+        (uint64_t *)(VOID *)(alignedVa + NTASI_SD_DART_T6000_PAGE_SIZE),
+        (uint64_t)(alignedPa + NTASI_SD_DART_T6000_PAGE_SIZE),
+        (uint64_t *)(VOID *)(alignedVa + 2u * NTASI_SD_DART_T6000_PAGE_SIZE),
+        (uint64_t)(alignedPa + 2u * NTASI_SD_DART_T6000_PAGE_SIZE),
+        APPLE_SDHOST_DART_POLL_ATTEMPTS);
+
+    if (Slot->DartBypassStatus == NTASI_SD_DART_OK &&
+        Slot->DartT6000Domain.enabled != 0u) {
+        Slot->DartT6000TableRaw = raw;
+        Slot->DartT6000TableAllocBytes = allocBytes;
+        Slot->DartDynamicEnabled = TRUE;
+        Slot->DartBypassEnabled = TRUE;
+    } else {
+        MmUnmapIoSpace(Slot->DartT6000Base, NTASI_SD_DART_T6000_REG_LENGTH);
+        Slot->DartT6000Base = NULL;
+        MmFreeContiguousMemorySpecifyCache(raw, allocBytes, MmNonCached);
+        RtlZeroMemory(&Slot->DartT6000Domain, sizeof(Slot->DartT6000Domain));
+    }
+
+    if ((previousCommand & APPLE_SDHOST_PCI_COMMAND_BUS_MASTER) != 0u) {
+        (VOID)AppleSdHostSetBusMaster(Miniport, TRUE, NULL);
+    }
+}
+
+static VOID AppleSdHostDisableT6000DynamicDart(PAPPLE_SDHOST_SLOT Slot,
+                                               PSD_MINIPORT Miniport)
+{
+    APPLE_SDHOST_DART_PROBE_CONTEXT context;
+    struct ntasi_sd_dart_io io;
+    USHORT previousCommand = 0;
+
+    if (Slot->DartT6000Base != NULL && Miniport != NULL &&
+        NT_SUCCESS(AppleSdHostSetBusMaster(Miniport, FALSE, &previousCommand))) {
+        context.Base = Slot->DartT6000Base;
+        context.Length = NTASI_SD_DART_T6000_REG_LENGTH;
+        RtlZeroMemory(&io, sizeof(io));
+        io.context = &context;
+        io.read32 = AppleSdHostDartRead32;
+        io.write32 = AppleSdHostDartWrite32;
+        io.barrier = AppleSdHostDartBarrier;
+
+        if (Slot->DartDynamicEnabled &&
+            Slot->DartT6000Domain.mapped_end_slot != 0u) {
+            (VOID)ntasi_sd_dart_t6000_unmap_transfer(
+                &Slot->DartT6000Domain, &io, APPLE_SDHOST_DART_POLL_ATTEMPTS);
+        }
+        Slot->DartBypassStatus = (LONG)ntasi_sd_dart_t6000_disable(
+            &Slot->DartT6000Domain, &io, 1, APPLE_SDHOST_DART_POLL_ATTEMPTS);
+        if ((previousCommand & APPLE_SDHOST_PCI_COMMAND_BUS_MASTER) != 0u) {
+            (VOID)AppleSdHostSetBusMaster(Miniport, TRUE, NULL);
+        }
+    }
+    Slot->DartDynamicEnabled = FALSE;
+    Slot->DartBypassEnabled = FALSE;
+    Slot->DmaEnabled = FALSE;
+    if (Slot->DartT6000Base != NULL) {
+        MmUnmapIoSpace(Slot->DartT6000Base, NTASI_SD_DART_T6000_REG_LENGTH);
+        Slot->DartT6000Base = NULL;
+    }
+    if (Slot->DartT6000TableRaw != NULL) {
+        MmFreeContiguousMemorySpecifyCache(
+            Slot->DartT6000TableRaw, Slot->DartT6000TableAllocBytes, MmNonCached);
+        Slot->DartT6000TableRaw = NULL;
+        Slot->DartT6000TableAllocBytes = 0u;
+    }
+}
+
 static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
                                         PSD_MINIPORT Miniport)
 {
@@ -239,6 +384,10 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
          * identity map; never touch legacy 0x595000000 DART MMIO. */
         Slot->DartBypassStatus = NTASI_SD_DART_OK;
         Slot->DartBypassEnabled = TRUE;
+        return;
+    }
+    if (Slot->DartDynamicMode) {
+        AppleSdHostEnableT6000DynamicDart(Slot, Miniport);
         return;
     }
 
@@ -317,6 +466,10 @@ static VOID AppleSdHostDisableDartBypass(PAPPLE_SDHOST_SLOT Slot,
     if (Slot->DartCarrierManaged) {
         Slot->DartBypassEnabled = FALSE;
         Slot->DmaEnabled = FALSE;
+        return;
+    }
+    if (Slot->DartDynamicMode || Slot->DartDynamicEnabled) {
+        AppleSdHostDisableT6000DynamicDart(Slot, Miniport);
         return;
     }
     if (!NT_SUCCESS(AppleSdHostSetBusMaster(Miniport, FALSE, &previousCommand))) {
@@ -767,6 +920,31 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
             Slot->DartProbeStatus = NTASI_SD_DART_ERR_UNSUPPORTED;
             return;
         }
+        if (dartMode == 3u) {
+            Slot->DartDynamicMode = TRUE;
+            RtlZeroMemory(&Slot->DartT6000Snapshot,
+                          sizeof(Slot->DartT6000Snapshot));
+            physical.QuadPart = (LONGLONG)NTASI_SD_DART_T6000_BASE;
+            context.Base = (PUCHAR)MmMapIoSpaceEx(
+                physical, NTASI_SD_DART_T6000_REG_LENGTH,
+                PAGE_READONLY | PAGE_NOCACHE);
+            context.Length = context.Base != NULL
+                                 ? NTASI_SD_DART_T6000_REG_LENGTH
+                                 : 0u;
+            if (context.Base == NULL) {
+                Slot->DartProbeStatus = NTASI_SD_DART_ERR_IO;
+                return;
+            }
+            RtlZeroMemory(&io, sizeof(io));
+            io.context = &context;
+            io.read32 = AppleSdHostDartRead32;
+            Slot->DartProbeStatus = (LONG)ntasi_sd_dart_t6000_probe(
+                &Slot->DartT6000Snapshot, &io, NTASI_SD_DART_T6000_SID);
+            MmUnmapIoSpace(context.Base, context.Length);
+            context.Base = NULL;
+            context.Length = 0u;
+            return;
+        }
     } else if (AppleSdHostQueryCarrierSdxcIdentityDart()) {
         Slot->DartCarrierManaged = TRUE;
         Slot->DartProbeStatus = NTASI_SD_DART_OK;
@@ -1158,6 +1336,18 @@ static VOID AppleSdHostPublishTelemetry(PAPPLE_SDHOST_SLOT Slot)
                                    (ULONG)Slot->DartBypassStatus);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartBypassEnabled",
                                    Slot->DartBypassEnabled ? 1u : 0u);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartDynamicEnabled",
+                                   Slot->DartDynamicEnabled ? 1u : 0u);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartT6000ErrorCount",
+                                   Slot->DartT6000Domain.error_count);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartT6000LastError",
+                                   Slot->DartT6000Domain.last_error);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartT6000LastFaultAddrLow",
+                                   (ULONG)Slot->DartT6000Domain.last_fault_addr);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartT6000MappedRequests",
+                                   Slot->DartT6000Domain.mapped_requests);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartT6000MaxPages",
+                                   Slot->DartT6000Domain.max_mapped_pages);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartRollbackStatus",
                                    (ULONG)Slot->DartDomain.rollback_status);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDmaEnabled",
@@ -1568,6 +1758,8 @@ static NTSTATUS AppleSdHostProgramAdma(PAPPLE_SDHOST_SLOT Slot,
     size_t descriptorCount = 0u;
     ULONG index;
     ULONG64 expected;
+    ULONG64 admaTableAddress;
+    BOOLEAN mappedDynamic = FALSE;
     int built;
 
     if (!Slot->DmaEnabled || list == NULL || list->NumberOfElements == 0u ||
@@ -1577,12 +1769,6 @@ static NTSTATUS AppleSdHostProgramAdma(PAPPLE_SDHOST_SLOT Slot,
     }
     if (list->NumberOfElements > APPLE_SDHOST_ADMA_MAX_DESCRIPTORS) {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    for (index = 0u; index < list->NumberOfElements; ++index) {
-        elements[index].address =
-            (uint64_t)list->Elements[index].Address.QuadPart;
-        elements[index].length = list->Elements[index].Length;
     }
 
     /* Command.Length is what SDPORT built the scatter/gather list from, so it
@@ -1601,6 +1787,46 @@ static NTSTATUS AppleSdHostProgramAdma(PAPPLE_SDHOST_SLOT Slot,
         return STATUS_INVALID_PARAMETER;
     }
 
+    admaTableAddress = (ULONG64)Request->Command.DmaPhysicalAddress.QuadPart;
+    if (Slot->DartDynamicEnabled && Slot->DartT6000Base != NULL) {
+        APPLE_SDHOST_DART_PROBE_CONTEXT dartCtx;
+        struct ntasi_sd_dart_io dartIo;
+        uint64_t admaIova = 0u;
+        int mapStatus;
+
+        for (index = 0u; index < list->NumberOfElements; ++index) {
+            Slot->AdmaRawElements[index].address =
+                (uint64_t)list->Elements[index].Address.QuadPart;
+            Slot->AdmaRawElements[index].length = list->Elements[index].Length;
+        }
+        dartCtx.Base = Slot->DartT6000Base;
+        dartCtx.Length = NTASI_SD_DART_T6000_REG_LENGTH;
+        RtlZeroMemory(&dartIo, sizeof(dartIo));
+        dartIo.context = &dartCtx;
+        dartIo.read32 = AppleSdHostDartRead32;
+        dartIo.write32 = AppleSdHostDartWrite32;
+        dartIo.barrier = AppleSdHostDartBarrier;
+
+        mapStatus = ntasi_sd_dart_t6000_map_transfer(
+            &Slot->DartT6000Domain, &dartIo,
+            (uint64_t)Request->Command.DmaPhysicalAddress.QuadPart,
+            APPLE_SDHOST_ADMA_TABLE_BYTES,
+            Slot->AdmaRawElements, (size_t)list->NumberOfElements,
+            &admaIova, elements, APPLE_SDHOST_DART_POLL_ATTEMPTS);
+        if (mapStatus != NTASI_SD_DART_OK) {
+            Slot->LastAdmaBuildStatus = (ULONG)mapStatus;
+            return STATUS_IO_DEVICE_ERROR;
+        }
+        admaTableAddress = (ULONG64)admaIova;
+        mappedDynamic = TRUE;
+    } else {
+        for (index = 0u; index < list->NumberOfElements; ++index) {
+            elements[index].address =
+                (uint64_t)list->Elements[index].Address.QuadPart;
+            elements[index].length = list->Elements[index].Length;
+        }
+    }
+
     table = (struct ntasi_sdhost_adma2_v4_descriptor *)
         Request->Command.DmaVirtualAddress;
     built = ntasi_sdhost_build_adma2_v4(table,
@@ -1609,6 +1835,20 @@ static NTSTATUS AppleSdHostProgramAdma(PAPPLE_SDHOST_SLOT Slot,
                                         (size_t)list->NumberOfElements,
                                         expected, &descriptorCount);
     if (built != NTASI_SDHOST_ADMA_OK || descriptorCount == 0u) {
+        if (mappedDynamic) {
+            APPLE_SDHOST_DART_PROBE_CONTEXT dartCtx;
+            struct ntasi_sd_dart_io dartIo;
+            dartCtx.Base = Slot->DartT6000Base;
+            dartCtx.Length = NTASI_SD_DART_T6000_REG_LENGTH;
+            RtlZeroMemory(&dartIo, sizeof(dartIo));
+            dartIo.context = &dartCtx;
+            dartIo.read32 = AppleSdHostDartRead32;
+            dartIo.write32 = AppleSdHostDartWrite32;
+            dartIo.barrier = AppleSdHostDartBarrier;
+            (VOID)ntasi_sd_dart_t6000_unmap_transfer(
+                &Slot->DartT6000Domain, &dartIo,
+                APPLE_SDHOST_DART_POLL_ATTEMPTS);
+        }
         Slot->LastAdmaBuildStatus = (ULONG)built;
         return STATUS_INVALID_PARAMETER;
     }
@@ -1626,10 +1866,10 @@ static NTSTATUS AppleSdHostProgramAdma(PAPPLE_SDHOST_SLOT Slot,
     KeMemoryBarrier();
     ntasi_sdhost_write32(
         &Slot->Bus, NTASI_SDHOST_REG_ADMA_ADDRESS_LOW,
-        (uint32_t)Request->Command.DmaPhysicalAddress.QuadPart);
+        (uint32_t)admaTableAddress);
     ntasi_sdhost_write32(
         &Slot->Bus, NTASI_SDHOST_REG_ADMA_ADDRESS_HIGH,
-        (uint32_t)((ULONG64)Request->Command.DmaPhysicalAddress.QuadPart >> 32));
+        (uint32_t)(admaTableAddress >> 32));
     return STATUS_SUCCESS;
 }
 
@@ -1729,6 +1969,22 @@ static VOID AppleSdHostCompleteLocked(PAPPLE_SDHOST_SLOT Slot,
                                       ULONG Errors)
 {
     PSDPORT_REQUEST request = Slot->CurrentRequest;
+
+    if (Slot->DartDynamicEnabled && Slot->DartT6000Base != NULL &&
+        Slot->DartT6000Domain.mapped_end_slot != 0u) {
+        APPLE_SDHOST_DART_PROBE_CONTEXT dartCtx;
+        struct ntasi_sd_dart_io dartIo;
+        dartCtx.Base = Slot->DartT6000Base;
+        dartCtx.Length = NTASI_SD_DART_T6000_REG_LENGTH;
+        RtlZeroMemory(&dartIo, sizeof(dartIo));
+        dartIo.context = &dartCtx;
+        dartIo.read32 = AppleSdHostDartRead32;
+        dartIo.write32 = AppleSdHostDartWrite32;
+        dartIo.barrier = AppleSdHostDartBarrier;
+        (VOID)ntasi_sd_dart_t6000_unmap_transfer(
+            &Slot->DartT6000Domain, &dartIo,
+            APPLE_SDHOST_DART_POLL_ATTEMPTS);
+    }
 
     if (request != NULL && Slot->CurrentCommandTraceValid) {
         PAPPLE_SDHOST_COMMAND_TRACE_ENTRY trace =

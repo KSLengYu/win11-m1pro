@@ -24,14 +24,20 @@
 
 #include "avd_h264_bitstream.h"
 #include "avd_hevc_bitstream.h"
+#include "avd_vp9_bitstream.h"
 #include "AppleAvdIoctl.h"
 #include "tools/AvdWddmUtil.h"
+
+enum class TestCodec { H264, Hevc, Vp9 };
 
 DEFINE_GUID(TEST_CLSID_AuroraAvdH264Decoder,
     0xa5d81420, 0x4832, 0x4634, 0x80, 0x01, 0x41, 0x55, 0x52, 0x4f, 0x52, 0x41);
 
 DEFINE_GUID(TEST_CLSID_AuroraAvdHevcDecoder,
     0xa5d81420, 0x4845, 0x5643, 0x80, 0x02, 0x41, 0x55, 0x52, 0x4f, 0x52, 0x41);
+
+DEFINE_GUID(TEST_CLSID_AuroraAvdVp9Decoder,
+    0xa5d81420, 0x5650, 0x3930, 0x80, 0x03, 0x41, 0x55, 0x52, 0x4f, 0x52, 0x41);
 
 DEFINE_GUID(TEST_MFVideoFormat_HEVC,
     0x43564548, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
@@ -183,14 +189,84 @@ static std::vector<std::vector<uint8_t>> SplitHevcAnnexBAus(const std::vector<ui
     return aus;
 }
 
-static HRESULT CreateMftDirect(const char *dllPath, bool isHevc, IMFTransform **ppMft, HMODULE *outMod)
+static std::vector<std::vector<uint8_t>> SplitIvfPackets(const std::vector<uint8_t> &data,
+                                                        uint32_t *outW, uint32_t *outH)
+{
+    std::vector<std::vector<uint8_t>> pkts;
+    struct avd_vp9_ivf_header ih;
+    if (avd_vp9_ivf_parse_header(data.data(), data.size(), &ih) != AVD_VP9_OK)
+        return pkts;
+    if (outW) *outW = ih.width;
+    if (outH) *outH = ih.height;
+    size_t pos = 32u;
+    for (;;) {
+        const uint8_t *p = nullptr;
+        uint32_t sz = 0u;
+        uint64_t pts = 0u;
+        int rc = avd_vp9_ivf_next_frame(data.data(), data.size(), &pos, &p, &sz, &pts);
+        if (rc <= 0) break;
+        pkts.emplace_back(p, p + sz);
+    }
+    return pkts;
+}
+
+static void DumpMftCategory(const char *label, REFCLSID cat, REFGUID sub, bool isEnc, UINT32 flags, const char *flagLabel)
+{
+    MFT_REGISTER_TYPE_INFO inInfo = { MFMediaType_Video, isEnc ? MFVideoFormat_NV12 : sub };
+    MFT_REGISTER_TYPE_INFO outInfo = { MFMediaType_Video, isEnc ? sub : MFVideoFormat_NV12 };
+    IMFActivate **acts = nullptr;
+    UINT32 count = 0;
+    HRESULT hr = MFTEnumEx(cat, flags, &inInfo, &outInfo, &acts, &count);
+    printf("ENUM %s [%s]: hr=0x%08lx count=%u\n", label, flagLabel, (unsigned long)hr, count);
+    if (SUCCEEDED(hr)) {
+        for (UINT32 i = 0; i < count; ++i) {
+            LPWSTR name = nullptr;
+            UINT32 nlen = 0;
+            CLSID clsid{};
+            acts[i]->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid);
+            LPOLESTR cs = nullptr;
+            StringFromCLSID(clsid, &cs);
+            UINT32 merit = 0;
+            acts[i]->GetUINT32(MFT_CODEC_MERIT_Attribute, &merit);
+            if (SUCCEEDED(acts[i]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &name, &nlen))) {
+                printf("  [%u] '%ls' clsid=%ls merit=%u\n", i, name, cs ? cs : L"?", merit);
+                CoTaskMemFree(name);
+            } else {
+                printf("  [%u] (unnamed) clsid=%ls merit=%u\n", i, cs ? cs : L"?", merit);
+            }
+            if (cs) CoTaskMemFree(cs);
+            acts[i]->Release();
+        }
+        CoTaskMemFree(acts);
+    }
+}
+
+static void RunMftEnumAudit()
+{
+    const UINT32 hwFlags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+    const UINT32 allFlags = MFT_ENUM_FLAG_ALL | MFT_ENUM_FLAG_SORTANDFILTER;
+    DumpMftCategory("H264_DEC", MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_H264, false, hwFlags, "HW");
+    DumpMftCategory("H264_DEC", MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_H264, false, allFlags, "ALL");
+    DumpMftCategory("HEVC_DEC", MFT_CATEGORY_VIDEO_DECODER, TEST_MFVideoFormat_HEVC, false, hwFlags, "HW");
+    DumpMftCategory("HEVC_DEC", MFT_CATEGORY_VIDEO_DECODER, TEST_MFVideoFormat_HEVC, false, allFlags, "ALL");
+    DumpMftCategory("VP90_DEC", MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_VP90, false, hwFlags, "HW");
+    DumpMftCategory("VP90_DEC", MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_VP90, false, allFlags, "ALL");
+    DumpMftCategory("H264_ENC", MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_H264, true, hwFlags, "HW");
+    DumpMftCategory("H264_ENC", MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_H264, true, allFlags, "ALL");
+    DumpMftCategory("HEVC_ENC", MFT_CATEGORY_VIDEO_ENCODER, TEST_MFVideoFormat_HEVC, true, hwFlags, "HW");
+    DumpMftCategory("HEVC_ENC", MFT_CATEGORY_VIDEO_ENCODER, TEST_MFVideoFormat_HEVC, true, allFlags, "ALL");
+}
+
+static HRESULT CreateMftDirect(const char *dllPath, TestCodec codec, IMFTransform **ppMft, HMODULE *outMod)
 {
     HMODULE mod = LoadLibraryA(dllPath);
     if (!mod) return HRESULT_FROM_WIN32(GetLastError());
     auto fn = reinterpret_cast<PFN_DllGetClassObject>(GetProcAddress(mod, "DllGetClassObject"));
     if (!fn) { FreeLibrary(mod); return E_FAIL; }
     IClassFactory *cf = nullptr;
-    REFCLSID clsid = isHevc ? TEST_CLSID_AuroraAvdHevcDecoder : TEST_CLSID_AuroraAvdH264Decoder;
+    REFCLSID clsid = (codec == TestCodec::Hevc) ? TEST_CLSID_AuroraAvdHevcDecoder
+                   : (codec == TestCodec::Vp9)  ? TEST_CLSID_AuroraAvdVp9Decoder
+                                                : TEST_CLSID_AuroraAvdH264Decoder;
     HRESULT hr = fn(clsid, IID_IClassFactory, reinterpret_cast<void **>(&cf));
     if (FAILED(hr)) { FreeLibrary(mod); return hr; }
     hr = cf->CreateInstance(nullptr, IID_IMFTransform, reinterpret_cast<void **>(ppMft));
@@ -200,9 +276,14 @@ static HRESULT CreateMftDirect(const char *dllPath, bool isHevc, IMFTransform **
     return S_OK;
 }
 
-static HRESULT CreateMftRegistered(bool isHevc, IMFTransform **ppMft)
+static HRESULT CreateMftRegistered(TestCodec codec, IMFTransform **ppMft)
 {
-    MFT_REGISTER_TYPE_INFO inInfo = { MFMediaType_Video, isHevc ? TEST_MFVideoFormat_HEVC : MFVideoFormat_H264 };
+    REFGUID sub = (codec == TestCodec::Hevc) ? TEST_MFVideoFormat_HEVC
+                : (codec == TestCodec::Vp9)  ? MFVideoFormat_VP90
+                                             : MFVideoFormat_H264;
+    const char *label = (codec == TestCodec::Hevc) ? "HEVC"
+                      : (codec == TestCodec::Vp9)  ? "VP9" : "H264";
+    MFT_REGISTER_TYPE_INFO inInfo = { MFMediaType_Video, sub };
     MFT_REGISTER_TYPE_INFO outInfo = { MFMediaType_Video, MFVideoFormat_NV12 };
     IMFActivate **activates = nullptr;
     UINT32 count = 0;
@@ -210,7 +291,7 @@ static HRESULT CreateMftRegistered(bool isHevc, IMFTransform **ppMft)
                            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
                            &inInfo, &outInfo, &activates, &count);
     printf("MFT_ENUM(%s_DEC_HW): hr=0x%08lx count=%u\n",
-           isHevc ? "HEVC" : "H264", (unsigned long)hr, count);
+           label, (unsigned long)hr, count);
     if (FAILED(hr) || count == 0u) return E_FAIL;
 
     for (UINT32 i = 0; i < count; ++i) {
@@ -228,8 +309,11 @@ static HRESULT CreateMftRegistered(bool isHevc, IMFTransform **ppMft)
     return hr;
 }
 
-static int RunNegativeTests(IMFTransform *mft, bool isHevc)
+static int RunNegativeTests(IMFTransform *mft, TestCodec codec)
 {
+    REFGUID sub = (codec == TestCodec::Hevc) ? TEST_MFVideoFormat_HEVC
+                : (codec == TestCodec::Vp9)  ? MFVideoFormat_VP90
+                                             : MFVideoFormat_H264;
     /* 1. Unsupported subtype (MPEG2) must fail */
     IMFMediaType *bad = nullptr;
     MFCreateMediaType(&bad);
@@ -238,18 +322,18 @@ static int RunNegativeTests(IMFTransform *mft, bool isHevc)
     HRESULT hr1 = mft->SetInputType(0, bad, MFT_SET_TYPE_TEST_ONLY);
     bad->Release();
 
-    /* 2. 10-bit profile must fail (H.264 High 10=110, HEVC Main 10=2) */
+    /* 2. 10-bit profile must fail (H.264 High 10=110, HEVC Main 10=2, VP9 Profile 2=2) */
     MFCreateMediaType(&bad);
     bad->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    bad->SetGUID(MF_MT_SUBTYPE, isHevc ? TEST_MFVideoFormat_HEVC : MFVideoFormat_H264);
-    bad->SetUINT32(MF_MT_MPEG2_PROFILE, isHevc ? 2u : 110u);
+    bad->SetGUID(MF_MT_SUBTYPE, sub);
+    bad->SetUINT32(MF_MT_MPEG2_PROFILE, (codec == TestCodec::H264) ? 110u : 2u);
     HRESULT hr2 = mft->SetInputType(0, bad, MFT_SET_TYPE_TEST_ONLY);
     bad->Release();
 
     /* 3. Oversized dimensions (>4096) must fail */
     MFCreateMediaType(&bad);
     bad->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    bad->SetGUID(MF_MT_SUBTYPE, isHevc ? TEST_MFVideoFormat_HEVC : MFVideoFormat_H264);
+    bad->SetGUID(MF_MT_SUBTYPE, sub);
     MFSetAttributeSize(bad, MF_MT_FRAME_SIZE, 7680u, 4320u);
     HRESULT hr3 = mft->SetInputType(0, bad, MFT_SET_TYPE_TEST_ONLY);
     bad->Release();
@@ -259,8 +343,17 @@ static int RunNegativeTests(IMFTransform *mft, bool isHevc)
     return (FAILED(hr1) && FAILED(hr2) && FAILED(hr3)) ? 0 : 1;
 }
 
+struct RefCompare {
+    FILE    *f = nullptr;
+    uint32_t max_err = 0;
+    uint64_t diff_bytes = 0;
+    uint32_t mismatch_frames = 0;
+    uint32_t compared_frames = 0;
+    std::vector<uint8_t> buf;
+};
+
 static int RunDecodeLoop(IMFTransform *mft, const std::vector<std::vector<uint8_t>> &aus,
-                         FILE *fout, uint32_t *outFrames, uint32_t *outW, uint32_t *outH)
+                         FILE *fout, RefCompare *ref, uint32_t *outFrames, uint32_t *outW, uint32_t *outH)
 {
     IMFMediaEventGenerator *meg = nullptr;
     HRESULT hr = mft->QueryInterface(IID_IMFMediaEventGenerator, reinterpret_cast<void **>(&meg));
@@ -327,13 +420,34 @@ static int RunDecodeLoop(IMFTransform *mft, const std::vector<std::vector<uint8_
                 meg->Release();
                 return 5;
             }
-            if (fout) {
+            if (fout || (ref && ref->f)) {
                 IMFMediaBuffer *mb = nullptr;
                 odb.pSample->ConvertToContiguousBuffer(&mb);
                 BYTE *p = nullptr;
                 DWORD len = 0;
                 mb->Lock(&p, nullptr, &len);
-                fwrite(p, 1, len, fout);
+                if (fout)
+                    fwrite(p, 1, len, fout);
+                if (ref && ref->f) {
+                    DWORD expect = (*outW) * (*outH) * 3u / 2u;
+                    ref->buf.resize(expect);
+                    if (len < expect || fread(ref->buf.data(), 1, expect, ref->f) != expect) {
+                        ref->max_err = 255u;
+                        ref->mismatch_frames++;
+                    } else {
+                        uint32_t fmax = 0u;
+                        for (DWORD i = 0; i < expect; ++i) {
+                            uint32_t d = (p[i] >= ref->buf[i]) ? (p[i] - ref->buf[i]) : (ref->buf[i] - p[i]);
+                            if (d != 0u) {
+                                ref->diff_bytes++;
+                                if (d > fmax) fmax = d;
+                            }
+                        }
+                        if (fmax > ref->max_err) ref->max_err = fmax;
+                        if (fmax > 0u) ref->mismatch_frames++;
+                        ref->compared_frames++;
+                    }
+                }
                 mb->Unlock();
                 mb->Release();
             }
@@ -430,18 +544,23 @@ int main(int argc, char **argv)
     const char *directDll = nullptr;
     const char *inPath = nullptr;
     const char *outPath = nullptr;
+    const char *refPath = nullptr;
     const char *mp4Path = nullptr;
     bool registered = false;
-    bool isHevc = false;
+    bool doEnum = false;
+    TestCodec codec = TestCodec::H264;
     bool testNeg = false;
     bool testFlush = false;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--direct") == 0 && i + 1 < argc) directDll = argv[++i];
         else if (strcmp(argv[i], "--registered") == 0) registered = true;
-        else if (strcmp(argv[i], "--hevc") == 0) isHevc = true;
+        else if (strcmp(argv[i], "--hevc") == 0) codec = TestCodec::Hevc;
+        else if (strcmp(argv[i], "--vp9") == 0) codec = TestCodec::Vp9;
+        else if (strcmp(argv[i], "--enum") == 0) doEnum = true;
         else if (strcmp(argv[i], "--in") == 0 && i + 1 < argc) inPath = argv[++i];
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) outPath = argv[++i];
+        else if (strcmp(argv[i], "--ref") == 0 && i + 1 < argc) refPath = argv[++i];
         else if (strcmp(argv[i], "--mp4") == 0 && i + 1 < argc) mp4Path = argv[++i];
         else if (strcmp(argv[i], "--test-negative") == 0) testNeg = true;
         else if (strcmp(argv[i], "--test-flush") == 0) testFlush = true;
@@ -449,6 +568,13 @@ int main(int argc, char **argv)
 
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION, MFSTARTUP_FULL);
+
+    if (doEnum) {
+        RunMftEnumAudit();
+        MFShutdown();
+        CoUninitialize();
+        return 0;
+    }
 
     if (mp4Path) {
         int rc = RunMp4SourceReaderTest(mp4Path, outPath);
@@ -458,8 +584,9 @@ int main(int argc, char **argv)
     }
 
     if (!inPath || (!directDll && !registered)) {
-        fprintf(stderr, "Usage: %s (--direct dll | --registered) [--hevc] --in file.h264|h265 [--out file.nv12] [--test-negative] [--test-flush]\n"
-                        "       %s --mp4 file.mp4 [--out file.nv12]\n", argv[0], argv[0]);
+        fprintf(stderr, "Usage: %s (--direct dll | --registered) [--hevc|--vp9] --in file [--out file.nv12] [--ref ref.nv12] [--test-negative] [--test-flush]\n"
+                        "       %s --mp4 file.mp4 [--out file.nv12]\n"
+                        "       %s --enum\n", argv[0], argv[0], argv[0]);
         return 1;
     }
 
@@ -469,14 +596,19 @@ int main(int argc, char **argv)
         return 1;
     }
     std::vector<uint8_t> seqHdr;
-    auto aus = isHevc ? SplitHevcAnnexBAus(data, seqHdr) : SplitAnnexBAus(data, seqHdr);
+    uint32_t ivfW = 0, ivfH = 0;
+    auto aus = (codec == TestCodec::Hevc) ? SplitHevcAnnexBAus(data, seqHdr)
+             : (codec == TestCodec::Vp9)  ? SplitIvfPackets(data, &ivfW, &ivfH)
+                                          : SplitAnnexBAus(data, seqHdr);
+    const char *cname = (codec == TestCodec::Hevc) ? "HEVC"
+                      : (codec == TestCodec::Vp9)  ? "VP9" : "H264";
     printf("INPUT: %s codec=%s bytes=%zu aus=%zu seq_hdr=%zu\n",
-           inPath, isHevc ? "HEVC" : "H264", data.size(), aus.size(), seqHdr.size());
+           inPath, cname, data.size(), aus.size(), seqHdr.size());
 
     IMFTransform *mft = nullptr;
     HMODULE mod = nullptr;
-    HRESULT hr = directDll ? CreateMftDirect(directDll, isHevc, &mft, &mod)
-                           : CreateMftRegistered(isHevc, &mft);
+    HRESULT hr = directDll ? CreateMftDirect(directDll, codec, &mft, &mod)
+                           : CreateMftRegistered(codec, &mft);
     if (FAILED(hr) || !mft) {
         printf("FAIL: create MFT hr=0x%08lx\n", (unsigned long)hr);
         MFShutdown();
@@ -493,7 +625,7 @@ int main(int argc, char **argv)
         attrs->Release();
     }
 
-    if (testNeg && RunNegativeTests(mft, isHevc) != 0) {
+    if (testNeg && RunNegativeTests(mft, codec) != 0) {
         printf("FAIL: negative tests failed\n");
         mft->Release();
         MFShutdown();
@@ -501,10 +633,15 @@ int main(int argc, char **argv)
         return 3;
     }
 
+    REFGUID inSub = (codec == TestCodec::Hevc) ? TEST_MFVideoFormat_HEVC
+                  : (codec == TestCodec::Vp9)  ? MFVideoFormat_VP90
+                                               : MFVideoFormat_H264;
     IMFMediaType *inType = nullptr;
     MFCreateMediaType(&inType);
     inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    inType->SetGUID(MF_MT_SUBTYPE, isHevc ? TEST_MFVideoFormat_HEVC : MFVideoFormat_H264);
+    inType->SetGUID(MF_MT_SUBTYPE, inSub);
+    if (codec == TestCodec::Vp9 && ivfW > 0 && ivfH > 0)
+        MFSetAttributeSize(inType, MF_MT_FRAME_SIZE, ivfW, ivfH);
     if (!seqHdr.empty())
         inType->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, seqHdr.data(), static_cast<UINT32>(seqHdr.size()));
     hr = mft->SetInputType(0, inType, 0);
@@ -535,19 +672,38 @@ int main(int argc, char **argv)
     QueryAvdFramesDecoded(&avdBefore, nullptr);
 
     FILE *fout = outPath ? fopen(outPath, "wb") : nullptr;
+    RefCompare refCmp;
+    if (refPath) {
+        refCmp.f = fopen(refPath, "rb");
+        if (!refCmp.f) {
+            fprintf(stderr, "ERROR: cannot open ref %s\n", refPath);
+            if (fout) fclose(fout);
+            mft->Release();
+            return 4;
+        }
+    }
     uint32_t frames = 0;
-    int rc = RunDecodeLoop(mft, aus, fout, &frames, &w, &h);
+    int rc = RunDecodeLoop(mft, aus, fout, refCmp.f ? &refCmp : nullptr, &frames, &w, &h);
     if (fout) fclose(fout);
+    if (refCmp.f) fclose(refCmp.f);
 
     QueryAvdFramesDecoded(&avdAfter, &dartErr);
-    printf("MFT_DEC: rc=%d frames=%u/%zu %ux%u avd_delta=%llu dart_err=0x%x\n",
+    printf("MFT_DEC: rc=%d frames=%u/%zu %ux%u avd_delta=%llu dart_err=0x%x",
            rc, frames, aus.size(), w, h,
            (unsigned long long)(avdAfter - avdBefore), dartErr);
+    if (refPath)
+        printf(" ref_cmp=%u diff_bytes=%llu max_err=%u mismatch_frames=%u",
+               refCmp.compared_frames, (unsigned long long)refCmp.diff_bytes,
+               refCmp.max_err, refCmp.mismatch_frames);
+    printf("\n");
+
+    if (refPath && (refCmp.max_err > 0u || refCmp.mismatch_frames > 0u))
+        rc = 7;
 
     if (rc == 0 && testFlush) {
         mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         uint32_t frames2 = 0;
-        int rc2 = RunDecodeLoop(mft, aus, nullptr, &frames2, &w, &h);
+        int rc2 = RunDecodeLoop(mft, aus, nullptr, nullptr, &frames2, &w, &h);
         printf("MFT_FLUSH_REDECODE: rc=%d frames=%u/%zu\n", rc2, frames2, aus.size());
         if (rc2 != 0 || frames2 != aus.size()) rc = 6;
     }

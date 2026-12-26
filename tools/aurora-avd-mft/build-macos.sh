@@ -36,7 +36,15 @@ HEVC_CORE_SRCS=(
     "${SCRIPT_DIR}/avd_hevc_session.c"
 )
 
-CORE_SRCS=("${H264_CORE_SRCS[@]}" "${HEVC_CORE_SRCS[@]}")
+VP9_CORE_SRCS=(
+    "${SCRIPT_DIR}/avd_vp9_probs_data.c"
+    "${SCRIPT_DIR}/avd_vp9_bitstream.c"
+    "${SCRIPT_DIR}/avd_vp9_dpb.c"
+    "${SCRIPT_DIR}/avd_vp9_pack.c"
+    "${SCRIPT_DIR}/avd_vp9_session.c"
+)
+
+CORE_SRCS=("${H264_CORE_SRCS[@]}" "${HEVC_CORE_SRCS[@]}" "${VP9_CORE_SRCS[@]}")
 
 INC_FLAGS=(
     "-I${SCRIPT_DIR}"
@@ -56,6 +64,13 @@ INC_FLAGS=(
     "${INC_FLAGS[@]}" "${HEVC_CORE_SRCS[@]}" \
     "${SCRIPT_DIR}/avd-hevc-dec.c" \
     -o "${OUT_DIR}/avd-hevc-dec.exe" \
+    -lgdi32
+
+"${CC_ARM64}" -O2 -std=c11 -Wall -Wextra -Werror \
+    -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
+    "${INC_FLAGS[@]}" "${VP9_CORE_SRCS[@]}" \
+    "${SCRIPT_DIR}/avd-vp9-dec.c" \
+    -o "${OUT_DIR}/avd-vp9-dec.exe" \
     -lgdi32
 
 # Compile core C sources once as C objects for linking into the C++ DLL
@@ -85,10 +100,12 @@ done
     "${SCRIPT_DIR}/mft-decode-test.cpp" \
     "${OUT_DIR}/avd_h264_bitstream.o" \
     "${OUT_DIR}/avd_hevc_bitstream.o" \
+    "${OUT_DIR}/avd_vp9_probs_data.o" \
+    "${OUT_DIR}/avd_vp9_bitstream.o" \
     -o "${OUT_DIR}/mft-decode-test.exe" \
     -static-libgcc -static-libstdc++ \
     -lmf -lmfplat -lmfreadwrite -lmfuuid -lstrmiids -lole32 -luuid -lgdi32
 
 rm -f "${OBJ_FILES[@]}"
-shasum -a 256 "${OUT_DIR}/avd-h264-dec.exe" "${OUT_DIR}/avd-hevc-dec.exe" "${OUT_DIR}/AuroraVideoDecMft.dll" "${OUT_DIR}/mft-decode-test.exe"
+shasum -a 256 "${OUT_DIR}/avd-h264-dec.exe" "${OUT_DIR}/avd-hevc-dec.exe" "${OUT_DIR}/avd-vp9-dec.exe" "${OUT_DIR}/AuroraVideoDecMft.dll" "${OUT_DIR}/mft-decode-test.exe"
 echo "Built under: ${OUT_DIR}"

@@ -253,7 +253,8 @@
       "path": "C:\\Program Files\\Aurora\\AuroraVideoDecMft.dll",
       "clsids": [
         "{A5D81420-4832-4634-8001-4155524F5241}",
-        "{A5D81420-4845-5643-8002-4155524F5241}"
+        "{A5D81420-4845-5643-8002-4155524F5241}",
+        "{A5D81420-5650-3930-8003-4155524F5241}"
       ]
     }
   ],
@@ -280,6 +281,7 @@
     "AuroraVideoDecMft.dll",
     "avd-h264-dec.exe",
     "avd-hevc-dec.exe",
+    "avd-vp9-dec.exe",
     "mft-decode-test.exe",
     "obs-aurora-ave.dll",
     "dispext_ctl.exe",

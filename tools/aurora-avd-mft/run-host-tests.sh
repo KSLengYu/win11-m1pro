@@ -20,6 +20,14 @@ $DIR/avd_hevc_pack.c
 $DIR/tests/avd_hevc_host_tests.c
 "
 
+VP9_SRCS="
+$DIR/avd_vp9_probs_data.c
+$DIR/avd_vp9_bitstream.c
+$DIR/avd_vp9_dpb.c
+$DIR/avd_vp9_pack.c
+$DIR/tests/avd_vp9_host_tests.c
+"
+
 echo "=== Plain host tests (H.264) ==="
 cc -std=c11 -Wall -Wextra -Werror -O2 -I"$DIR" $H264_SRCS -o "$OUT_DIR/h264-plain"
 "$OUT_DIR/h264-plain"
@@ -35,3 +43,11 @@ cc -std=c11 -Wall -Wextra -Werror -O2 -I"$DIR" $HEVC_SRCS -o "$OUT_DIR/hevc-plai
 echo "=== ASan/UBSan host tests (HEVC) ==="
 cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I"$DIR" $HEVC_SRCS -o "$OUT_DIR/hevc-san"
 "$OUT_DIR/hevc-san"
+
+echo "=== Plain host tests (VP9) ==="
+cc -std=c11 -Wall -Wextra -Werror -O2 -I"$DIR" $VP9_SRCS -o "$OUT_DIR/vp9-plain"
+"$OUT_DIR/vp9-plain"
+
+echo "=== ASan/UBSan host tests (VP9) ==="
+cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I"$DIR" $VP9_SRCS -o "$OUT_DIR/vp9-san"
+"$OUT_DIR/vp9-san"

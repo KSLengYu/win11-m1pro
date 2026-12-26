@@ -475,7 +475,7 @@ def render_postboot_ps1(manifest: Dict[str, Any]) -> str:
         "        'aurora-auto-light.exe', 'avd-test.exe', 'ave-test.exe',",
         "        'mft-probe.exe', 'mft-encode-test.exe', 'mft-camera-mp4-test.exe',",
         "        'AuroraVideoEncMft.dll', 'AuroraVideoDecMft.dll', 'obs-aurora-ave.dll',",
-        "        'avd-h264-dec.exe', 'avd-hevc-dec.exe', 'mft-decode-test.exe',",
+        "        'avd-h264-dec.exe', 'avd-hevc-dec.exe', 'avd-vp9-dec.exe', 'mft-decode-test.exe',",
         "        'dispext_ctl.exe', 'dpaudio_ctl.exe',",
         "        'smc-fan-ctl.exe', 'isp-capture.exe', 'ane-test.exe',",
         "        'aop-sensors-ctl.exe', 'usb4-status.exe', 'j316s-brightness-ctl.ps1',",

@@ -27,6 +27,10 @@
 #include "avd_h264_session.h"
 #include "avd_hevc_bitstream.h"
 #include "avd_hevc_session.h"
+#include "avd_vp9_bitstream.h"
+#include "avd_vp9_session.h"
+
+enum class AvdCodec { H264, Hevc, Vp9 };
 
 /* CLSID_AuroraAvdH264Decoder: {A5D81420-4832-4634-8001-4155524F5241} */
 DEFINE_GUID(CLSID_AuroraAvdH264Decoder,
@@ -35,6 +39,10 @@ DEFINE_GUID(CLSID_AuroraAvdH264Decoder,
 /* CLSID_AuroraAvdHevcDecoder: {A5D81420-4845-5643-8002-4155524F5241} */
 DEFINE_GUID(CLSID_AuroraAvdHevcDecoder,
     0xa5d81420, 0x4845, 0x5643, 0x80, 0x02, 0x41, 0x55, 0x52, 0x4f, 0x52, 0x41);
+
+/* CLSID_AuroraAvdVp9Decoder: {A5D81420-5650-3930-8003-4155524F5241} */
+DEFINE_GUID(CLSID_AuroraAvdVp9Decoder,
+    0xa5d81420, 0x5650, 0x3930, 0x80, 0x03, 0x41, 0x55, 0x52, 0x4f, 0x52, 0x41);
 
 DEFINE_GUID(AURORA_MEDIASUBTYPE_AVC1,
     0x31435641, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
@@ -71,7 +79,7 @@ struct CritLock {
     CritLock &operator=(const CritLock &) = delete;
 };
 
-static bool ProbeAppleAvdReady(bool isHevc)
+static bool ProbeAppleAvdReady(AvdCodec codec)
 {
     HANDLE h = CreateFileA(APPLE_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -83,7 +91,9 @@ static bool ProbeAppleAvdReady(bool isHevc)
     BOOL ok = DeviceIoControl(h, IOCTL_AVD_GET_CAPS, nullptr, 0,
                               &caps, sizeof(caps), &br, nullptr);
     CloseHandle(h);
-    uint32_t needCap = isHevc ? APPLE_AVD_CAP_HEVC : APPLE_AVD_CAP_H264;
+    uint32_t needCap = (codec == AvdCodec::Hevc) ? APPLE_AVD_CAP_HEVC
+                     : (codec == AvdCodec::Vp9)  ? APPLE_AVD_CAP_VP9
+                                                 : APPLE_AVD_CAP_H264;
     return ok && caps.Ready && caps.QfwActive &&
            ((caps.Capabilities & needCap) != 0u);
 }
@@ -140,7 +150,7 @@ static void ConvertNv12ToIyuv(const uint8_t *src, uint32_t w, uint32_t h,
 
 class AuroraAvdDecMft final : public IMFTransform, public IMFMediaEventGenerator {
 public:
-    explicit AuroraAvdDecMft(bool isHevc) : m_isHevc(isHevc), m_ref(1)
+    explicit AuroraAvdDecMft(AvdCodec codec) : m_codec(codec), m_ref(1)
     {
         g_dllRefCount.fetch_add(1, std::memory_order_relaxed);
         InitializeCriticalSection(&m_cs);
@@ -148,6 +158,8 @@ public:
         m_sess.dev = INVALID_HANDLE_VALUE;
         memset(&m_hevcSess, 0, sizeof(m_hevcSess));
         m_hevcSess.dev = INVALID_HANDLE_VALUE;
+        memset(&m_vp9Sess, 0, sizeof(m_vp9Sess));
+        m_vp9Sess.dev = INVALID_HANDLE_VALUE;
     }
 
     ~AuroraAvdDecMft()
@@ -168,7 +180,7 @@ public:
 
     HRESULT Init()
     {
-        if (!ProbeAppleAvdReady(m_isHevc))
+        if (!ProbeAppleAvdReady(m_codec))
             return E_FAIL;
 
         HRESULT hr = MFCreateAttributes(&m_attrs, 8);
@@ -182,8 +194,10 @@ public:
         if (FAILED(hr)) return hr;
         hr = m_attrs->SetUINT32(AURORA_MF_SA_D3D11_AWARE, FALSE);
         if (FAILED(hr)) return hr;
-        (void)m_attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute,
-                                 m_isHevc ? L"AppleAvdHevc" : L"AppleAvdH264");
+        const wchar_t *hwUrl = (m_codec == AvdCodec::Hevc) ? L"AppleAvdHevc"
+                             : (m_codec == AvdCodec::Vp9)  ? L"AppleAvdVp9"
+                                                           : L"AppleAvdH264";
+        (void)m_attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute, hwUrl);
 
         hr = MFCreateEventQueue(&m_eventQueue);
         if (FAILED(hr))
@@ -338,19 +352,22 @@ public:
         if (dwInputStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
         if (!ppType) return E_POINTER;
         *ppType = nullptr;
-        DWORD maxTypes = m_isHevc ? 4u : 2u;
+        DWORD maxTypes = (m_codec == AvdCodec::Hevc) ? 4u
+                       : (m_codec == AvdCodec::Vp9)  ? 1u : 2u;
         if (dwTypeIndex >= maxTypes) return MF_E_NO_MORE_TYPES;
 
         IMFMediaType *mt = nullptr;
         HRESULT hr = MFCreateMediaType(&mt);
         if (FAILED(hr)) return hr;
         mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        if (m_isHevc) {
+        if (m_codec == AvdCodec::Hevc) {
             const GUID *subs[4] = {
                 &AURORA_MEDIASUBTYPE_HEVC, &AURORA_MEDIASUBTYPE_HEVS,
                 &AURORA_MEDIASUBTYPE_HVC1, &AURORA_MEDIASUBTYPE_HEV1,
             };
             mt->SetGUID(MF_MT_SUBTYPE, *subs[dwTypeIndex]);
+        } else if (m_codec == AvdCodec::Vp9) {
+            mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_VP90);
         } else {
             mt->SetGUID(MF_MT_SUBTYPE, (dwTypeIndex == 0u) ? MFVideoFormat_H264 : AURORA_MEDIASUBTYPE_AVC1);
         }
@@ -429,7 +446,52 @@ public:
         if (FAILED(pType->GetGUID(MF_MT_SUBTYPE, &sub)))
             return MF_E_INVALIDMEDIATYPE;
 
-        if (m_isHevc) {
+        if (m_codec == AvdCodec::Vp9) {
+            if (!IsEqualGUID(sub, MFVideoFormat_VP90))
+                return MF_E_INVALIDMEDIATYPE;
+
+            UINT32 prof = 0;
+            if (SUCCEEDED(pType->GetUINT32(MF_MT_MPEG2_PROFILE, &prof)) && prof != 0u)
+                return MF_E_INVALIDMEDIATYPE; /* Profile 0 (8-bit 4:2:0) only */
+
+            UINT32 w = 0, h = 0;
+            if (SUCCEEDED(MFGetAttributeSize(pType, MF_MT_FRAME_SIZE, &w, &h))) {
+                if (w == 0u || h == 0u || (w & 1u) != 0u || (h & 1u) != 0u ||
+                    w > AVD_VP9_MAX_WIDTH || h > AVD_VP9_MAX_HEIGHT)
+                    return MF_E_INVALIDMEDIATYPE;
+            }
+
+            if (dwFlags & MFT_SET_TYPE_TEST_ONLY)
+                return S_OK;
+
+            IMFMediaType *clone = nullptr;
+            HRESULT hr = MFCreateMediaType(&clone);
+            if (FAILED(hr)) return hr;
+            hr = pType->CopyAllItems(clone);
+            if (FAILED(hr)) { clone->Release(); return hr; }
+
+            CloseSessionLocked();
+            m_outQueue.clear();
+            if (m_inType) m_inType->Release();
+            m_inType = clone;
+            m_isAvcc = false;
+            m_nalLenSize = 0u;
+            m_seqExtradata.clear();
+
+            UINT32 fn = 30u, fd = 1u;
+            if (SUCCEEDED(MFGetAttributeRatio(pType, MF_MT_FRAME_RATE, &fn, &fd)) && fn > 0u && fd > 0u) {
+                m_fpsNum = fn;
+                m_fpsDen = fd;
+            }
+            if (w > 0u && h > 0u) {
+                m_dispW = w;
+                m_dispH = h;
+            }
+            m_streamChangePending = false;
+            return S_OK;
+        }
+
+        if (m_codec == AvdCodec::Hevc) {
             bool isHevcEs = IsEqualGUID(sub, AURORA_MEDIASUBTYPE_HEVC) ||
                             IsEqualGUID(sub, AURORA_MEDIASUBTYPE_HEVS);
             bool isHvccBox = IsEqualGUID(sub, AURORA_MEDIASUBTYPE_HVC1) ||
@@ -744,7 +806,8 @@ public:
         case MFT_MESSAGE_COMMAND_FLUSH:
             m_outQueue.clear();
             if (m_sessionOpen) {
-                if (m_isHevc) avd_hevc_session_flush(&m_hevcSess);
+                if (m_codec == AvdCodec::Hevc) avd_hevc_session_flush(&m_hevcSess);
+                else if (m_codec == AvdCodec::Vp9) avd_vp9_session_flush(&m_vp9Sess);
                 else avd_h264_session_flush(&m_sess);
             }
             m_draining = false;
@@ -757,9 +820,9 @@ public:
             {
                 size_t before = m_outQueue.size();
                 if (m_sessionOpen) {
-                    if (m_isHevc)
+                    if (m_codec == AvdCodec::Hevc)
                         (void)avd_hevc_session_drain(&m_hevcSess, &AuroraAvdDecMft::OnDecodedHevcFrameThunk, this);
-                    else
+                    else if (m_codec == AvdCodec::H264)
                         (void)avd_h264_session_drain(&m_sess, &AuroraAvdDecMft::OnDecodedFrameThunk, this);
                 }
                 size_t pushed = m_outQueue.size() - before;
@@ -837,11 +900,15 @@ public:
             sampleDur = static_cast<LONGLONG>((10000000ULL * m_fpsDen) / m_fpsNum);
 
         size_t before = m_outQueue.size();
-        int rc = m_isHevc
+        int rc = (m_codec == AvdCodec::Hevc)
             ? avd_hevc_session_decode(&m_hevcSess, ptr, curLen,
                                       m_isAvcc, m_nalLenSize, true,
                                       hasTime ? sampleTime : 0, sampleDur,
                                       &AuroraAvdDecMft::OnDecodedHevcFrameThunk, this)
+            : (m_codec == AvdCodec::Vp9)
+            ? avd_vp9_session_decode(&m_vp9Sess, ptr, curLen,
+                                     hasTime ? sampleTime : 0, sampleDur,
+                                     &AuroraAvdDecMft::OnDecodedVp9FrameThunk, this)
             : avd_h264_session_decode(&m_sess, ptr, curLen,
                                       m_isAvcc, m_nalLenSize, true,
                                       hasTime ? sampleTime : 0, sampleDur,
@@ -950,6 +1017,12 @@ private:
     {
         return static_cast<AuroraAvdDecMft *>(user)->OnDecodedPlane(
             f->y_ptr, f->uv_ptr, f->y_stride, f->disp_w, f->disp_h, f->pts, f->dur, f->is_idr);
+    }
+
+    static int OnDecodedVp9FrameThunk(const struct avd_vp9_frame_out *f, void *user)
+    {
+        return static_cast<AuroraAvdDecMft *>(user)->OnDecodedPlane(
+            f->y_ptr, f->uv_ptr, f->y_stride, f->disp_w, f->disp_h, f->pts, f->dur, f->is_keyframe);
     }
 
     int OnDecodedPlane(const uint8_t *y_ptr, const uint8_t *uv_ptr, uint32_t y_stride,
@@ -1076,7 +1149,14 @@ private:
         if (m_sessionOpen)
             return S_OK;
 
-        if (m_isHevc) {
+        if (m_codec == AvdCodec::Vp9) {
+            if (avd_vp9_session_open(&m_vp9Sess, true) != AVD_VP9_OK)
+                return E_FAIL;
+            m_sessionOpen = true;
+            return S_OK;
+        }
+
+        if (m_codec == AvdCodec::Hevc) {
             if (avd_hevc_session_open(&m_hevcSess, true, false) != AVD_HEVC_OK)
                 return E_FAIL;
             m_sessionOpen = true;
@@ -1130,7 +1210,8 @@ private:
     void CloseSessionLocked()
     {
         if (m_sessionOpen) {
-            if (m_isHevc) avd_hevc_session_close(&m_hevcSess);
+            if (m_codec == AvdCodec::Hevc) avd_hevc_session_close(&m_hevcSess);
+            else if (m_codec == AvdCodec::Vp9) avd_vp9_session_close(&m_vp9Sess);
             else avd_h264_session_close(&m_sess);
             m_sessionOpen = false;
         }
@@ -1149,7 +1230,7 @@ private:
             m_eventQueue->QueueEventParamVar(met, GUID_NULL, S_OK, nullptr);
     }
 
-    bool                    m_isHevc = false;
+    AvdCodec                m_codec = AvdCodec::H264;
     std::atomic<long>       m_ref;
     CRITICAL_SECTION        m_cs{};
     IMFAttributes          *m_attrs = nullptr;
@@ -1159,6 +1240,7 @@ private:
 
     struct avd_h264_session m_sess{};
     struct avd_hevc_session m_hevcSess{};
+    struct avd_vp9_session  m_vp9Sess{};
     bool                    m_sessionOpen = false;
     bool                    m_isAvcc = false;
     uint8_t                 m_nalLenSize = 4u;
@@ -1184,7 +1266,7 @@ private:
 
 class AuroraAvdClassFactory final : public IClassFactory {
 public:
-    explicit AuroraAvdClassFactory(bool isHevc) : m_isHevc(isHevc), m_ref(1)
+    explicit AuroraAvdClassFactory(AvdCodec codec) : m_codec(codec), m_ref(1)
     {
         g_dllRefCount.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1222,7 +1304,7 @@ public:
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
-        AuroraAvdDecMft *mft = new (std::nothrow) AuroraAvdDecMft(m_isHevc);
+        AuroraAvdDecMft *mft = new (std::nothrow) AuroraAvdDecMft(m_codec);
         if (!mft) return E_OUTOFMEMORY;
         HRESULT hr = mft->Init();
         if (SUCCEEDED(hr))
@@ -1239,7 +1321,7 @@ public:
     }
 
 private:
-    bool m_isHevc = false;
+    AvdCodec m_codec = AvdCodec::H264;
     std::atomic<long> m_ref;
 };
 
@@ -1307,15 +1389,17 @@ extern "C" HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID
 {
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
-    bool isHevc = false;
+    AvdCodec codec = AvdCodec::H264;
     if (IsEqualCLSID(rclsid, CLSID_AuroraAvdH264Decoder))
-        isHevc = false;
+        codec = AvdCodec::H264;
     else if (IsEqualCLSID(rclsid, CLSID_AuroraAvdHevcDecoder))
-        isHevc = true;
+        codec = AvdCodec::Hevc;
+    else if (IsEqualCLSID(rclsid, CLSID_AuroraAvdVp9Decoder))
+        codec = AvdCodec::Vp9;
     else
         return CLASS_E_CLASSNOTAVAILABLE;
 
-    AuroraAvdClassFactory *f = new (std::nothrow) AuroraAvdClassFactory(isHevc);
+    AuroraAvdClassFactory *f = new (std::nothrow) AuroraAvdClassFactory(codec);
     if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(riid, ppv);
     f->Release();
@@ -1384,11 +1468,33 @@ extern "C" HRESULT WINAPI DllRegisterServer()
                      const_cast<LPWSTR>(hevcName), MFT_ENUM_FLAG_HARDWARE,
                      4, hevcIn, 2, outTypes, attrs);
     if (attrs) attrs->Release();
+    if (FAILED(hr))
+        return hr;
+
+    const wchar_t *vp9Name = L"Apple Silicon Hardware VP9 Decoder";
+    hr = RegisterComClsid(CLSID_AuroraAvdVp9Decoder, vp9Name, dllPath);
+    if (FAILED(hr))
+        return hr;
+
+    MFT_REGISTER_TYPE_INFO vp9In[1] = {
+        { MFMediaType_Video, MFVideoFormat_VP90 },
+    };
+    attrs = nullptr;
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 4))) {
+        attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute, L"AppleAvdVp9");
+        attrs->SetUINT32(MF_TRANSFORM_ASYNC, TRUE);
+    }
+    hr = MFTRegister(CLSID_AuroraAvdVp9Decoder, MFT_CATEGORY_VIDEO_DECODER,
+                     const_cast<LPWSTR>(vp9Name), MFT_ENUM_FLAG_HARDWARE,
+                     1, vp9In, 2, outTypes, attrs);
+    if (attrs) attrs->Release();
     return hr;
 }
 
 extern "C" HRESULT WINAPI DllUnregisterServer()
 {
+    MFTUnregister(CLSID_AuroraAvdVp9Decoder);
+    UnregisterComClsid(CLSID_AuroraAvdVp9Decoder);
     MFTUnregister(CLSID_AuroraAvdHevcDecoder);
     UnregisterComClsid(CLSID_AuroraAvdHevcDecoder);
     MFTUnregister(CLSID_AuroraAvdH264Decoder);

@@ -42,8 +42,8 @@ ServiceBinary = %13%\AppleEfuse.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple eFuse / nvmem driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple eFuse / nvmem driver"
 AppleEfuse.DeviceDesc = "Apple SoC eFuse / nvmem"
 AppleEfuse.ServiceDesc = "Apple SoC eFuse / nvmem driver"

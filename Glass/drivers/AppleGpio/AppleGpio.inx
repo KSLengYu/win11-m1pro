@@ -42,8 +42,8 @@ ServiceBinary = %13%\AppleGpio.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple GPIO/pin-controller driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple GPIO/pin-controller driver"
 AppleGpio.DeviceDesc = "Apple SoC GPIO / pin controller"
 AppleGpio.ServiceDesc = "Apple SoC GPIO / pin controller driver"

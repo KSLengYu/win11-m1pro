@@ -641,7 +641,7 @@ __declspec(dllexport) const char *obs_module_description(void)
 
 __declspec(dllexport) const char *obs_module_author(void)
 {
-    return "Aurora Silicon";
+    return "Apple Inc.";
 }
 
 __declspec(dllexport) bool obs_module_load(void)

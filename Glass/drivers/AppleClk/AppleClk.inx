@@ -42,8 +42,8 @@ ServiceBinary = %13%\AppleClk.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple MCA clock-switch driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple MCA clock-switch driver"
 AppleClk.DeviceDesc = "Apple MCA (audio) clock-switch mux"
 AppleClk.ServiceDesc = "Apple MCA (audio) clock-switch mux driver"

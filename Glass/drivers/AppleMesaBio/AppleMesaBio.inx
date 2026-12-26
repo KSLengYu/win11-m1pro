@@ -108,9 +108,9 @@ HKLM, %DatabaseKey%, "FilePath",         , ""
 
 [Strings]
 SPSVCINST_ASSOCSERVICE   = 0x00000002
-ProviderName             = "Aurora Silicon"
-ManufacturerName         = "Aurora Silicon"
-DiskName                 = "Aurora Silicon Apple Touch ID driver"
+ProviderName             = "Apple Inc."
+ManufacturerName         = "Apple Inc."
+DiskName                 = "Apple Touch ID driver"
 AdapterFileName          = "AppleMesaBioAdapter.dll"
 DatabaseId               = "6B3A3E1C-2B4D-4E6F-9A11-0C5E7D2F8A05"
 DatabaseKey              = "SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{6B3A3E1C-2B4D-4E6F-9A11-0C5E7D2F8A05}"

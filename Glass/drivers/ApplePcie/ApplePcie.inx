@@ -42,8 +42,8 @@ ServiceBinary = %13%\ApplePcie.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple PCIe root complex driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple PCIe root complex driver"
 ApplePcie.DeviceDesc = "Apple PCIe root complex"
 ApplePcie.ServiceDesc = "Apple PCIe root complex driver"

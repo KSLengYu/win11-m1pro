@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 12/24/2026,0.2.0.0
+DriverVer = 12/26/2026,0.2.0.1
 CatalogFile = AppleNvram.cat
 PnpLockdown = 1
 
@@ -56,8 +56,8 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple SPI NOR NVRAM driver"
-AppleNvram.DeviceDesc = "Aurora Apple SPI NOR NVRAM Controller"
-AppleNvram.ServiceDesc = "Aurora Apple SPI NOR NVRAM driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple SPI NOR NVRAM driver"
+AppleNvram.DeviceDesc = "Apple SPI NOR NVRAM Controller"
+AppleNvram.ServiceDesc = "Apple SPI NOR NVRAM driver"

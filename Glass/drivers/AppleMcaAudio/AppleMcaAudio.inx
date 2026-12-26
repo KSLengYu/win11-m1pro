@@ -112,8 +112,8 @@ KmdfLibraryVersion = 1.33
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
 REG_DWORD = 0x00010001
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple MCA audio driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple MCA audio driver"
 AppleMcaAudio.DeviceDesc = "Apple MCA Audio Complex"
 AppleMcaAudio.ServiceDesc = "Apple MCA audio driver"

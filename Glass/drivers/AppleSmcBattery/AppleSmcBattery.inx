@@ -126,8 +126,8 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple SMC battery driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple SMC battery driver"
 AppleSmcBattery.DeviceDesc = "Apple SMC battery"
 AppleSmcBattery.ServiceDesc = "Apple SMC battery miniport"

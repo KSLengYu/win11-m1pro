@@ -42,8 +42,8 @@ ServiceBinary = %13%\AppleWdt.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple SoC watchdog timer driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple SoC watchdog timer driver"
 AppleWdt.DeviceDesc = "Apple SoC watchdog timer"
 AppleWdt.ServiceDesc = "Apple SoC watchdog timer driver"

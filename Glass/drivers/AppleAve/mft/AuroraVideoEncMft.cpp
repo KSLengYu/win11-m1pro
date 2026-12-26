@@ -165,7 +165,7 @@ public:
         if (FAILED(hr))
             return hr;
         const wchar_t *url = (m_codec == APPLE_AVE_CODEC_HEVC)
-            ? L"AuroraAppleAveHevc" : L"AuroraAppleAveH264";
+            ? L"AppleAveHevc" : L"AppleAveH264";
         (void)m_attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute, url);
 
         hr = MFCreateEventQueue(&m_eventQueue);
@@ -1454,14 +1454,14 @@ extern "C" HRESULT WINAPI DllRegisterServer()
 
     HRESULT hr = RegisterOneEncoder(CLSID_AuroraAveH264Encoder,
                                     L"Apple Silicon Hardware H.264 Encoder",
-                                    L"AuroraAppleAveH264",
+                                    L"AppleAveH264",
                                     MFVideoFormat_H264, dllPath);
     if (FAILED(hr))
         return hr;
 
     hr = RegisterOneEncoder(CLSID_AuroraAveHevcEncoder,
                             L"Apple Silicon Hardware HEVC Encoder",
-                            L"AuroraAppleAveHevc",
+                            L"AppleAveHevc",
                             AURORA_MFVideoFormat_HEVC, dllPath);
     return hr;
 }

@@ -47,9 +47,9 @@ ServiceBinary = %13%\AppleTypeC.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple Type-C Controller Driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple Type-C Controller Driver"
 AppleTypeC.DeviceDesc = "Apple Silicon USB-C PD & ATCPHY Controller"
 AppleTypeC.LegacyDesc = "TI TPS6598x USB-PD / Type-C mux controller"
 AppleTypeC.ServiceDesc = "Apple Silicon USB-C PD & ATCPHY Controller Driver"

@@ -88,9 +88,9 @@ ServiceBinary = %13%\AppleIsp.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple ISP camera bring-up driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple ISP camera bring-up driver"
 Reference = ""
 ProxyVCap.CLSID = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_CAPTURE = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"

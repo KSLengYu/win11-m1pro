@@ -49,7 +49,7 @@ DriverFiles = 13
 [SourceDisksFiles]
 AppleCentauriBluetooth.sys = 1
 [Strings]
-Provider = "Aurora Silicon"
+Provider = "Apple Inc."
 Description = "Apple N1 Bluetooth Transport"
-Disk = "Aurora N1 driver source build"
+Disk = "Apple N1 driver source build"
 

@@ -471,7 +471,7 @@ static int CmdInstallService(void)
     SC_HANDLE svc = OpenServiceW(scm, SERVICE_NAMEW, SERVICE_ALL_ACCESS);
     if (!svc) {
         svc = CreateServiceW(
-            scm, SERVICE_NAMEW, L"Aurora Auto Brightness and Keyboard Backlight",
+            scm, SERVICE_NAMEW, L"Apple Auto Brightness and Keyboard Backlight",
             SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL, cmdLine, NULL, NULL, NULL, NULL, NULL);
         if (!svc) {
@@ -483,7 +483,7 @@ static int CmdInstallService(void)
         ChangeServiceConfigW(
             svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL, cmdLine, NULL, NULL, NULL, NULL, NULL,
-            L"Aurora Auto Brightness and Keyboard Backlight");
+            L"Apple Auto Brightness and Keyboard Backlight");
     }
 
     if (!StartServiceW(svc, 0u, NULL)) {

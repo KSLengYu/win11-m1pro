@@ -69,8 +69,8 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple CPU frequency scaling driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple CPU frequency scaling driver"
 AppleCpuFreq.DeviceDesc = "Apple SoC CPU frequency scaling (DVFS)"
 AppleCpuFreq.ServiceDesc = "Apple SoC CPU frequency scaling driver"

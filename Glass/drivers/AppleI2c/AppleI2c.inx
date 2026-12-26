@@ -42,8 +42,8 @@ ServiceBinary = %13%\AppleI2c.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple I2C controller driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple I2C controller driver"
 AppleI2c.DeviceDesc = "Apple I2C (PASemi) controller"
 AppleI2c.ServiceDesc = "Apple I2C (PASemi) controller driver"

@@ -439,9 +439,9 @@ ServiceBinary = %13%\AppleSdhc.sys
 LoadOrderGroup = System Bus Extender
 
 [Strings]
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple SD host controller filter"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple SD host controller filter"
 SDBUSSlot = "SD Host Slot %1!u!"
-AppleSdhc.DeviceDesc = "SDA Standard Compliant SD Host Controller (Aurora Silicon filtered)"
+AppleSdhc.DeviceDesc = "SDA Standard Compliant SD Host Controller"
 AppleSdhc.ServiceDesc = "Apple Silicon SD host controller start filter"

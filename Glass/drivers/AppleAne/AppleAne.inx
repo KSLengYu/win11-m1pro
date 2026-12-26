@@ -138,9 +138,9 @@ ServiceBinary  = %13%\AppleAne.sys
 
 [Strings]
 ClassName           = "Neural processors"
-ProviderName        = "Aurora Silicon"
-ManufacturerName    = "Aurora Silicon"
-DiskName            = "Aurora Silicon Apple Neural Engine Driver Disk"
+ProviderName        = "Apple Inc."
+ManufacturerName    = "Apple Inc."
+DiskName            = "Apple Neural Engine Driver Disk"
 AppleAne.DeviceDesc    = "Apple Neural Engine (H17)"
 AppleAneH13.DeviceDesc = "Apple Neural Engine (H13)"
 AppleAneH15.DeviceDesc = "Apple Neural Engine (H15)"

@@ -260,9 +260,9 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple Broadcom Wi-Fi driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple Broadcom Wi-Fi driver"
 Bcm4378.DeviceDesc = "Apple BCM4378 Wi-Fi"
 Bcm4387.DeviceDesc = "Apple BCM4387 Wi-Fi"
 Bcm4388.DeviceDesc = "Apple BCM4388 Wi-Fi"

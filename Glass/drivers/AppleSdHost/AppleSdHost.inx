@@ -17,7 +17,7 @@ Signature = "$WINDOWS NT$"
 Class = SDHost
 ClassGuid = {a0a588a4-c46f-4b37-b7ea-c82fe89870c6}
 Provider = %ProviderName%
-DriverVer = 12/25/2026,0.54.0.1
+DriverVer = 12/26/2026,0.54.0.2
 CatalogFile = AppleSdHost.cat
 PnpLockdown = 1
 
@@ -118,10 +118,10 @@ HKLM,"SOFTWARE\NTASP\AppleSdHost","PackageVersion",0x00010001,0x00010000
 HKR,,"NtasiSdHostHwSection",0x00010001,0x00010000
 
 [Strings]
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple SD host controller"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple SD host controller"
 SDHostSlot = "SD Host Slot %1!u!"
-AppleSdHost.DeviceDesc = "Genesys Logic GL9755 SD Host Controller (Aurora Silicon)"
-AppleSdHost.ServiceDesc = "Aurora Silicon SD host controller miniport"
-AppleSdHostFilter.ServiceDesc = "Aurora Silicon SD host resource filter"
+AppleSdHost.DeviceDesc = "Genesys Logic GL9755 SD Host Controller"
+AppleSdHost.ServiceDesc = "Apple Silicon SD host controller miniport"
+AppleSdHostFilter.ServiceDesc = "Apple Silicon SD host resource filter"

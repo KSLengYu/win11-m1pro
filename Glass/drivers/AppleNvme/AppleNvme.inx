@@ -161,9 +161,9 @@ HKR,"Parameters","BusType",0x00010001,17
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple ANS storage driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple ANS storage driver"
 AppleNvme.T8015.DeviceDesc = "Apple ANS NVMe controller (T8015/SARTv0)"
 AppleNvme.Sart2.DeviceDesc = "Apple ANS NVMe controller (SARTv2)"
 AppleNvme.Sart3.DeviceDesc = "Apple ANS NVMe controller (SARTv3)"

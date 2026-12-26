@@ -183,7 +183,7 @@ public:
         hr = m_attrs->SetUINT32(AURORA_MF_SA_D3D11_AWARE, FALSE);
         if (FAILED(hr)) return hr;
         (void)m_attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute,
-                                 m_isHevc ? L"AuroraAppleAvdHevc" : L"AuroraAppleAvdH264");
+                                 m_isHevc ? L"AppleAvdHevc" : L"AppleAvdH264");
 
         hr = MFCreateEventQueue(&m_eventQueue);
         if (FAILED(hr))
@@ -1354,7 +1354,7 @@ extern "C" HRESULT WINAPI DllRegisterServer()
     };
     IMFAttributes *attrs = nullptr;
     if (SUCCEEDED(MFCreateAttributes(&attrs, 4))) {
-        attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute, L"AuroraAppleAvdH264");
+        attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute, L"AppleAvdH264");
         attrs->SetUINT32(MF_TRANSFORM_ASYNC, TRUE);
     }
     hr = MFTRegister(CLSID_AuroraAvdH264Decoder, MFT_CATEGORY_VIDEO_DECODER,
@@ -1377,7 +1377,7 @@ extern "C" HRESULT WINAPI DllRegisterServer()
     };
     attrs = nullptr;
     if (SUCCEEDED(MFCreateAttributes(&attrs, 4))) {
-        attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute, L"AuroraAppleAvdHevc");
+        attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute, L"AppleAvdHevc");
         attrs->SetUINT32(MF_TRANSFORM_ASYNC, TRUE);
     }
     hr = MFTRegister(CLSID_AuroraAvdHevcDecoder, MFT_CATEGORY_VIDEO_DECODER,

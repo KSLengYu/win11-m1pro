@@ -48,8 +48,8 @@ ServiceBinary = %13%\AppleSpmi.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple SPMI driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple SPMI driver"
 AppleSpmi.DeviceDesc = "Apple SPMI power-management bus controller"
 AppleSpmi.ServiceDesc = "Apple SPMI power-management bus controller driver"

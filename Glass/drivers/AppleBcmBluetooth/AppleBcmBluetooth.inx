@@ -121,9 +121,9 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple Broadcom Bluetooth driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple Broadcom Bluetooth driver"
 Bcm4387.DeviceDesc = "Apple BCM4387 Bluetooth"
 Bcm4388.DeviceDesc = "Apple BCM4388 Bluetooth"
 Bcm4388Qemu.DeviceDesc = "Apple BCM4388 Bluetooth synthetic test transport"

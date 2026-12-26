@@ -55,8 +55,8 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE     = 0x00000002
-ProviderName               = "Aurora Silicon"
-ManufacturerName           = "Aurora Silicon"
-DiskName                   = "Aurora Silicon Apple AOP Sensors Hub"
+ProviderName               = "Apple Inc."
+ManufacturerName           = "Apple Inc."
+DiskName                   = "Apple AOP Sensors Hub"
 AppleAopSensors.DeviceDesc = "Apple AOP Sensors Hub"
 AppleAopSensors.ServiceDesc = "Apple AOP Coprocessor Sensors Driver"

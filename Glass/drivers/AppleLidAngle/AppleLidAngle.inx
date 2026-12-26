@@ -146,8 +146,8 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple lid angle sensor driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple lid angle sensor driver"
 AppleLidAngle.DeviceDesc = "Apple lid angle sensor (AOP)"
 AppleLidAngle.ServiceDesc = "Apple AOP lid angle sensor driver"

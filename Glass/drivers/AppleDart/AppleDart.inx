@@ -109,8 +109,8 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple T6020 PCIe DART IOMMU driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple T6020 PCIe DART IOMMU driver"
 AppleDart.DeviceDesc = "Apple T6020 PCIe DART IOMMU"
 AppleDart.ServiceDesc = "Apple T6020 PCIe DART IOMMU driver"

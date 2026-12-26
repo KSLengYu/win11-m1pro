@@ -42,8 +42,8 @@ ServiceBinary = %13%\AppleDapf.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple DAPF driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple DAPF driver"
 AppleDapf.DeviceDesc = "Apple DART Aperture Filter (DAPF)"
 AppleDapf.ServiceDesc = "Apple DART Aperture Filter (DAPF) driver"

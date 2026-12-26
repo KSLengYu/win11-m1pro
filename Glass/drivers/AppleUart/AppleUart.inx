@@ -42,8 +42,8 @@ ServiceBinary = %13%\AppleUart.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple UART serial controller driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple UART serial controller driver"
 AppleUart.DeviceDesc = "Apple UART serial controller"
 AppleUart.ServiceDesc = "Apple UART serial controller driver"

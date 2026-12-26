@@ -77,8 +77,8 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple MTP DockChannel HID driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple MTP DockChannel HID driver"
 AppleMtpHid.DeviceDesc = "Apple MTP keyboard and multitouch transport"
 AppleMtpHid.ServiceDesc = "Apple MTP DockChannel HID driver"

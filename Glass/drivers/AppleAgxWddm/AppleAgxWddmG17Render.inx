@@ -119,9 +119,9 @@ ServiceBinary = %13%\AppleAgxWddm.sys
 HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;AC)"
 
 [Strings]
-ProviderString                = "Aurora Silicon"
-StdMfg                        = "Aurora Silicon"
-DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
+ProviderString                = "Apple Inc."
+StdMfg                        = "Apple Inc."
+DiskName                      = "Apple Silicon AGX WDDM Installation Disk"
 AppleAgxWddm.T8142RenderDesc  = "Apple M5 G17G (render-only)"
 AppleAgxWddm.SVCDESC          = "Apple AGX/DCP Full WDDM Miniport"
 

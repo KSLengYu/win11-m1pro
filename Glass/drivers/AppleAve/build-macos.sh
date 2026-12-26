@@ -89,7 +89,7 @@ if [[ "${SKIP_SIGN:-0}" != "1" ]] && command -v osslsigncode >/dev/null 2>&1; th
         -pass "" \
         -ac "$certs/OEM_Intermediate_Cert_2017.cer" \
         -h sha256 \
-        -n "Aurora AppleAve Driver" \
+        -n "Apple AVE Hardware Video Encoder Driver" \
         -in "$out/AppleAve.unsigned.sys" \
         -out "$out/AppleAve.sys"
 else

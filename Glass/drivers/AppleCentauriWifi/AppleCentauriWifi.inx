@@ -79,6 +79,6 @@ DriverFiles = 13
 [SourceDisksFiles]
 AppleCentauriWifi.sys = 1
 [Strings]
-Provider = "Aurora Silicon"
+Provider = "Apple Inc."
 Description = "Apple N1 Wi-Fi (WiFiCx station)"
-Disk = "Aurora N1 driver source build"
+Disk = "Apple N1 driver source build"

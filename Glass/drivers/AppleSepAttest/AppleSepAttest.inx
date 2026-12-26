@@ -56,8 +56,8 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple SEP Attestation driver"
-AppleSepAttest.DeviceDesc = "Aurora Apple SEP Read-Only Attestation Device"
-AppleSepAttest.ServiceDesc = "Aurora Apple SEP Read-Only Attestation driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple SEP Attestation driver"
+AppleSepAttest.DeviceDesc = "Apple SEP Read-Only Attestation Device"
+AppleSepAttest.ServiceDesc = "Apple SEP Read-Only Attestation driver"

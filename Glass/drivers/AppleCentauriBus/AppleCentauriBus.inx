@@ -47,7 +47,7 @@ DriverFiles = 13
 [SourceDisksFiles]
 AppleCentauriBus.sys = 1
 [Strings]
-Provider = "Aurora Silicon"
+Provider = "Apple Inc."
 Description = "Apple N1 exclusive J813 bus (experimental)"
 DescriptionJ804 = "Apple N1 exclusive J804 bus (experimental)"
-Disk = "Aurora N1 driver build"
+Disk = "Apple N1 driver build"

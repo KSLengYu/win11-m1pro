@@ -29,6 +29,6 @@ AddReg = AppleXhciAffinity_InterruptPolicy
 HKR,"Interrupt Management\Affinity Policy","DevicePolicy",0x00010001,3
 
 [Strings]
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
 DeviceDesc = "Apple Silicon xHCI interrupt policy extension"

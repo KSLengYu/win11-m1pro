@@ -32,6 +32,6 @@ Include = usbstor.inf
 Needs = USBSTOR_BULK.NT.Services
 
 [Strings]
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
 DeviceDesc = "USB Mass Storage Device (verified BOT fallback)"

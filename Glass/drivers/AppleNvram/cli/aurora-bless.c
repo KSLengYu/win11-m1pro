@@ -273,7 +273,7 @@ static int cmd_install_root(const WCHAR *infPath)
 
     /* DICD_GENERATE_ID = 1 */
     if (!pCreateInfo(hDevInfo, L"System", &kClassSystem,
-                     L"Aurora Apple SPI NOR NVRAM Controller", NULL, 1u, &devData)) {
+                     L"Apple SPI NOR NVRAM Controller", NULL, 1u, &devData)) {
         out_str("ERR: SetupDiCreateDeviceInfoW err=");
         out_u64(GetLastError());
         out_str("\r\n");

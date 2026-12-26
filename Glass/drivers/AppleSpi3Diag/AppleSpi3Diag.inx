@@ -48,8 +48,8 @@ ServiceBinary = %13%\AppleSpi3Diag.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple SPI3 diagnostic driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple SPI3 diagnostic driver"
 AppleSpi3Diag.DeviceDesc = "Apple SPI3 keyboard and precision touchpad"
 AppleSpi3Diag.ServiceDesc = "Apple SPI3 keyboard and precision touchpad driver"

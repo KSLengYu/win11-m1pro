@@ -57,8 +57,8 @@ KmdfService = AppleUsb4, AppleUsb4_WdfSection
 KmdfLibraryVersion = 1.33
 
 [Strings]
-ProviderName     = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName         = "Aurora Silicon AppleUsb4 Installation Disk"
+ProviderName     = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName         = "Apple Silicon AppleUsb4 Installation Disk"
 DeviceDesc       = "Apple Silicon USB4 / Thunderbolt Host Router"
 ServiceDesc      = "Apple Silicon USB4 / Thunderbolt Host Router Driver"

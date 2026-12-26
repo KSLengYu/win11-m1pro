@@ -49,8 +49,8 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple DisplayPort audio driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple DisplayPort audio driver"
 AppleDpAudio.DeviceDesc = "Apple DisplayPort Audio"
 AppleDpAudio.ServiceDesc = "Apple DisplayPort audio driver"

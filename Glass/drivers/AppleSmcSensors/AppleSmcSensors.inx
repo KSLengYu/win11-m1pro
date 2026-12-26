@@ -55,8 +55,8 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple SMC Sensors Driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple SMC Sensors Driver"
 AppleSmcSensors.DeviceDesc = "Apple SMC Sensors Hub (Thermal, Power, Lid)"
 AppleSmcSensors.ServiceDesc = "Apple SMC Sensors KMDF/VHF Driver"

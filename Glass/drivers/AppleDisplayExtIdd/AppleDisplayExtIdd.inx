@@ -58,6 +58,6 @@ AppleDisplayExtIdd.dll
 AppleDisplayExtIdd.dll = 1
 
 [Strings]
-ManufacturerName = "Aurora Silicon"
+ManufacturerName = "Apple Inc."
 DiskName = "Apple External DisplayPort Indirect Display Disk"
 DeviceName = "Display 2"

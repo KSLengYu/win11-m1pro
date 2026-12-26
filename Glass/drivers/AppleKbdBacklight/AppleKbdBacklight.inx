@@ -64,8 +64,8 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple keyboard backlight driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple keyboard backlight driver"
 AppleKbdBacklight.DeviceDesc = "Apple keyboard backlight (FPWM)"
 AppleKbdBacklight.ServiceDesc = "Apple keyboard backlight driver"

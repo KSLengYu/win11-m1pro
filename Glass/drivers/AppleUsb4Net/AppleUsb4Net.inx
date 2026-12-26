@@ -54,7 +54,7 @@ AppleUsb4Net.sys = 1
 AppleUsb4Net.CopyFiles = 13
 
 [Strings]
-ManufacturerName         = "Aurora Silicon"
-DiskName                 = "Aurora Silicon USB4 Thunderbolt Networking Disk"
+ManufacturerName         = "Apple Inc."
+DiskName                 = "Apple Silicon USB4 Thunderbolt Networking Disk"
 AppleUsb4Net.DeviceDesc  = "Apple Silicon USB4 / Thunderbolt Networking Adapter"
 AppleUsb4Net.ServiceDesc = "Apple Silicon USB4 ThunderboltIP NDIS Miniport"

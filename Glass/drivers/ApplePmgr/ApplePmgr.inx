@@ -48,8 +48,8 @@ ServiceBinary = %13%\ApplePmgr.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple PMGR driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple PMGR driver"
 ApplePmgr.DeviceDesc = "Apple SoC power manager"
 ApplePmgr.ServiceDesc = "Apple SoC power manager driver"

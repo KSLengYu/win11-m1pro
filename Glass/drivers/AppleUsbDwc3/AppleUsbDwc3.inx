@@ -42,8 +42,8 @@ ServiceBinary = %13%\AppleUsbDwc3.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon"
-ManufacturerName = "Aurora Silicon"
-DiskName = "Aurora Silicon Apple USB DWC3 controller driver"
+ProviderName = "Apple Inc."
+ManufacturerName = "Apple Inc."
+DiskName = "Apple USB DWC3 controller driver"
 AppleUsbDwc3.DeviceDesc = "Apple/Synopsys DWC3 dual-role USB controller"
 AppleUsbDwc3.ServiceDesc = "Apple USB DWC3 controller driver"

@@ -56,6 +56,7 @@
         "AppleUsb4",
         "AppleDisplayExt",
         "AppleDisplayExtIdd",
+        "AppleDpAudio",
         "AppleAne",
         "AppleIsp",
         "AppleNvram"
@@ -88,6 +89,7 @@
     "AppleAgxWddm",
     "AppleDisplayExt",
     "AppleDisplayExtIdd",
+    "AppleDpAudio",
     "AppleBcmCommon",
     "AppleBcmWifi",
     "AppleBcmBluetooth",
@@ -144,6 +146,14 @@
       "args": [
         "install-root",
         "{inf}"
+      ]
+    },
+    {
+      "hardware_id": "ROOT\\AURA8182",
+      "driver": "AppleDpAudio",
+      "tool": "dpaudio_ctl.exe",
+      "args": [
+        "status"
       ]
     }
   ],
@@ -217,8 +227,9 @@
     "AppleMesaBio": "0.2.0.5",
     "AppleNvram": "0.2.0.0",
     "AppleTypeC": "0.4.0.6",
-    "AppleDisplayExt": "0.1.39.0",
-    "AppleDisplayExtIdd": "0.1.29.0"
+    "AppleDisplayExt": "0.1.41.0",
+    "AppleDisplayExtIdd": "0.1.29.0",
+    "AppleDpAudio": "0.1.3.0"
   },
   "optional_calibration_files": [
     "C:\\Windows\\System32\\drivers\\aurora-firmware\\apple\\isp_1921_01XX.dat",
@@ -270,6 +281,8 @@
     "avd-h264-dec.exe",
     "avd-hevc-dec.exe",
     "mft-decode-test.exe",
-    "obs-aurora-ave.dll"
+    "obs-aurora-ave.dll",
+    "dispext_ctl.exe",
+    "dpaudio_ctl.exe"
   ]
 }

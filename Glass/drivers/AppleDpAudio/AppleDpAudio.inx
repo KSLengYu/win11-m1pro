@@ -1,0 +1,56 @@
+; SPDX-License-Identifier: MIT
+[Version]
+Signature = "$WINDOWS NT$"
+Class = MEDIA
+ClassGuid = {4D36E96C-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 12/26/2026,0.1.3.0
+CatalogFile = AppleDpAudio.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleDpAudio.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleDpAudio.DeviceDesc% = AppleDpAudio_Install, ROOT\AURA8182
+
+[AppleDpAudio_Install.NT]
+Include = ks.inf,wdmaudio.inf
+Needs = KS.Registration,WDMAUDIO.Registration
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleDpAudio.sys
+
+[AppleDpAudio_Install.NT.Services]
+AddService = AppleDpAudio, %SPSVCINST_ASSOCSERVICE%, AppleDpAudio_Service
+
+[AppleDpAudio_Service]
+DisplayName = %AppleDpAudio.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleDpAudio.sys
+
+[AppleDpAudio_Install.NT.Wdf]
+KmdfService = AppleDpAudio, AppleDpAudio_Wdf
+
+[AppleDpAudio_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple DisplayPort audio driver"
+AppleDpAudio.DeviceDesc = "Apple DisplayPort Audio"
+AppleDpAudio.ServiceDesc = "Apple DisplayPort audio driver"

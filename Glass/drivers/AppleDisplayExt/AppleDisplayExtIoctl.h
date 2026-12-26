@@ -275,3 +275,59 @@ typedef struct _APPLE_DISPEXT_HDR_INFO {
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80E, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_DISPEXT_GET_HDR_INFO \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80F, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/* External DisplayPort Audio (DCP EP 0x29 DCPAVAudioInterface) */
+#define APPLE_DISPEXT_MAX_AUDIO_MODES     32u
+#define APPLE_DISPEXT_AUDIO_COOKIE_SIZE   24u
+
+typedef struct _APPLE_DISPEXT_AUDIO_MODE {
+    uint32_t SampleRate;
+    uint32_t SampleBits;
+    uint32_t Channels;
+    uint32_t Reserved;
+    uint8_t  Cookie[APPLE_DISPEXT_AUDIO_COOKIE_SIZE];
+} APPLE_DISPEXT_AUDIO_MODE;
+
+typedef struct _APPLE_DISPEXT_AUDIO_INFO {
+    uint32_t Announced;
+    uint32_t Open;
+    uint32_t LinkStarted;
+    uint32_t SlotIndex;
+    uint32_t PortIndex;
+    uint32_t ConnectionCookie;
+    uint32_t AvChannel;
+    uint32_t CmdSetVersion;
+    uint32_t ModeCount;
+    uint32_t ElementsBytes;
+    int32_t  LastError;
+    uint32_t AuxRxCount;
+    char     ServiceName[64];
+    char     ProviderClass[64];
+    APPLE_DISPEXT_AUDIO_MODE Modes[APPLE_DISPEXT_MAX_AUDIO_MODES];
+} APPLE_DISPEXT_AUDIO_INFO;
+
+typedef struct _APPLE_DISPEXT_AUDIO_START_REQ {
+    uint32_t SampleRate;
+    uint32_t SampleBits;
+    uint32_t Channels;
+    uint32_t Flags;
+} APPLE_DISPEXT_AUDIO_START_REQ;
+
+typedef struct _APPLE_DISPEXT_AUDIO_START_RESP {
+    uint32_t SlotIndex;
+    uint32_t ConnectionCookie;
+    uint32_t MatchedRate;
+    uint32_t MatchedBits;
+    uint32_t MatchedChannels;
+    int32_t  LastError;
+    uint8_t  Cookie[APPLE_DISPEXT_AUDIO_COOKIE_SIZE];
+} APPLE_DISPEXT_AUDIO_START_RESP;
+
+#define IOCTL_APPLE_DISPEXT_GET_AUDIO_INFO \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x810, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_DISPEXT_AUDIO_START \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x811, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_DISPEXT_AUDIO_STOP \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x812, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_DISPEXT_AUDIO_PROBE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x813, METHOD_BUFFERED, FILE_ANY_ACCESS)

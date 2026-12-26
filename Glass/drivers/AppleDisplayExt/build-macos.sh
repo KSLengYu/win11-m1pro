@@ -53,6 +53,7 @@ sources=(
     "$project_dir/drivers/AppleDcp/AppleDcpRtkitTransportCore.c"
     "$project_dir/drivers/AppleDcp/AppleDcpAfkTransportCore.c"
     "$project_dir/drivers/AppleDcp/AppleDcpServiceCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpAvAudioCore.c"
     "$project_dir/drivers/AppleDcp/AppleDcpIbootCore.c"
     "$project_dir/drivers/AppleDcp/AppleDcpIbootRuntimeCore.c"
     "$project_dir/drivers/AppleDcp/AppleDcpDptxCore.c"

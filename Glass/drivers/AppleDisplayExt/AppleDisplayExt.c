@@ -31,6 +31,7 @@
 #include "../AppleDcp/AppleDcpRtkitTransportCore.h"
 #include "../AppleDcp/AppleDcpAfkTransportCore.h"
 #include "../AppleDcp/AppleDcpServiceCore.h"
+#include "../AppleDcp/AppleDcpAvAudioCore.h"
 #include "../AppleDcp/AppleDcpIbootCore.h"
 #include "../AppleDcp/AppleDcpIbootRuntimeCore.h"
 #include "../AppleDcp/AppleDcpDptxCore.h"
@@ -77,7 +78,10 @@
 #define DISPEXT_DART_PAGE_SIZE      0x4000u
 #define DISPEXT_OOL_BUF_SIZE        0x4000u
 #define DISPEXT_EP_DPAVSERV         0x28u
+#define DISPEXT_EP_AV               0x29u
 #define DISPEXT_EPIC_SUBTYPE_TEARDOWN 0x32u
+#define DISPEXT_AV_OOL_BUF_SIZE     0x8000u   /* 32 KiB: 64B hdr + 48B osobj hdr + 16384B elements */
+#define DISPEXT_AV_ELEMENTS_MAX     16384u
 #define DISPEXT_DPAV_OOL_BUF_SIZE   0xC000u   /* 48 KiB: 64B hdr + 48B resp + 32776B EDID buf */
 #define DISPEXT_DPAV_EDID_LEADING   8u
 #define DISPEXT_DPAV_EDID_MAX_SIZE  32768u
@@ -334,6 +338,29 @@ typedef struct _DISPEXT_HEAD {
     BOOLEAN  DpavReplyReceived;
     uint32_t DpavReplyRetcode;
     uint32_t DpavReplyLen;
+
+    /* EP 0x29 AV audio (DCPAVAudioInterface) */
+    BOOLEAN  AvAudioAnnounced;
+    BOOLEAN  AvAudioWireV2;
+    BOOLEAN  AvAudioOpen;
+    BOOLEAN  AvAudioLinkStarted;
+    BOOLEAN  AvAudioClosing;
+    uint32_t AvAudioChannel;
+    uint16_t AvAudioSeq;
+    uint32_t AvAudioCmdVer; /* 135 (v13.5+) or 123 (v12.3) */
+    uint32_t AvAudioConnectionCookie;
+    uint32_t AvAudioModeCount;
+    uint32_t AvAudioElementsBytes;
+    int32_t  AvAudioLastError;
+    uint32_t AvAudioRxCount;
+    DISPEXT_DMA_BUF AvAudioTxBuf;
+    DISPEXT_DMA_BUF AvAudioRxBuf;
+    BOOLEAN  AvAudioReplyReceived;
+    uint32_t AvAudioReplyRetcode;
+    uint32_t AvAudioReplyLen;
+    char     AvAudioServiceName[64];
+    char     AvAudioProviderClass[64];
+    struct asi_dcp_av_audio_mode AvAudioModes[APPLE_DISPEXT_MAX_AUDIO_MODES];
     uint32_t LinkRateMbps;
     uint32_t ActiveLanes;
     uint32_t MaxLanes;
@@ -1984,6 +2011,68 @@ static VOID DispExtDrainAuxRx(_Inout_ PDISPEXT_HEAD Head, _In_ uint32_t Index)
                 KeMemoryBarrier();
                 Head->DpavReplyReceived = TRUE;
             }
+        } else if (Head->AuxAfk[Index].Endpoint == DISPEXT_EP_AV &&
+                   Entry.size >= NTASI_EPIC_HDR_SIZE + NTASI_EPIC_SUB_HDR_SIZE) {
+            const struct ntasi_epic_sub_hdr *Sub =
+                (const struct ntasi_epic_sub_hdr *)(Entry.payload + NTASI_EPIC_HDR_SIZE);
+            const uint8_t *Body = Entry.payload + NTASI_EPIC_HDR_SIZE + NTASI_EPIC_SUB_HDR_SIZE;
+            size_t BodyLen = Entry.size - (NTASI_EPIC_HDR_SIZE + NTASI_EPIC_SUB_HDR_SIZE);
+
+            Head->AvAudioRxCount++;
+            if ((Entry.type == NTASI_EPIC_TYPE_NOTIFY ||
+                 Entry.type == NTASI_EPIC_TYPE_REPLY) &&
+                Sub->category == NTASI_EPIC_CAT_REPORT &&
+                Sub->type == ASI_DCP_EPIC_SUBTYPE_ANNOUNCE) {
+                struct asi_dcp_service_announcement Ann;
+                int ParseRc = asi_dcp_service_announcement_parse(Entry.payload, Entry.size, &Ann);
+                if (ParseRc == ASI_DCP_SERVICE_OK) {
+                    size_t nLen = strlen(Ann.name);
+                    size_t cLen = strlen(Ann.provider_class);
+                    if (nLen >= sizeof(Head->AvAudioServiceName)) nLen = sizeof(Head->AvAudioServiceName) - 1u;
+                    if (cLen >= sizeof(Head->AvAudioProviderClass)) cLen = sizeof(Head->AvAudioProviderClass) - 1u;
+                    if (!Head->AvAudioAnnounced ||
+                        strcmp(Ann.provider_class, "DCPAVAudioInterface") == 0 ||
+                        strcmp(Ann.name, "DCPAVAudioInterface") == 0 ||
+                        strcmp(Ann.name, "dcpav-audio-interface-epic") == 0) {
+                        RtlZeroMemory(Head->AvAudioServiceName, sizeof(Head->AvAudioServiceName));
+                        RtlZeroMemory(Head->AvAudioProviderClass, sizeof(Head->AvAudioProviderClass));
+                        if (nLen > 0u) RtlCopyMemory(Head->AvAudioServiceName, Ann.name, nLen);
+                        if (cLen > 0u) RtlCopyMemory(Head->AvAudioProviderClass, Ann.provider_class, cLen);
+                    }
+                    if (strcmp(Ann.provider_class, "DCPAVAudioInterface") == 0 ||
+                        strcmp(Ann.name, "DCPAVAudioInterface") == 0 ||
+                        strcmp(Ann.name, "dcpav-audio-interface-epic") == 0) {
+                        Head->AvAudioAnnounced = TRUE;
+                        Head->AvAudioWireV2 = FALSE;
+                        Head->AvAudioOpen = FALSE;
+                        Head->AvAudioLinkStarted = FALSE;
+                        Head->AvAudioChannel = Entry.channel;
+                        Head->AvAudioConnectionCookie++;
+                    }
+                }
+            } else if (Entry.type == NTASI_EPIC_TYPE_NOTIFY &&
+                       Sub->category == NTASI_EPIC_CAT_REPORT &&
+                       Sub->type == DISPEXT_EPIC_SUBTYPE_TEARDOWN) {
+                if (Head->AvAudioAnnounced && Entry.channel == Head->AvAudioChannel) {
+                    Head->AvAudioAnnounced = FALSE;
+                    Head->AvAudioOpen = FALSE;
+                    Head->AvAudioLinkStarted = FALSE;
+                    Head->AvAudioModeCount = 0u;
+                    Head->AvAudioElementsBytes = 0u;
+                }
+            } else if ((Entry.type == NTASI_EPIC_TYPE_REPLY ||
+                        Entry.type == NTASI_EPIC_TYPE_NOTIFY) &&
+                       Sub->category == NTASI_EPIC_CAT_REPLY &&
+                       BodyLen >= NTASI_EPIC_CMD_SIZE &&
+                       (Head->AvAudioAnnounced || Head->AvAudioClosing) &&
+                       Entry.channel == Head->AvAudioChannel) {
+                struct ntasi_epic_cmd Cmd;
+                RtlCopyMemory(&Cmd, Body, sizeof(Cmd));
+                Head->AvAudioReplyRetcode = Cmd.retcode;
+                Head->AvAudioReplyLen = Cmd.rxlen;
+                KeMemoryBarrier();
+                Head->AvAudioReplyReceived = TRUE;
+            }
         }
         (void)asi_dcp_afk_transport_rx_ack(&Head->AuxAfk[Index].Afk);
     }
@@ -2729,6 +2818,283 @@ static VOID DispExtReadRealEdid(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDISPEXT_H
             Ctx->EdidData[0x7Fu] = (uint8_t)(0u - Sum);
         }
         Ctx->EdidLength = CopyBytes;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * EP 0x29 (DCPAVAudioInterface) AV audio service helpers
+ * ------------------------------------------------------------------------- */
+
+static const struct asi_dcp_av_audio_cmds *DispExtAvGetCmds(_In_ const DISPEXT_HEAD *Head)
+{
+    if (Head->AvAudioCmdVer == 123u) {
+        return &asi_dcp_av_audio_cmds_v12_3;
+    }
+    return &asi_dcp_av_audio_cmds_v13_5;
+}
+
+static uint32_t DispExtAvFindAuxIdx(_In_ const DISPEXT_HEAD *Head)
+{
+    uint32_t k;
+    for (k = 0u; k < Head->AuxAfkCount; k++) {
+        if (Head->AuxAfk[k].Active && Head->AuxAfk[k].Endpoint == DISPEXT_EP_AV) {
+            return k;
+        }
+    }
+    return Head->AuxAfkCount;
+}
+
+static NTSTATUS DispExtAvSvcCallLocked(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _Inout_ PDISPEXT_HEAD Head,
+    _In_ uint16_t Group,
+    _In_ uint32_t Cmd,
+    _In_reads_bytes_opt_(InLen) const void *InData,
+    _In_ size_t InLen,
+    _In_ size_t InPad,
+    _Out_writes_bytes_opt_(OutLen) void *OutData,
+    _In_ size_t OutLen,
+    _In_ size_t OutPad)
+{
+    uint32_t AuxIdx = DispExtAvFindAuxIdx(Head);
+    size_t BufLen;
+    size_t TotalTx = 0u;
+    struct ntasi_epic_cmd_msg CmdMsg;
+    uint32_t ReplyDataLen = 0u;
+    ULONG Polls;
+
+    if (AuxIdx >= Head->AuxAfkCount || Head->AvAudioWireV2) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (!Head->AvAudioAnnounced && !Head->AvAudioClosing) {
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+    if (Head->AvAudioTxBuf.CpuVa == NULL || !Head->AvAudioTxBuf.Mapped) {
+        NTSTATUS St = DispExtAllocAndMapDmaBuf(
+            &Head->DcpDart.Runtime, DISPEXT_AV_OOL_BUF_SIZE, MmNonCached, &Head->AvAudioTxBuf);
+        if (!NT_SUCCESS(St)) return St;
+    }
+    if (Head->AvAudioRxBuf.CpuVa == NULL || !Head->AvAudioRxBuf.Mapped) {
+        NTSTATUS St = DispExtAllocAndMapDmaBuf(
+            &Head->DcpDart.Runtime, DISPEXT_AV_OOL_BUF_SIZE, MmNonCached, &Head->AvAudioRxBuf);
+        if (!NT_SUCCESS(St)) return St;
+    }
+
+    BufLen = asi_dcpdptx_svc_call_buf_len(InLen, InPad, OutLen, OutPad);
+    if (BufLen > DISPEXT_AV_OOL_BUF_SIZE) {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+
+    RtlZeroMemory(Head->AvAudioTxBuf.CpuVa, BufLen);
+    RtlZeroMemory(Head->AvAudioRxBuf.CpuVa, BufLen);
+    if (asi_dcpdptx_svc_call_pack(Group, Cmd, InData, InLen, InPad,
+                                  Head->AvAudioTxBuf.CpuVa, DISPEXT_AV_OOL_BUF_SIZE,
+                                  &TotalTx) != ASI_DCPDPTX_OK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    KeMemoryBarrier();
+
+    Head->AvAudioReplyReceived = FALSE;
+    Head->AvAudioReplyRetcode = 0xFFFFFFFFu;
+    Head->AvAudioReplyLen = 0u;
+
+    RtlZeroMemory(&CmdMsg, sizeof(CmdMsg));
+    CmdMsg.hdr.version = 2u;
+    CmdMsg.hdr.seq = Head->AvAudioSeq++;
+    CmdMsg.sub.length = NTASI_EPIC_CMD_SIZE;
+    CmdMsg.sub.version = 4u;
+    CmdMsg.sub.category = NTASI_EPIC_CAT_COMMAND;
+    CmdMsg.sub.type = ASI_DCPDPTX_EPIC_SUBTYPE_STD_SERVICE;
+    CmdMsg.cmd.rxbuf = Head->AvAudioRxBuf.Iova;
+    CmdMsg.cmd.txbuf = Head->AvAudioTxBuf.Iova;
+    CmdMsg.cmd.rxlen = (uint32_t)BufLen;
+    CmdMsg.cmd.txlen = (uint32_t)BufLen;
+
+    if (asi_dcp_afk_transport_tx(
+            &Head->AuxAfk[AuxIdx].Afk, Head->AvAudioChannel, NTASI_EPIC_TYPE_COMMAND,
+            &CmdMsg, sizeof(CmdMsg)) != NTASI_AFK_OK) {
+        return STATUS_IO_DEVICE_ERROR;
+    }
+
+    {
+        ULONGLONG DeadlineMs = DispExtNowMs() + 2000ULL;
+        for (Polls = 0u; !Head->AvAudioReplyReceived; Polls++) {
+            DispExtPumpOnce(Head);
+            DispExtDrainAllRx(Head);
+            if (Head->AvAudioReplyReceived || InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
+                break;
+            }
+            if (Polls < 200u) {
+                KeStallExecutionProcessor(10u);
+            } else if (DispExtNowMs() >= DeadlineMs) {
+                break;
+            } else {
+                DispExtSleepMs(1u);
+            }
+        }
+    }
+
+    if (!Head->AvAudioReplyReceived) {
+        return STATUS_IO_TIMEOUT;
+    }
+    if (Head->AvAudioReplyRetcode != 0u) {
+        Head->AvAudioLastError = (int32_t)Head->AvAudioReplyRetcode;
+        return STATUS_UNSUCCESSFUL;
+    }
+    KeMemoryBarrier();
+    if (asi_dcpdptx_svc_call_parse(Head->AvAudioRxBuf.CpuVa, BufLen, Group, Cmd, &ReplyDataLen) != ASI_DCPDPTX_OK) {
+        return STATUS_DATA_ERROR;
+    }
+    if (OutData != NULL && OutLen > 0u) {
+        size_t CopyLen = (ReplyDataLen < OutLen) ? (size_t)ReplyDataLen : OutLen;
+        RtlZeroMemory(OutData, OutLen);
+        RtlCopyMemory(OutData, Head->AvAudioRxBuf.CpuVa + ASI_DCPDPTX_SVC_CALL_HDR_SIZE, CopyLen);
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID DispExtAvStopLinkLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDISPEXT_HEAD Head)
+{
+    const struct asi_dcp_av_audio_cmds *Cmds = DispExtAvGetCmds(Head);
+    if (Head->AvAudioLinkStarted) {
+        if (Head->AvAudioAnnounced) {
+            (VOID)DispExtAvSvcCallLocked(Ctx, Head, 0u, Cmds->stop_link, NULL, 0u, 64u, NULL, 0u, 64u);
+            (VOID)DispExtAvSvcCallLocked(Ctx, Head, 0u, Cmds->unprepare, NULL, 0u, 64u, NULL, 0u, 64u);
+        }
+        Head->AvAudioLinkStarted = FALSE;
+    }
+}
+
+static VOID DispExtAvCloseLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDISPEXT_HEAD Head)
+{
+    const struct asi_dcp_av_audio_cmds *Cmds = DispExtAvGetCmds(Head);
+    DispExtAvStopLinkLocked(Ctx, Head);
+    if (Head->AvAudioOpen) {
+        if (Head->AvAudioAnnounced) {
+            Head->AvAudioClosing = TRUE;
+            (VOID)DispExtAvSvcCallLocked(Ctx, Head, 0u, Cmds->close, NULL, 0u, 16u, NULL, 0u, 16u);
+            Head->AvAudioClosing = FALSE;
+        }
+        Head->AvAudioOpen = FALSE;
+    }
+}
+
+static VOID DispExtAvOpenAndReadElementsLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDISPEXT_HEAD Head)
+{
+    uint32_t AuxIdx = DispExtAvFindAuxIdx(Head);
+    const struct asi_dcp_av_audio_cmds *Cmds;
+    uint8_t *ElemBuf = NULL;
+    uint8_t ObjHdr[ASI_DCP_AV_OSOBJ_HDR_SIZE];
+    uint64_t UsedBytes;
+    size_t ParsedCount = 0u;
+    NTSTATUS St;
+
+    if (AuxIdx >= Head->AuxAfkCount || Head->AvAudioWireV2) {
+        Head->AvAudioLastError = -1;
+        return;
+    }
+
+    {
+        ULONGLONG EndMs = DispExtNowMs() + 200ULL;
+        while (!Head->AvAudioAnnounced && DispExtNowMs() < EndMs) {
+            DispExtPumpOnce(Head);
+            DispExtDrainAllRx(Head);
+            if (!Head->AvAudioAnnounced) {
+                DispExtSleepMs(1u);
+            }
+        }
+    }
+    if (!Head->AvAudioAnnounced) {
+        Head->AvAudioLastError = -2;
+        return;
+    }
+
+    if (!Head->AvAudioOpen) {
+        Head->AvAudioCmdVer = 135u;
+        St = DispExtAvSvcCallLocked(Ctx, Head, 0u, asi_dcp_av_audio_cmds_v13_5.open,
+                                    NULL, 0u, 32u, NULL, 0u, 32u);
+        if (!NT_SUCCESS(St)) {
+            Head->AvAudioCmdVer = 123u;
+            St = DispExtAvSvcCallLocked(Ctx, Head, 0u, asi_dcp_av_audio_cmds_v12_3.open,
+                                        NULL, 0u, 32u, NULL, 0u, 32u);
+        }
+        if (!NT_SUCCESS(St)) {
+            Head->AvAudioLastError = (int32_t)St;
+            return;
+        }
+        Head->AvAudioOpen = TRUE;
+    }
+
+    Cmds = DispExtAvGetCmds(Head);
+    ElemBuf = (uint8_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, ASI_DCP_AV_OSOBJ_HDR_SIZE + DISPEXT_AV_ELEMENTS_MAX, DISPEXT_TAG);
+    if (ElemBuf == NULL) {
+        Head->AvAudioLastError = (int32_t)STATUS_INSUFFICIENT_RESOURCES;
+        return;
+    }
+
+    asi_dcp_av_osobj_pack_hdr(ObjHdr, DISPEXT_AV_ELEMENTS_MAX);
+    St = DispExtAvSvcCallLocked(
+        Ctx, Head, 1u, Cmds->get_elements,
+        ObjHdr, sizeof(ObjHdr), DISPEXT_AV_ELEMENTS_MAX,
+        ElemBuf, ASI_DCP_AV_OSOBJ_HDR_SIZE + DISPEXT_AV_ELEMENTS_MAX, 0u);
+    if (!NT_SUCCESS(St)) {
+        Head->AvAudioLastError = (int32_t)St;
+        ExFreePoolWithTag(ElemBuf, DISPEXT_TAG);
+        return;
+    }
+
+    UsedBytes = asi_dcp_av_osobj_used_size(ElemBuf);
+    if (UsedBytes == 0u || UsedBytes > DISPEXT_AV_ELEMENTS_MAX) {
+        UsedBytes = DISPEXT_AV_ELEMENTS_MAX;
+    }
+    Head->AvAudioElementsBytes = (uint32_t)UsedBytes;
+    if (asi_dcp_av_parse_elements(
+            ElemBuf + ASI_DCP_AV_OSOBJ_HDR_SIZE, (size_t)UsedBytes,
+            Head->AvAudioModes, APPLE_DISPEXT_MAX_AUDIO_MODES, &ParsedCount) == ASI_DCP_AV_OK) {
+        Head->AvAudioModeCount = (uint32_t)ParsedCount;
+        Head->AvAudioLastError = 0;
+    } else {
+        Head->AvAudioModeCount = 0u;
+        Head->AvAudioLastError = -3;
+    }
+    ExFreePoolWithTag(ElemBuf, DISPEXT_TAG);
+}
+
+static VOID DispExtAvFillInfoLocked(
+    _In_ const DISPEXT_CONTEXT *Ctx,
+    _In_opt_ const DISPEXT_HEAD *Head,
+    _Out_ APPLE_DISPEXT_AUDIO_INFO *Info)
+{
+    uint32_t i;
+    UNREFERENCED_PARAMETER(Ctx);
+    RtlZeroMemory(Info, sizeof(*Info));
+    if (Head == NULL) {
+        return;
+    }
+    Info->Announced = Head->AvAudioAnnounced ? 1u : 0u;
+    Info->Open = Head->AvAudioOpen ? 1u : 0u;
+    Info->LinkStarted = Head->AvAudioLinkStarted ? 1u : 0u;
+    Info->SlotIndex = Head->SlotIndex;
+    Info->PortIndex = Head->PortIndex;
+    Info->ConnectionCookie = Head->AvAudioConnectionCookie;
+    Info->AvChannel = Head->AvAudioChannel;
+    Info->CmdSetVersion = Head->AvAudioCmdVer;
+    Info->ModeCount = (Head->AvAudioModeCount <= APPLE_DISPEXT_MAX_AUDIO_MODES)
+                          ? Head->AvAudioModeCount
+                          : APPLE_DISPEXT_MAX_AUDIO_MODES;
+    Info->ElementsBytes = Head->AvAudioElementsBytes;
+    Info->LastError = Head->AvAudioLastError;
+    Info->AuxRxCount = Head->AvAudioRxCount;
+    RtlCopyMemory(Info->ServiceName, Head->AvAudioServiceName, sizeof(Info->ServiceName));
+    RtlCopyMemory(Info->ProviderClass, Head->AvAudioProviderClass, sizeof(Info->ProviderClass));
+    for (i = 0u; i < Info->ModeCount; i++) {
+        Info->Modes[i].SampleRate = Head->AvAudioModes[i].sample_rate;
+        Info->Modes[i].SampleBits = Head->AvAudioModes[i].sample_bits;
+        Info->Modes[i].Channels = Head->AvAudioModes[i].channels;
+        Info->Modes[i].Reserved = 0u;
+        RtlCopyMemory(Info->Modes[i].Cookie, Head->AvAudioModes[i].cookie,
+                      APPLE_DISPEXT_AUDIO_COOKIE_SIZE);
     }
 }
 
@@ -5257,6 +5623,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     if (Ctx->EdidLength == 0u && !Head->IbootWireV2) {
         DispExtReadRealEdid(Ctx, Head);
     }
+    DispExtAvOpenAndReadElementsLocked(Ctx, Head);
 
     Ctx->Status.LastStep = STEP_STREAMING;
     Head->State = APPLE_DISPEXT_STATE_STREAMING;
@@ -5331,6 +5698,8 @@ static VOID DispExtRecoverCrashedHeadLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout
     DispExtFreeOolBufLocked(Head, &Head->DptxRxBuf);
     DispExtFreeOolBufLocked(Head, &Head->DpavTxBuf);
     DispExtFreeOolBufLocked(Head, &Head->DpavRxBuf);
+    DispExtFreeOolBufLocked(Head, &Head->AvAudioTxBuf);
+    DispExtFreeOolBufLocked(Head, &Head->AvAudioRxBuf);
     DispExtFreeOolBufLocked(Head, &Head->DcpepShmem);
     if (Head->IomfbMappings != NULL) {
         for (i = 0u; i < DISPEXT_IOMFB_MAPPING_CAPACITY; i++) {
@@ -5400,6 +5769,24 @@ static VOID DispExtRecoverCrashedHeadLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout
     Head->DpavReplyReceived = FALSE;
     Head->DpavReplyRetcode = 0u;
     Head->DpavReplyLen = 0u;
+    Head->AvAudioAnnounced = FALSE;
+    Head->AvAudioWireV2 = FALSE;
+    Head->AvAudioOpen = FALSE;
+    Head->AvAudioLinkStarted = FALSE;
+    Head->AvAudioClosing = FALSE;
+    Head->AvAudioChannel = 0u;
+    Head->AvAudioSeq = 0u;
+    Head->AvAudioCmdVer = 0u;
+    Head->AvAudioModeCount = 0u;
+    Head->AvAudioElementsBytes = 0u;
+    Head->AvAudioLastError = 0;
+    Head->AvAudioRxCount = 0u;
+    Head->AvAudioReplyReceived = FALSE;
+    Head->AvAudioReplyRetcode = 0u;
+    Head->AvAudioReplyLen = 0u;
+    RtlZeroMemory(Head->AvAudioServiceName, sizeof(Head->AvAudioServiceName));
+    RtlZeroMemory(Head->AvAudioProviderClass, sizeof(Head->AvAudioProviderClass));
+    RtlZeroMemory(Head->AvAudioModes, sizeof(Head->AvAudioModes));
     Head->FastPollMode = FALSE;
     Head->EmptyPollCount = 0u;
     Head->IbootDeadlineUs = 0ULL;
@@ -5439,6 +5826,9 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_opt_ PDISPE
         Head->State == APPLE_DISPEXT_STATE_ERROR) {
         return;
     }
+
+    /* Close AV audio service cleanly before dropping HPD */
+    DispExtAvCloseLocked(Ctx, Head);
 
     /* Power down iBoot display pipeline cleanly before dropping HPD */
     if (Head->IbootWireV2 || Head->Iboot.service_ready) {
@@ -6373,6 +6763,156 @@ static VOID DispExtEvtIoDeviceControl(
         break;
     }
 
+    case IOCTL_APPLE_DISPEXT_GET_AUDIO_INFO: {
+        APPLE_DISPEXT_AUDIO_INFO *OutInfo = NULL;
+        if (OutputBufferLength < sizeof(APPLE_DISPEXT_AUDIO_INFO)) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(APPLE_DISPEXT_AUDIO_INFO), (PVOID *)&OutInfo, NULL);
+        if (!NT_SUCCESS(Status)) break;
+        {
+            LARGE_INTEGER LockTmo;
+            LockTmo.QuadPart = -(2000LL * 10000LL);
+            if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+                Status = STATUS_DEVICE_BUSY;
+                break;
+            }
+        }
+        DispExtAvFillInfoLocked(Ctx, Ctx->ActiveHead, OutInfo);
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        BytesReturned = sizeof(APPLE_DISPEXT_AUDIO_INFO);
+        break;
+    }
+
+    case IOCTL_APPLE_DISPEXT_AUDIO_PROBE: {
+        APPLE_DISPEXT_AUDIO_INFO *OutInfo = NULL;
+        if (OutputBufferLength < sizeof(APPLE_DISPEXT_AUDIO_INFO)) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(APPLE_DISPEXT_AUDIO_INFO), (PVOID *)&OutInfo, NULL);
+        if (!NT_SUCCESS(Status)) break;
+        {
+            LARGE_INTEGER LockTmo;
+            LockTmo.QuadPart = -(5000LL * 10000LL);
+            if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+                Status = STATUS_DEVICE_BUSY;
+                break;
+            }
+        }
+        if (Ctx->ActiveHead != NULL) {
+            DispExtAvOpenAndReadElementsLocked(Ctx, Ctx->ActiveHead);
+        }
+        DispExtAvFillInfoLocked(Ctx, Ctx->ActiveHead, OutInfo);
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        BytesReturned = sizeof(APPLE_DISPEXT_AUDIO_INFO);
+        break;
+    }
+
+    case IOCTL_APPLE_DISPEXT_AUDIO_START: {
+        APPLE_DISPEXT_AUDIO_START_REQ *InReq = NULL;
+        APPLE_DISPEXT_AUDIO_START_REQ ReqCopy;
+        APPLE_DISPEXT_AUDIO_START_RESP *OutResp = NULL;
+        struct asi_dcp_av_audio_mode Sel;
+        PDISPEXT_HEAD Head;
+        const struct asi_dcp_av_audio_cmds *Cmds;
+
+        if (InputBufferLength < sizeof(APPLE_DISPEXT_AUDIO_START_REQ) ||
+            OutputBufferLength < sizeof(APPLE_DISPEXT_AUDIO_START_RESP)) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        Status = WdfRequestRetrieveInputBuffer(Request, sizeof(APPLE_DISPEXT_AUDIO_START_REQ), (PVOID *)&InReq, NULL);
+        if (!NT_SUCCESS(Status)) break;
+        ReqCopy = *InReq;
+        Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(APPLE_DISPEXT_AUDIO_START_RESP), (PVOID *)&OutResp, NULL);
+        if (!NT_SUCCESS(Status)) break;
+        RtlZeroMemory(OutResp, sizeof(*OutResp));
+        {
+            LARGE_INTEGER LockTmo;
+            LockTmo.QuadPart = -(5000LL * 10000LL);
+            if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+                Status = STATUS_DEVICE_BUSY;
+                break;
+            }
+        }
+        Head = Ctx->ActiveHead;
+        if (Head == NULL || !Head->AvAudioAnnounced) {
+            KeReleaseMutex(&Ctx->Lock, FALSE);
+            OutResp->LastError = -10;
+            Status = STATUS_DEVICE_NOT_CONNECTED;
+            BytesReturned = sizeof(*OutResp);
+            break;
+        }
+        if (!Head->AvAudioOpen || Head->AvAudioModeCount == 0u) {
+            DispExtAvOpenAndReadElementsLocked(Ctx, Head);
+        }
+        if (!Head->AvAudioOpen || Head->AvAudioModeCount == 0u) {
+            OutResp->LastError = Head->AvAudioLastError;
+            KeReleaseMutex(&Ctx->Lock, FALSE);
+            Status = STATUS_DEVICE_NOT_READY;
+            BytesReturned = sizeof(*OutResp);
+            break;
+        }
+        if (asi_dcp_av_select_mode(
+                Head->AvAudioModes, Head->AvAudioModeCount,
+                ReqCopy.SampleRate, ReqCopy.SampleBits, ReqCopy.Channels, &Sel) != ASI_DCP_AV_OK) {
+            OutResp->LastError = ASI_DCP_AV_ERR_NOT_FOUND;
+            KeReleaseMutex(&Ctx->Lock, FALSE);
+            Status = STATUS_NOT_SUPPORTED;
+            BytesReturned = sizeof(*OutResp);
+            break;
+        }
+        DispExtAvStopLinkLocked(Ctx, Head);
+        Cmds = DispExtAvGetCmds(Head);
+        Status = DispExtAvSvcCallLocked(
+            Ctx, Head, 0u, Cmds->prepare,
+            Sel.cookie, ASI_DCP_AV_COOKIE_SIZE, 64u - ASI_DCP_AV_COOKIE_SIZE,
+            NULL, 0u, 64u);
+        if (NT_SUCCESS(Status)) {
+            Status = DispExtAvSvcCallLocked(
+                Ctx, Head, 0u, Cmds->start_link,
+                Sel.cookie, ASI_DCP_AV_COOKIE_SIZE, 64u - ASI_DCP_AV_COOKIE_SIZE,
+                NULL, 0u, 64u);
+            if (NT_SUCCESS(Status)) {
+                Head->AvAudioLinkStarted = TRUE;
+                Head->AvAudioLastError = 0;
+            } else {
+                (VOID)DispExtAvSvcCallLocked(Ctx, Head, 0u, Cmds->unprepare, NULL, 0u, 64u, NULL, 0u, 64u);
+                Head->AvAudioLastError = (int32_t)Status;
+            }
+        } else {
+            Head->AvAudioLastError = (int32_t)Status;
+        }
+        OutResp->SlotIndex = Head->SlotIndex;
+        OutResp->ConnectionCookie = Head->AvAudioConnectionCookie;
+        OutResp->MatchedRate = Sel.sample_rate;
+        OutResp->MatchedBits = Sel.sample_bits;
+        OutResp->MatchedChannels = Sel.channels;
+        OutResp->LastError = Head->AvAudioLastError;
+        RtlCopyMemory(OutResp->Cookie, Sel.cookie, APPLE_DISPEXT_AUDIO_COOKIE_SIZE);
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        BytesReturned = sizeof(*OutResp);
+        break;
+    }
+
+    case IOCTL_APPLE_DISPEXT_AUDIO_STOP: {
+        {
+            LARGE_INTEGER LockTmo;
+            LockTmo.QuadPart = -(5000LL * 10000LL);
+            if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+                Status = STATUS_DEVICE_BUSY;
+                break;
+            }
+        }
+        if (Ctx->ActiveHead != NULL) {
+            DispExtAvStopLinkLocked(Ctx, Ctx->ActiveHead);
+        }
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        break;
+    }
+
     default:
         Status = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -6728,6 +7268,18 @@ static VOID DispExtResetColdHeadLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDI
     Head->DpavRxBuf.Mapped = FALSE;
     Head->DpavRxBuf.Iova = 0u;
     Head->DpavRxBuf.MappedLength = 0u;
+    Head->AvAudioAnnounced = FALSE;
+    Head->AvAudioOpen = FALSE;
+    Head->AvAudioLinkStarted = FALSE;
+    Head->AvAudioClosing = FALSE;
+    Head->AvAudioModeCount = 0u;
+    Head->AvAudioElementsBytes = 0u;
+    Head->AvAudioTxBuf.Mapped = FALSE;
+    Head->AvAudioTxBuf.Iova = 0u;
+    Head->AvAudioTxBuf.MappedLength = 0u;
+    Head->AvAudioRxBuf.Mapped = FALSE;
+    Head->AvAudioRxBuf.Iova = 0u;
+    Head->AvAudioRxBuf.MappedLength = 0u;
 
     if (Head->IomfbMappings != NULL) {
         for (i = 0u; i < DISPEXT_IOMFB_MAPPING_CAPACITY; i++) {

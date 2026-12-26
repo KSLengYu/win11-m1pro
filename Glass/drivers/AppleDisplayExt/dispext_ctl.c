@@ -745,6 +745,72 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "iomfb") == 0) {
         return DoIomfb();
     }
+    if (strcmp(argv[1], "audio") == 0) {
+        HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        static APPLE_DISPEXT_AUDIO_INFO info;
+        DWORD br = 0;
+        uint32_t i;
+        if (h == INVALID_HANDLE_VALUE) {
+            printf("ERR: open failed (%lu)\n", GetLastError());
+            return 1;
+        }
+        if (argc >= 3 && strcmp(argv[2], "probe") == 0) {
+            if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_AUDIO_PROBE, NULL, 0, &info, sizeof(info), &br, NULL)) {
+                printf("ERR: AUDIO_PROBE failed (%lu)\n", GetLastError());
+                CloseHandle(h);
+                return 1;
+            }
+        } else if (argc >= 3 && strcmp(argv[2], "start") == 0) {
+            APPLE_DISPEXT_AUDIO_START_REQ req;
+            APPLE_DISPEXT_AUDIO_START_RESP resp;
+            req.SampleRate = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 48000u;
+            req.SampleBits = (argc >= 5) ? (uint32_t)atoi(argv[4]) : 16u;
+            req.Channels   = (argc >= 6) ? (uint32_t)atoi(argv[5]) : 2u;
+            req.Flags      = 0u;
+            memset(&resp, 0, sizeof(resp));
+            if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_AUDIO_START, &req, sizeof(req), &resp, sizeof(resp), &br, NULL)) {
+                printf("ERR: AUDIO_START failed (%lu) lastErr=%d\n", GetLastError(), (int)resp.LastError);
+                CloseHandle(h);
+                return 1;
+            }
+            printf("OK: AUDIO_START slot=%u cookie=%u matched=%uHz/%ub/%uch lastErr=%d\n",
+                   resp.SlotIndex, resp.ConnectionCookie, resp.MatchedRate,
+                   resp.MatchedBits, resp.MatchedChannels, (int)resp.LastError);
+            CloseHandle(h);
+            return 0;
+        } else if (argc >= 3 && strcmp(argv[2], "stop") == 0) {
+            if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_AUDIO_STOP, NULL, 0, NULL, 0, &br, NULL)) {
+                printf("ERR: AUDIO_STOP failed (%lu)\n", GetLastError());
+                CloseHandle(h);
+                return 1;
+            }
+            printf("OK: AUDIO_STOP\n");
+            CloseHandle(h);
+            return 0;
+        } else if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_AUDIO_INFO, NULL, 0, &info, sizeof(info), &br, NULL)) {
+            printf("ERR: GET_AUDIO_INFO failed (%lu)\n", GetLastError());
+            CloseHandle(h);
+            return 1;
+        }
+        printf("Audio: Announced=%u Open=%u LinkStarted=%u Slot=%u Port=%u Cookie=%u Ch=%u CmdVer=%u\n",
+               info.Announced, info.Open, info.LinkStarted, info.SlotIndex,
+               info.PortIndex, info.ConnectionCookie, info.AvChannel, info.CmdSetVersion);
+        printf("  Service='%s' Class='%s' ElementsBytes=%u ModeCount=%u AuxRx=%u LastError=%d\n",
+               info.ServiceName, info.ProviderClass, info.ElementsBytes,
+               info.ModeCount, info.AuxRxCount, (int)info.LastError);
+        for (i = 0u; i < info.ModeCount && i < APPLE_DISPEXT_MAX_AUDIO_MODES; i++) {
+            uint32_t j;
+            printf("  [%2u] %u Hz %u-bit %u-ch cookie=",
+                   i, info.Modes[i].SampleRate, info.Modes[i].SampleBits, info.Modes[i].Channels);
+            for (j = 0u; j < APPLE_DISPEXT_AUDIO_COOKIE_SIZE; j++) {
+                printf("%02X", info.Modes[i].Cookie[j]);
+            }
+            printf("\n");
+        }
+        CloseHandle(h);
+        return 0;
+    }
     if (strcmp(argv[1], "hdr") == 0) {
         int m = -1;
         if (argc >= 3) {
@@ -764,7 +830,7 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "install-root") == 0 && argc >= 4) {
         return DoInstallRoot(argv[2], argv[3]);
     }
-    printf("Usage: dispext_ctl.exe [status | iomfb | hdr [on|off] | perf | crashlog | trace | stress [n] [ms] | edid | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
+    printf("Usage: dispext_ctl.exe [status | iomfb | audio [probe|start [rate] [bits] [ch]|stop] | hdr [on|off] | perf | crashlog | trace | stress [n] [ms] | edid | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
     return 1;
 }
 

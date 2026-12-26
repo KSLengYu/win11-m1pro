@@ -309,6 +309,64 @@ static int DoTrace(void)
     return 0;
 }
 
+static int DoIomfb(void)
+{
+    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("ERR: CreateFile(%s) failed: %lu\n", APPLE_DISPEXT_WIN32_DEVICE_NAME, GetLastError());
+        return 1;
+    }
+    APPLE_DISPEXT_IOMFB_INFO info;
+    DWORD br = 0;
+    memset(&info, 0, sizeof(info));
+    if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_IOMFB, NULL, 0, &info, sizeof(info), &br, NULL)) {
+        printf("ERR: IOCTL_GET_IOMFB failed: %lu\n", GetLastError());
+        CloseHandle(h);
+        return 1;
+    }
+    CloseHandle(h);
+    const char *pathName =
+        (info.ActiveSwapPath == APPLE_DISPEXT_SWAP_PATH_IOMFB) ? "iomfb-ep37-d589" :
+        (info.ActiveSwapPath == APPLE_DISPEXT_SWAP_PATH_IBOOT) ? "iboot-swap" :
+        "direct-scanout";
+    printf("IOMFB: Supported=%u DcpepReady=%u OpenComplete=%u SwapActive=%u BringUpFailed=%u ActiveSwapPath=%u (%s)\n",
+           info.Supported, info.DcpepReady, info.OpenComplete, info.SwapActive, info.BringUpFailed,
+           info.ActiveSwapPath, pathName);
+    printf("  OpenStep=%u Boot1Step=%u InitRc=%d OpenRc=%d Boot1Status=%d OpenElapsedMs=%u\n",
+           info.OpenStep, info.Boot1Step, info.InitRc, info.OpenRc, info.Boot1Status, info.OpenElapsedMs);
+    printf("  CallbacksSeen=%u Unknown=%u LastUnknownCb=%u PiodmaReq=%u Rejects=%u SharedRoot=%u PiodmaReady=%u\n",
+           info.CallbacksSeen, info.CallbacksUnknown, info.LastUnknownCb,
+           info.PiodmaRequests, info.PiodmaRejects, info.PiodmaSharedRoot, info.PiodmaReady);
+    printf("  MemdescAllocs=%u DisabledAfterCrash=%u DcpDartErr=0x%08X DispDartErr=0x%08X\n",
+           info.MemdescAllocs, info.IomfbDisabledAfterCrash, info.DcpDartErr, info.DispDartErr);
+    if (info.LastCbCount > 0u) {
+        uint32_t n = (info.LastCbCount < 8u) ? info.LastCbCount : 8u;
+        uint32_t start = (info.LastCbCount > 8u) ? (info.LastCbCount % 8u) : 0u;
+        printf("  LastCbTags(%u):", info.LastCbCount);
+        for (uint32_t i = 0u; i < n; i++) {
+            uint32_t packed = info.LastCbTags[(start + i) % 8u];
+            char t[5];
+            t[0] = (char)((packed) & 0xFFu);
+            t[1] = (char)((packed >> 8) & 0xFFu);
+            t[2] = (char)((packed >> 16) & 0xFFu);
+            t[3] = (char)((packed >> 24) & 0xFFu);
+            for (int j = 0; j < 4; j++) {
+                if ((unsigned char)t[j] < 0x20u || (unsigned char)t[j] > 0x7Eu) t[j] = '?';
+            }
+            t[4] = '\0';
+            printf(" %s", t);
+        }
+        printf("\n");
+    }
+    printf("  Probe: A407Rc=%d A408Rc=%d A408Ret=0x%08X D589Seen=%u\n",
+           info.ProbeA407Rc, info.ProbeA408Rc, info.ProbeA408Ret, info.ProbeD589Seen);
+    printf("  Swaps: D589Count=%u D592Count=%u D589InLen=%u LastSwapId=%u ConsecFail=%u FallbackCount=%u\n",
+           info.D589Count, info.D592Count, info.D589InLen, info.LastSwapId,
+           info.ConsecSwapFailures, info.FallbackCount);
+    return 0;
+}
+
 static int DoStress(uint32_t frames, uint32_t delayMs)
 {
     HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
@@ -646,6 +704,9 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "trace") == 0) {
         return DoTrace();
     }
+    if (strcmp(argv[1], "iomfb") == 0) {
+        return DoIomfb();
+    }
     if (strcmp(argv[1], "stress") == 0) {
         uint32_t frames = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 2000u;
         uint32_t delayMs = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 0u;
@@ -657,7 +718,7 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "install-root") == 0 && argc >= 4) {
         return DoInstallRoot(argv[2], argv[3]);
     }
-    printf("Usage: dispext_ctl.exe [status | perf | crashlog | trace | stress [n] [ms] | edid | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
+    printf("Usage: dispext_ctl.exe [status | iomfb | perf | crashlog | trace | stress [n] [ms] | edid | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
     return 1;
 }
 

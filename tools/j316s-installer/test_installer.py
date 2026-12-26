@@ -118,7 +118,7 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertEqual(self.manifest["expected_versions"]["AppleIsp"], "0.3.22.0")
         self.assertEqual(self.manifest["expected_versions"]["AppleAne"], "0.2.10.0")
         self.assertEqual(self.manifest["expected_versions"]["AppleNvram"], "0.2.0.0")
-        self.assertEqual(self.manifest["expected_versions"]["AppleDisplayExt"], "0.1.36.0")
+        self.assertEqual(self.manifest["expected_versions"]["AppleDisplayExt"], "0.1.38.0")
         self.assertEqual(self.manifest["expected_versions"]["AppleDisplayExtIdd"], "0.1.27.0")
         self.assertIn("aurora-auto-light.exe", self.manifest["optional_tools"])
         self.assertIn("AuroraVideoEncMft.dll", self.manifest["optional_tools"])

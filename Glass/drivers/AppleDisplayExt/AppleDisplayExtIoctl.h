@@ -212,3 +212,48 @@ typedef struct _APPLE_DISPEXT_DPTX_TRACE {
 
 #define IOCTL_APPLE_DISPEXT_GET_DPTX_TRACE \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80C, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define APPLE_DISPEXT_SWAP_PATH_DIRECT    0u
+#define APPLE_DISPEXT_SWAP_PATH_IBOOT     1u
+#define APPLE_DISPEXT_SWAP_PATH_IOMFB     2u
+
+typedef struct _APPLE_DISPEXT_IOMFB_INFO {
+    uint32_t Supported;
+    uint32_t DcpepReady;
+    uint32_t OpenComplete;
+    uint32_t SwapActive;
+    uint32_t BringUpFailed;
+    uint32_t OpenStep;
+    uint32_t Boot1Step;
+    int32_t  InitRc;
+    int32_t  OpenRc;
+    int32_t  Boot1Status;
+    uint32_t OpenElapsedMs;
+    uint32_t CallbacksSeen;
+    uint32_t CallbacksUnknown;
+    uint32_t LastUnknownCb;
+    uint32_t PiodmaRequests;
+    uint32_t PiodmaRejects;
+    int32_t  ProbeA407Rc;
+    int32_t  ProbeA408Rc;
+    uint32_t ProbeA408Ret;
+    uint32_t ProbeD589Seen;
+    uint32_t D589Count;
+    uint32_t D592Count;
+    uint32_t D589InLen;
+    uint32_t LastSwapId;
+    uint32_t PiodmaSharedRoot;
+    uint32_t ConsecSwapFailures;
+    uint32_t FallbackCount;
+    uint32_t ActiveSwapPath;
+    uint32_t PiodmaReady;
+    uint32_t MemdescAllocs;
+    uint32_t IomfbDisabledAfterCrash;
+    uint32_t DcpDartErr;
+    uint32_t DispDartErr;
+    uint32_t LastCbCount;
+    uint32_t LastCbTags[8];
+} APPLE_DISPEXT_IOMFB_INFO;
+
+#define IOCTL_APPLE_DISPEXT_GET_IOMFB \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80D, METHOD_BUFFERED, FILE_ANY_ACCESS)

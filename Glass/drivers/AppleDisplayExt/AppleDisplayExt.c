@@ -34,6 +34,9 @@
 #include "../AppleDcp/AppleDcpIbootCore.h"
 #include "../AppleDcp/AppleDcpIbootRuntimeCore.h"
 #include "../AppleDcp/AppleDcpDptxCore.h"
+#include "../AppleDcp/AppleDcpDcpepCore.h"
+#include "../AppleDcp/AppleDcpDcpepRuntimeCore.h"
+#include "../AppleDcp/AppleDcpIomfbCore.h"
 
 #define DISPEXT_TAG 'txED'
 
@@ -88,6 +91,30 @@
 
 #define DISPEXT_ADT_MAX_SLOTS       4u
 #define DISPEXT_ADT_MAX_RANGES      16u
+
+#define DISPEXT_IOMFB_MAPPING_CAPACITY \
+    (ASI_DCP_IOMFB_MAX_MEMDESC + ASI_DCP_IOMFB_MAX_DISP_REGISTERS)
+#define DISPEXT_IOMFB_OPEN_QUIET_POLLS   200000u
+#define DISPEXT_IOMFB_OPEN_DEADLINE_US   (2500ULL * 1000ULL)
+#define DISPEXT_IOMFB_SETTLE_BUDGET_US   (500ULL * 1000ULL)
+#define DISPEXT_IOMFB_SETTLE_QUIET_POLLS 10u
+#define DISPEXT_IOMFB_SWAP_DEADLINE_US   (100ULL * 1000ULL)
+#define DISPEXT_IOMFB_PROBE_DEADLINE_US  (250ULL * 1000ULL)
+#define DISPEXT_IOMFB_PMGR_DCP_PA        UINT64_C(0x28E3D0000)
+#define DISPEXT_IOMFB_PMGR_DCP_SIZE      0x4000u
+#define DISPEXT_IOMFB_DART_SID_PIODMA    4u
+#define DISPEXT_IOMFB_SURFACE_SLOT       1u
+
+typedef struct _DISPEXT_IOMFB_MAPPING {
+    BOOLEAN  Used;
+    BOOLEAN  IsAllocation;
+    BOOLEAN  PiodmaMapped;
+    uint8_t  *CpuVa;
+    uint64_t *PhysPages;
+    size_t   PageCount;
+    uint64_t Iova;
+    uint64_t MappedLength;
+} DISPEXT_IOMFB_MAPPING;
 
 /* Bringup step markers for telemetry */
 #define STEP_NONE                   0u
@@ -199,6 +226,42 @@ typedef struct _DISPEXT_HEAD {
     /* DART platforms */
     APPLE_DISPLAY_DART_PLATFORM DcpDart;
     APPLE_DISPLAY_DART_PLATFORM DispDart;
+    APPLE_DISPLAY_DART_PLATFORM PiodmaDart;
+    BOOLEAN  PiodmaSharedRoot;
+    BOOLEAN  PiodmaReady;
+
+    /* EP 0x37 DCPEP / IOMFB V13.5 runtime state */
+    DISPEXT_DMA_BUF DcpepShmem;
+    struct asi_dcp_dcpep_runtime Dcpep;
+    struct asi_dcp_iomfb_client Iomfb;
+    DISPEXT_IOMFB_MAPPING *IomfbMappings;
+    uint8_t *IomfbA408InBuf;
+    BOOLEAN  DcpepReady;
+    BOOLEAN  IomfbClientActive;
+    BOOLEAN  IomfbOpen;
+    BOOLEAN  IomfbSwapActive;
+    BOOLEAN  IomfbBringUpFailed;
+    BOOLEAN  IomfbFirstSwapClearDone;
+    BOOLEAN  DcpepPumpSpin;
+    uint32_t IomfbPendingSwapId;
+    BOOLEAN  IomfbSwapDoneSeen;
+    BOOLEAN  IomfbSwapAbortSeen;
+    uint32_t IomfbSurfaceIdSeq;
+    int32_t  IomfbInitRc;
+    int32_t  IomfbOpenRc;
+    uint32_t IomfbOpenElapsedMs;
+    int32_t  IomfbProbeA407Rc;
+    int32_t  IomfbProbeA408Rc;
+    uint32_t IomfbProbeA408Ret;
+    BOOLEAN  IomfbProbeD589Seen;
+    uint32_t IomfbD589Count;
+    uint32_t IomfbD592Count;
+    uint32_t IomfbD589InLen;
+    uint32_t IomfbLastSwapId;
+    uint32_t IomfbConsecSwapFailures;
+    uint32_t IomfbFallbackCount;
+    uint32_t IomfbLastCbCount;
+    uint32_t IomfbLastCbTags[8];
 
     /* RTKit + AFK + iBoot runtimes */
     struct ntasi_asc_transport Asc;
@@ -348,6 +411,11 @@ typedef struct _DISPEXT_CONTEXT {
     uint32_t  ConsecCrashRecoveries;
     ULONGLONG StreamStartMs;
     ULONGLONG CrashRecoverAfterMs;
+    BOOLEAN   IomfbDisabledAfterCrash;
+    BOOLEAN   HasLastCrashIomfb;
+    uint32_t  LastCrashDcpDartErr;
+    uint32_t  LastCrashDispDartErr;
+    APPLE_DISPEXT_IOMFB_INFO LastCrashIomfb;
 
     /* DPTX AP-call trace ring (last 64 calls) */
     APPLE_DISPEXT_DPTX_TRACE DptxTrace;
@@ -911,11 +979,163 @@ static VOID DispExtExtractCrashSummary(
     }
 }
 
+static VOID DispExtFillIomfbInfoLocked(
+    _In_ const DISPEXT_CONTEXT *Ctx,
+    _In_opt_ const DISPEXT_HEAD *Head,
+    _Out_ APPLE_DISPEXT_IOMFB_INFO *OutInfo);
+
+static BOOLEAN DispExtWalkT6000DartRoot(
+    _In_ const uint64_t *RootVa,
+    _In_ uint64_t LowIova,
+    _Out_ uint64_t *OutPagePa)
+{
+    uint32_t L1Idx = (uint32_t)((LowIova >> 25) & 0x7FFu);
+    uint32_t L2Idx = (uint32_t)((LowIova >> 14) & 0x7FFu);
+    uint64_t L1Entry, L2Pa = 0ULL, L2Entry, PagePa = 0ULL;
+    PHYSICAL_ADDRESS Phys;
+    const uint64_t *L2Va;
+
+    if (RootVa == NULL || OutPagePa == NULL) {
+        return FALSE;
+    }
+    L1Entry = RootVa[L1Idx];
+    if (ntasi_dart_pte_decode(&ntasi_dart_params_t6000, L1Entry, &L2Pa) != NTASI_DART_OK ||
+        L2Pa == 0ULL || (L2Pa & (NTASI_DART_PAGE_SIZE - 1u)) != 0ULL ||
+        (L2Pa >> 42u) != 0ULL) {
+        return FALSE;
+    }
+    Phys.QuadPart = (LONGLONG)L2Pa;
+    L2Va = (const uint64_t *)MmMapIoSpaceEx(Phys, NTASI_DART_PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    if (L2Va == NULL) {
+        return FALSE;
+    }
+    KeMemoryBarrier();
+    L2Entry = L2Va[L2Idx];
+    MmUnmapIoSpace((PVOID)L2Va, NTASI_DART_PAGE_SIZE);
+    if (ntasi_dart_pte_decode(&ntasi_dart_params_t6000, L2Entry, &PagePa) != NTASI_DART_OK ||
+        PagePa == 0ULL || (PagePa & (NTASI_DART_PAGE_SIZE - 1u)) != 0ULL ||
+        (PagePa >> 42u) != 0ULL) {
+        return FALSE;
+    }
+    *OutPagePa = PagePa;
+    return TRUE;
+}
+
+static BOOLEAN DispExtTranslateT6000DartIova(
+    _In_ PDISPEXT_HEAD Head,
+    _In_ uint64_t Iova,
+    _Out_ uint64_t *OutPa)
+{
+    uint64_t LowIova = Iova & UINT64_C(0xFFFFFFFFF);
+    uint64_t PageOff = LowIova & (NTASI_DART_PAGE_SIZE - 1u);
+    uint64_t PagePa = 0ULL;
+    uint32_t TtbrIdx;
+
+    if (OutPa == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        Head == NULL || !Head->DcpDart.Attached || !Head->DcpDartIsT6000 ||
+        Head->DcpDart.RootVa == NULL) {
+        return FALSE;
+    }
+    if (DispExtWalkT6000DartRoot((const uint64_t *)Head->DcpDart.RootVa, LowIova, &PagePa)) {
+        *OutPa = PagePa + PageOff;
+        return TRUE;
+    }
+    TtbrIdx = (uint32_t)((Iova >> 36) & 3u);
+    if (TtbrIdx != 0u && Head->DcpDartBase != NULL &&
+        Head->DcpDartSize >= (0x200u + (SIZE_T)(Head->DcpDartSid + 1u) * 0x10u)) {
+        uint32_t Ttbr = READ_REGISTER_ULONG(
+            (volatile ULONG *)(Head->DcpDartBase + 0x200u +
+                               0x10u * Head->DcpDartSid + 4u * TtbrIdx));
+        if ((Ttbr & 0x80000000u) != 0u) {
+            uint64_t RootPa = (uint64_t)(Ttbr & 0x7FFFFFFFu) << 12u;
+            if (RootPa != 0ULL && (RootPa & (NTASI_DART_PAGE_SIZE - 1u)) == 0ULL &&
+                (RootPa >> 42u) == 0ULL) {
+                PHYSICAL_ADDRESS Phys;
+                const uint64_t *AltRoot;
+                BOOLEAN Found;
+                Phys.QuadPart = (LONGLONG)RootPa;
+                AltRoot = (const uint64_t *)MmMapIoSpaceEx(
+                    Phys, NTASI_DART_PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+                if (AltRoot != NULL) {
+                    Found = DispExtWalkT6000DartRoot(AltRoot, LowIova, &PagePa);
+                    MmUnmapIoSpace((PVOID)AltRoot, NTASI_DART_PAGE_SIZE);
+                    if (Found) {
+                        *OutPa = PagePa + PageOff;
+                        return TRUE;
+                    }
+                }
+            }
+        }
+    }
+    return FALSE;
+}
+
+static VOID DispExtFormatHexU32(_In_ uint32_t Val, _Out_writes_(8) char *Out)
+{
+    static const char Hex[] = "0123456789ABCDEF";
+    int i;
+    for (i = 0; i < 8; i++) {
+        Out[i] = Hex[(Val >> ((7 - i) * 4)) & 0xFu];
+    }
+}
+
+static VOID DispExtReadT6000DartErr(
+    _In_opt_ PUCHAR Base,
+    _In_ SIZE_T Size,
+    _In_ BOOLEAN IsT6000,
+    _Out_ uint32_t *OutErr,
+    _Out_ uint64_t *OutAddr)
+{
+    *OutErr = 0u;
+    *OutAddr = 0ULL;
+    if (Base == NULL || !IsT6000 || Size < 0x58u) {
+        return;
+    }
+    *OutErr = READ_REGISTER_ULONG((volatile ULONG *)(Base + 0x40u));
+    *OutAddr = (uint64_t)READ_REGISTER_ULONG((volatile ULONG *)(Base + 0x50u)) |
+               ((uint64_t)READ_REGISTER_ULONG((volatile ULONG *)(Base + 0x54u)) << 32);
+}
+
+static VOID DispExtAppendDartErrTag(
+    _Inout_updates_(256) char *Summary,
+    _In_ const char *Label,
+    _In_ uint32_t Err,
+    _In_ uint64_t Addr)
+{
+    size_t Pos = 0u;
+    char Buf[40];
+    size_t n = 0u;
+    size_t i;
+
+    if (Err == 0u) {
+        return;
+    }
+    while (Pos < 255u && Summary[Pos] != '\0') {
+        Pos++;
+    }
+    for (i = 0u; Label[i] != '\0' && n < sizeof(Buf); i++) {
+        Buf[n++] = Label[i];
+    }
+    if (n + 20u <= sizeof(Buf)) {
+        Buf[n++] = '=';
+        DispExtFormatHexU32(Err, Buf + n);
+        n += 8u;
+        Buf[n++] = '@';
+        DispExtFormatHexU32((uint32_t)(Addr >> 32), Buf + n);
+        n += 8u;
+        DispExtFormatHexU32((uint32_t)Addr, Buf + n);
+        n += 8u;
+    }
+    DispExtAppendCrashSummary(Summary, &Pos, (const uint8_t *)Buf, n);
+}
+
 static void DispExtRtkitCrashed(
     void *Opaque, const struct ntasi_rtkit_shared_buffer *Crashlog)
 {
     PDISPEXT_HEAD Head = (PDISPEXT_HEAD)Opaque;
     PDISPEXT_CONTEXT Ctx = (Head != NULL) ? Head->Ctx : NULL;
+    uint32_t DcpErr = 0u, DispErr = 0u;
+    uint64_t DcpErrAddr = 0ULL, DispErrAddr = 0ULL;
 
     Head->State = APPLE_DISPEXT_STATE_ERROR;
     if (Ctx != NULL) {
@@ -926,6 +1146,10 @@ static void DispExtRtkitCrashed(
         Ctx->CrashLog.LastCrashSize = (Crashlog != NULL) ? (uint32_t)Crashlog->size : 0u;
         Ctx->CrashLog.DataLength = 0u;
         Ctx->CrashLog.Summary[0] = '\0';
+        DispExtReadT6000DartErr(Head->DcpDartBase, Head->DcpDartSize, Head->DcpDartIsT6000, &DcpErr, &DcpErrAddr);
+        DispExtReadT6000DartErr(Head->DispDartBase, Head->DispDartSize, Head->DispDartIsT6000, &DispErr, &DispErrAddr);
+        Ctx->LastCrashDcpDartErr = DcpErr;
+        Ctx->LastCrashDispDartErr = DispErr;
         if (Crashlog != NULL && Crashlog->cpu_address != NULL && Crashlog->size > 0u) {
             size_t CopyLen = (Crashlog->size <= APPLE_DISPEXT_MAX_CRASHLOG_BYTES)
                                  ? Crashlog->size
@@ -937,6 +1161,71 @@ static void DispExtRtkitCrashed(
                 (const uint8_t *)Crashlog->cpu_address,
                 Crashlog->size,
                 Ctx->CrashLog.Summary);
+        } else if (Crashlog != NULL && Crashlog->cpu_address == NULL &&
+                   Crashlog->device_address != 0ULL && Crashlog->size > 0u &&
+                   KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            size_t ReadMax = (Crashlog->size < 16384u) ? Crashlog->size : 16384u;
+            uint8_t *TmpBuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, ReadMax, DISPEXT_TAG);
+            if (TmpBuf != NULL) {
+                size_t Off = 0u;
+                size_t ReadBytes = 0u;
+                while (Off < ReadMax) {
+                    uint64_t CurIova = Crashlog->device_address + Off;
+                    uint64_t Pa = 0ULL;
+                    uint64_t PageBasePa;
+                    uint64_t PageOff;
+                    size_t Chunk;
+                    PHYSICAL_ADDRESS Phys;
+                    PUCHAR Map;
+
+                    if (!DispExtTranslateT6000DartIova(Head, CurIova, &Pa)) {
+                        break;
+                    }
+                    PageOff = Pa & (NTASI_DART_PAGE_SIZE - 1u);
+                    PageBasePa = Pa - PageOff;
+                    Chunk = (size_t)(NTASI_DART_PAGE_SIZE - PageOff);
+                    if (Chunk > ReadMax - Off) {
+                        Chunk = ReadMax - Off;
+                    }
+                    Phys.QuadPart = (LONGLONG)PageBasePa;
+                    Map = (PUCHAR)MmMapIoSpaceEx(Phys, NTASI_DART_PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+                    if (Map == NULL) {
+                        break;
+                    }
+                    KeMemoryBarrier();
+                    {
+                        size_t j = 0u;
+                        while (j + 4u <= Chunk && (((PageOff + j) & 3u) == 0u)) {
+                            ULONG Word = READ_REGISTER_ULONG((volatile ULONG *)(Map + PageOff + j));
+                            RtlCopyMemory(TmpBuf + Off + j, &Word, sizeof(Word));
+                            j += 4u;
+                        }
+                        while (j < Chunk) {
+                            TmpBuf[Off + j] = READ_REGISTER_UCHAR((volatile UCHAR *)(Map + PageOff + j));
+                            j++;
+                        }
+                    }
+                    MmUnmapIoSpace(Map, NTASI_DART_PAGE_SIZE);
+                    Off += Chunk;
+                    ReadBytes = Off;
+                }
+                if (ReadBytes > 0u) {
+                    size_t CopyLen = (ReadBytes <= APPLE_DISPEXT_MAX_CRASHLOG_BYTES)
+                                         ? ReadBytes
+                                         : APPLE_DISPEXT_MAX_CRASHLOG_BYTES;
+                    RtlCopyMemory(Ctx->CrashLog.Data, TmpBuf, CopyLen);
+                    Ctx->CrashLog.DataLength = (uint32_t)CopyLen;
+                    DispExtExtractCrashSummary(TmpBuf, ReadBytes, Ctx->CrashLog.Summary);
+                }
+                ExFreePoolWithTag(TmpBuf, DISPEXT_TAG);
+            }
+        }
+        DispExtAppendDartErrTag(Ctx->CrashLog.Summary, "DcpErr", DcpErr, DcpErrAddr);
+        DispExtAppendDartErrTag(Ctx->CrashLog.Summary, "DispErr", DispErr, DispErrAddr);
+        if (Head->DcpepReady || Head->IomfbClientActive) {
+            Ctx->IomfbDisabledAfterCrash = TRUE;
+            Ctx->HasLastCrashIomfb = TRUE;
+            DispExtFillIomfbInfoLocked(Ctx, Head, &Ctx->LastCrashIomfb);
         }
         Ctx->CrashRecoverAfterMs = DispExtNowMs() + 1500ULL;
         if (Ctx->ActiveHead == Head) {
@@ -1881,6 +2170,32 @@ static VOID DispExtDrainAllRx(_Inout_ PDISPEXT_HEAD Head)
     DispExtDrainAllAuxRx(Head);
 }
 
+static VOID DispExtRouteOtherAppMsg(_Inout_ PDISPEXT_HEAD Head, _In_ const struct ntasi_asc_message *Msg)
+{
+    if (Msg->endpoint == DISPEXT_EP_SYSTEM) {
+        (void)asi_dcp_afk_transport_handle(&Head->AfkSystem, Msg->payload);
+        DispExtDrainSystemRx(Head);
+    } else if (Msg->endpoint == DISPEXT_EP_IBOOT) {
+        (void)asi_dcp_afk_transport_handle(&Head->AfkIboot, Msg->payload);
+        DispExtDrainIbootRx(Head);
+    } else if (Msg->endpoint == DISPEXT_EP_DPTX_CTRL) {
+        (void)asi_dcp_afk_transport_handle(&Head->AfkDptxCtrl, Msg->payload);
+        DispExtDrainDptxCtrlRx(Head);
+    } else if (Msg->endpoint == DISPEXT_EP_DPTX) {
+        (void)asi_dcp_afk_transport_handle(&Head->AfkDptx, Msg->payload);
+        DispExtDrainDptxRx(Head);
+    } else {
+        uint32_t k;
+        for (k = 0u; k < Head->AuxAfkCount; k++) {
+            if (Head->AuxAfk[k].Active && Head->AuxAfk[k].Endpoint == Msg->endpoint) {
+                (void)asi_dcp_afk_transport_handle(&Head->AuxAfk[k].Afk, Msg->payload);
+                DispExtDrainAuxRx(Head, k);
+                break;
+            }
+        }
+    }
+}
+
 static int DispExtPumpOnce(void *Opaque)
 {
     PDISPEXT_HEAD Head = (PDISPEXT_HEAD)Opaque;
@@ -1891,27 +2206,14 @@ static int DispExtPumpOnce(void *Opaque)
     rc = asi_dcp_rtkit_transport_service(&Head->Rtkit, &Msg);
     if (rc == NTASI_RTKIT_RUNTIME_APP_MESSAGE) {
         Head->EmptyPollCount = 0u;
-        if (Msg.endpoint == DISPEXT_EP_SYSTEM) {
-            (void)asi_dcp_afk_transport_handle(&Head->AfkSystem, Msg.payload);
-            DispExtDrainSystemRx(Head);
-        } else if (Msg.endpoint == DISPEXT_EP_IBOOT) {
-            (void)asi_dcp_afk_transport_handle(&Head->AfkIboot, Msg.payload);
-            DispExtDrainIbootRx(Head);
-        } else if (Msg.endpoint == DISPEXT_EP_DPTX_CTRL) {
-            (void)asi_dcp_afk_transport_handle(&Head->AfkDptxCtrl, Msg.payload);
-            DispExtDrainDptxCtrlRx(Head);
-        } else if (Msg.endpoint == DISPEXT_EP_DPTX) {
-            (void)asi_dcp_afk_transport_handle(&Head->AfkDptx, Msg.payload);
-            DispExtDrainDptxRx(Head);
-        } else {
-            uint32_t k;
-            for (k = 0u; k < Head->AuxAfkCount; k++) {
-                if (Head->AuxAfk[k].Active && Head->AuxAfk[k].Endpoint == Msg.endpoint) {
-                    (void)asi_dcp_afk_transport_handle(&Head->AuxAfk[k].Afk, Msg.payload);
-                    DispExtDrainAuxRx(Head, k);
-                    break;
-                }
+        if (Msg.endpoint == ASI_DCPEP_ENDPOINT) {
+            if (Head->DcpepReady &&
+                Head->Dcpep.call_pending == 0u &&
+                asi_dcp_dcpep_runtime_outstanding(&Head->Dcpep) == 0u) {
+                (void)asi_dcp_dcpep_runtime_dispatch(&Head->Dcpep, Msg.payload);
             }
+        } else {
+            DispExtRouteOtherAppMsg(Head, &Msg);
         }
         return 0;
     }
@@ -2469,19 +2771,743 @@ static VOID DispExtDrawTestPattern(
     DispExtDrainWriteCombine();
 }
 
+/* -------------------------------------------------------------------------
+ * EP 0x37 DCPEP / IOMFB V13.5 platform glue (T6000 dcpext0/dcpext1)
+ * ------------------------------------------------------------------------- */
+
+static __forceinline struct ntasi_dart_handoff_runtime *DispExtPiodmaMapRuntime(
+    _In_ PDISPEXT_HEAD Head)
+{
+    return Head->PiodmaSharedRoot ? &Head->DispDart.Runtime : &Head->PiodmaDart.Runtime;
+}
+
+static DISPEXT_IOMFB_MAPPING *DispExtIomfbFindSlot(_In_ PDISPEXT_HEAD Head)
+{
+    uint32_t i;
+    if (Head->IomfbMappings == NULL) {
+        return NULL;
+    }
+    for (i = 0u; i < DISPEXT_IOMFB_MAPPING_CAPACITY; i++) {
+        if (!Head->IomfbMappings[i].Used) {
+            return &Head->IomfbMappings[i];
+        }
+    }
+    return NULL;
+}
+
+static int DispExtIomfbOpsCall(
+    void *Opaque, const char Tag[4], const void *Input, uint32_t InputLen,
+    uint32_t OutputLen, uint8_t *Output, size_t OutputCapacity)
+{
+    PDISPEXT_HEAD Head = (PDISPEXT_HEAD)Opaque;
+    return (asi_dcp_dcpep_runtime_call(
+                &Head->Dcpep, Tag, Input, InputLen, OutputLen, Output, OutputCapacity) ==
+            ASI_DCP_DCPEP_RUNTIME_OK) ? 0 : -1;
+}
+
+static int DispExtIomfbOpsAllocMap(
+    void *Opaque, uint64_t Size, uint64_t *Dva, void **Cookie)
+{
+    PDISPEXT_HEAD Head = (PDISPEXT_HEAD)Opaque;
+    DISPEXT_IOMFB_MAPPING *Slot;
+    uint8_t *Va = NULL;
+    uint64_t *Phys = NULL;
+    size_t Pages = 0u, Rounded = 0u;
+    uint64_t Iova = 0u;
+    int MapRc;
+
+    if (Head == NULL || Dva == NULL || Cookie == NULL || Size == 0u ||
+        Size > ((uint64_t)SIZE_MAX - (NTASI_DART_PAGE_SIZE - 1u))) {
+        return -1;
+    }
+    Slot = DispExtIomfbFindSlot(Head);
+    if (Slot == NULL) {
+        return -1;
+    }
+    if (DispExtAllocContigPages((size_t)Size, MmNonCached, &Va, &Phys, &Pages, &Rounded) != 0) {
+        return -1;
+    }
+    if (Head->PiodmaReady) {
+        MapRc = ntasi_dart_handoff_find_common_range(
+            &Head->DcpDart.Runtime, DispExtPiodmaMapRuntime(Head), Pages, &Iova);
+        if (MapRc == NTASI_DART_HANDOFF_OK) {
+            MapRc = ntasi_dart_handoff_map_pages_at(&Head->DcpDart.Runtime, Iova, Phys, Pages);
+        }
+    } else {
+        MapRc = ntasi_dart_handoff_map_pages(&Head->DcpDart.Runtime, Phys, Pages, &Iova);
+    }
+    if (MapRc != NTASI_DART_HANDOFF_OK) {
+        if (MapRc == NTASI_DART_HANDOFF_ERR_INVALIDATE) {
+            Slot->Used = TRUE;
+            Slot->IsAllocation = TRUE;
+            Slot->PiodmaMapped = FALSE;
+            Slot->CpuVa = Va;
+            Slot->PhysPages = Phys;
+            Slot->PageCount = Pages;
+            Slot->Iova = Iova;
+            Slot->MappedLength = (uint64_t)Rounded;
+        } else {
+            DispExtFreeContigPages(Va, Phys, Pages);
+        }
+        return -1;
+    }
+    Slot->Used = TRUE;
+    Slot->IsAllocation = TRUE;
+    Slot->PiodmaMapped = FALSE;
+    Slot->CpuVa = Va;
+    Slot->PhysPages = Phys;
+    Slot->PageCount = Pages;
+    Slot->Iova = Iova;
+    Slot->MappedLength = (uint64_t)Rounded;
+    *Dva = Iova;
+    *Cookie = Slot;
+    return 0;
+}
+
+static int DispExtIomfbOpsMapPhysical(
+    void *Opaque, uint64_t Physical, uint64_t Size, uint64_t *Dva, void **Cookie)
+{
+    PDISPEXT_HEAD Head = (PDISPEXT_HEAD)Opaque;
+    DISPEXT_IOMFB_MAPPING *Slot;
+    uint64_t *Pages = NULL;
+    uint64_t Aligned, PageCount, i, Iova = 0u;
+    int MapRc;
+
+    if (Head == NULL || Dva == NULL || Cookie == NULL || Size == 0u ||
+        (Physical & (NTASI_DART_PAGE_SIZE - 1u)) != 0u) {
+        return -1;
+    }
+    Slot = DispExtIomfbFindSlot(Head);
+    if (Slot == NULL) {
+        return -1;
+    }
+    Aligned = (Size + (NTASI_DART_PAGE_SIZE - 1u)) & ~((uint64_t)NTASI_DART_PAGE_SIZE - 1u);
+    PageCount = Aligned / NTASI_DART_PAGE_SIZE;
+    if (PageCount == 0u || PageCount > (uint64_t)SIZE_MAX / sizeof(uint64_t)) {
+        return -1;
+    }
+    Pages = (uint64_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, (SIZE_T)(PageCount * sizeof(uint64_t)), DISPEXT_TAG);
+    if (Pages == NULL) {
+        return -1;
+    }
+    for (i = 0u; i < PageCount; i++) {
+        Pages[i] = Physical + i * NTASI_DART_PAGE_SIZE;
+    }
+    MapRc = ntasi_dart_handoff_map_pages(&Head->DcpDart.Runtime, Pages, (size_t)PageCount, &Iova);
+    ExFreePoolWithTag(Pages, DISPEXT_TAG);
+    if (MapRc != NTASI_DART_HANDOFF_OK) {
+        if (MapRc == NTASI_DART_HANDOFF_ERR_INVALIDATE) {
+            Slot->Used = TRUE;
+            Slot->IsAllocation = FALSE;
+            Slot->PiodmaMapped = FALSE;
+            Slot->CpuVa = NULL;
+            Slot->PhysPages = NULL;
+            Slot->PageCount = 0u;
+            Slot->Iova = Iova;
+            Slot->MappedLength = Aligned;
+        }
+        return -1;
+    }
+    Slot->Used = TRUE;
+    Slot->IsAllocation = FALSE;
+    Slot->PiodmaMapped = FALSE;
+    Slot->CpuVa = NULL;
+    Slot->PhysPages = NULL;
+    Slot->PageCount = 0u;
+    Slot->Iova = Iova;
+    Slot->MappedLength = Aligned;
+    *Dva = Iova;
+    *Cookie = Slot;
+    return 0;
+}
+
+static int DispExtIomfbOpsMapPiodma(
+    void *Opaque, void *Cookie, uint64_t Dva, uint64_t *PiodmaDva)
+{
+    PDISPEXT_HEAD Head = (PDISPEXT_HEAD)Opaque;
+    DISPEXT_IOMFB_MAPPING *Slot = (DISPEXT_IOMFB_MAPPING *)Cookie;
+    int MapRc;
+
+    if (Head == NULL || Slot == NULL || !Slot->Used || PiodmaDva == NULL ||
+        !Head->PiodmaReady || !Slot->IsAllocation || Slot->Iova != Dva) {
+        return -1;
+    }
+    if (Slot->PiodmaMapped) {
+        *PiodmaDva = Slot->Iova;
+        return 0;
+    }
+    MapRc = ntasi_dart_handoff_map_pages_at(
+        DispExtPiodmaMapRuntime(Head), Slot->Iova, Slot->PhysPages, Slot->PageCount);
+    if (MapRc != NTASI_DART_HANDOFF_OK) {
+        return -1;
+    }
+    Slot->PiodmaMapped = TRUE;
+    if (Head->PiodmaSharedRoot && AppleDisplayDartPlatformInvalidate(&Head->PiodmaDart) != 0) {
+        return -1;
+    }
+    *PiodmaDva = Slot->Iova;
+    return 0;
+}
+
+static void DispExtIomfbOpsUnmapPiodma(void *Opaque, void *Cookie)
+{
+    PDISPEXT_HEAD Head = (PDISPEXT_HEAD)Opaque;
+    DISPEXT_IOMFB_MAPPING *Slot = (DISPEXT_IOMFB_MAPPING *)Cookie;
+
+    if (Head == NULL || Slot == NULL || !Slot->Used || !Slot->PiodmaMapped || !Head->PiodmaReady) {
+        return;
+    }
+    if (ntasi_dart_handoff_unmap(
+            DispExtPiodmaMapRuntime(Head), Slot->Iova, Slot->MappedLength) == NTASI_DART_HANDOFF_OK) {
+        Slot->PiodmaMapped = FALSE;
+        if (Head->PiodmaSharedRoot) {
+            (void)AppleDisplayDartPlatformInvalidate(&Head->PiodmaDart);
+        }
+    }
+}
+
+static void DispExtIomfbOpsReleaseMapping(void *Opaque, void *Cookie)
+{
+    PDISPEXT_HEAD Head = (PDISPEXT_HEAD)Opaque;
+    DISPEXT_IOMFB_MAPPING *Slot = (DISPEXT_IOMFB_MAPPING *)Cookie;
+
+    if (Head == NULL || Slot == NULL || !Slot->Used) {
+        return;
+    }
+    if (Slot->PiodmaMapped) {
+        DispExtIomfbOpsUnmapPiodma(Opaque, Cookie);
+        if (Slot->PiodmaMapped) {
+            return;
+        }
+    }
+    if (ntasi_dart_handoff_unmap(
+            &Head->DcpDart.Runtime, Slot->Iova, Slot->MappedLength) != NTASI_DART_HANDOFF_OK) {
+        return;
+    }
+    if (Slot->IsAllocation && Slot->CpuVa != NULL) {
+        DispExtFreeContigPages(Slot->CpuVa, Slot->PhysPages, Slot->PageCount);
+    }
+    RtlZeroMemory(Slot, sizeof(*Slot));
+}
+
+static uint64_t DispExtIomfbOpsWallClockMs(void *Opaque)
+{
+    ULONG64 Now = 0ULL;
+    UNREFERENCED_PARAMETER(Opaque);
+    KeQuerySystemTime((PLARGE_INTEGER)&Now);
+    return (uint64_t)Now / 10000ULL - UINT64_C(11644473600000);
+}
+
+static int DispExtIomfbOpsChunkAlloc(void *Opaque, size_t Size, void **Buffer)
+{
+    UNREFERENCED_PARAMETER(Opaque);
+    if (Buffer == NULL || Size == 0u) {
+        return -1;
+    }
+    *Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, Size, DISPEXT_TAG);
+    return (*Buffer != NULL) ? 0 : -1;
+}
+
+static void DispExtIomfbOpsChunkFree(void *Opaque, void *Buffer)
+{
+    UNREFERENCED_PARAMETER(Opaque);
+    if (Buffer != NULL) {
+        ExFreePoolWithTag(Buffer, DISPEXT_TAG);
+    }
+}
+
+static const struct asi_dcp_iomfb_ops g_DispExtIomfbOps = {
+    DispExtIomfbOpsCall,
+    DispExtIomfbOpsAllocMap,
+    DispExtIomfbOpsMapPhysical,
+    DispExtIomfbOpsReleaseMapping,
+    DispExtIomfbOpsMapPiodma,
+    DispExtIomfbOpsUnmapPiodma,
+    DispExtIomfbOpsWallClockMs,
+    DispExtIomfbOpsChunkAlloc,
+    DispExtIomfbOpsChunkFree,
+    NULL
+};
+
+static uint64_t DispExtDcpepNowUs(void *Opaque)
+{
+    UNREFERENCED_PARAMETER(Opaque);
+    return (uint64_t)DispExtNowUs();
+}
+
+static int DispExtDcpepPump(void *Opaque)
+{
+    PDISPEXT_HEAD Head = (PDISPEXT_HEAD)Opaque;
+    if (Head->DcpepPumpSpin) {
+        KeStallExecutionProcessor(10u);
+    } else if (Head->FastPollMode) {
+        if (Head->Ctx != NULL && Head->Ctx->PollTimer != NULL &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            LARGE_INTEGER Due;
+            Due.QuadPart = -2500LL;
+            KeClearEvent(&Head->Ctx->PollEvent);
+            if (!ExSetTimer(Head->Ctx->PollTimer, Due.QuadPart, 0, NULL)) {
+                (VOID)KeWaitForSingleObject(&Head->Ctx->PollEvent, Executive, KernelMode, FALSE, NULL);
+                (VOID)ExCancelTimer(Head->Ctx->PollTimer, NULL);
+            } else {
+                (VOID)ExCancelTimer(Head->Ctx->PollTimer, NULL);
+                KeStallExecutionProcessor(50u);
+            }
+        } else {
+            KeStallExecutionProcessor(50u);
+        }
+    } else {
+        DispExtSleepMs(1u);
+    }
+    return 0;
+}
+
+static int DispExtDcpepOtherApp(void *Opaque, const struct ntasi_asc_message *Msg)
+{
+    PDISPEXT_HEAD Head = (PDISPEXT_HEAD)Opaque;
+    DispExtRouteOtherAppMsg(Head, Msg);
+    return 0;
+}
+
+static int DispExtDcpepCallback(
+    void *Opaque, const char Tag[4], const uint8_t *Input, uint32_t InputLen,
+    uint8_t *Output, uint32_t OutputLen)
+{
+    PDISPEXT_HEAD Head = (PDISPEXT_HEAD)Opaque;
+
+    Head->IomfbLastCbTags[Head->IomfbLastCbCount & 7u] =
+        (uint32_t)(uint8_t)Tag[0] |
+        ((uint32_t)(uint8_t)Tag[1] << 8) |
+        ((uint32_t)(uint8_t)Tag[2] << 16) |
+        ((uint32_t)(uint8_t)Tag[3] << 24);
+    Head->IomfbLastCbCount++;
+
+    if (memcmp(Tag, ASI_DCPEP_CB_SWAP_COMPLETE_TAG, 4) == 0) {
+        struct asi_dcpep_swap_complete Parsed;
+        if (asi_dcpep_swap_complete_parse(Input, InputLen, &Parsed) == ASI_DCPEP_OK) {
+            Head->IomfbD589Count++;
+            Head->IomfbD589InLen = InputLen;
+            Head->IomfbLastSwapId = Parsed.swap_id;
+            if (Head->IomfbPendingSwapId != 0u && Parsed.swap_id == Head->IomfbPendingSwapId) {
+                Head->IomfbSwapDoneSeen = TRUE;
+            }
+            return 0;
+        }
+        return -1;
+    }
+    if (memcmp(Tag, ASI_DCPEP_CB_SWAP_ABORT_TAG, 4) == 0) {
+        uint32_t AbortId = 0u;
+        if (asi_dcpep_swap_abort_parse(Input, InputLen, &AbortId) == ASI_DCPEP_OK) {
+            Head->IomfbD592Count++;
+            if (Head->IomfbPendingSwapId != 0u && AbortId == Head->IomfbPendingSwapId) {
+                Head->IomfbSwapAbortSeen = TRUE;
+            }
+            return 0;
+        }
+        return -1;
+    }
+    if (Head->IomfbClientActive) {
+        return (asi_dcp_iomfb_client_callback(
+                    &Head->Iomfb, Tag, Input, InputLen, Output, OutputLen) == ASI_DCP_IOMFB_OK)
+                   ? 0
+                   : -1;
+    }
+    return -1;
+}
+
+static const struct asi_dcp_dcpep_runtime_ops g_DispExtDcpepOps = {
+    DispExtDcpepPump,
+    DispExtDcpepOtherApp,
+    DispExtDcpepCallback,
+    DispExtDcpepNowUs
+};
+
+static VOID DispExtIomfbSettleAfterFailedOpen(_Inout_ PDISPEXT_HEAD Head)
+{
+    uint64_t DeadlineUs = (uint64_t)DispExtNowUs() + DISPEXT_IOMFB_SETTLE_BUDGET_US;
+    uint32_t QuietPolls = 0u;
+
+    while (QuietPolls < DISPEXT_IOMFB_SETTLE_QUIET_POLLS) {
+        int Rc;
+        if ((uint64_t)DispExtNowUs() >= DeadlineUs) {
+            break;
+        }
+        Rc = asi_dcp_dcpep_runtime_poll(&Head->Dcpep);
+        if (Rc == ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE) {
+            QuietPolls++;
+            DispExtSleepMs(1u);
+            continue;
+        }
+        if (Rc < 0) {
+            break;
+        }
+        QuietPolls = 0u;
+    }
+}
+
+static VOID DispExtIomfbBringUp(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDISPEXT_HEAD Head)
+{
+    struct asi_dcp_iomfb_reg Regs[ASI_DCP_IOMFB_MAX_DISP_REGISTERS];
+    uint32_t BwOff;
+    uint32_t SavedQuiet;
+    uint64_t StartUs, EndUs;
+    int Rc;
+    NTSTATUS Status;
+
+    if (Ctx->IomfbDisabledAfterCrash ||
+        Ctx->ChipId != 0x6000u ||
+        Head->IbootWireV2 ||
+        (Head->RtkitEndpointsMask & (UINT64_C(1) << ASI_DCPEP_ENDPOINT)) == 0u ||
+        Head->DcpepReady ||
+        Head->IomfbBringUpFailed) {
+        return;
+    }
+
+    if (Head->DcpepShmem.CpuVa == NULL) {
+        Status = DispExtAllocAndMapDmaBuf(
+            &Head->DcpDart.Runtime, ASI_DCPEP_SHMEM_SIZE, MmNonCached, &Head->DcpepShmem);
+        if (!NT_SUCCESS(Status)) {
+            Head->IomfbInitRc = (int32_t)Status;
+            Head->IomfbBringUpFailed = TRUE;
+            return;
+        }
+    }
+    if (Head->IomfbMappings == NULL) {
+        Head->IomfbMappings = (DISPEXT_IOMFB_MAPPING *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            (SIZE_T)DISPEXT_IOMFB_MAPPING_CAPACITY * sizeof(DISPEXT_IOMFB_MAPPING),
+            DISPEXT_TAG);
+        if (Head->IomfbMappings == NULL) {
+            Head->IomfbInitRc = (int32_t)STATUS_INSUFFICIENT_RESOURCES;
+            Head->IomfbBringUpFailed = TRUE;
+            return;
+        }
+    }
+    if (Head->IomfbA408InBuf == NULL) {
+        Head->IomfbA408InBuf = (uint8_t *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE, DISPEXT_TAG);
+        if (Head->IomfbA408InBuf == NULL) {
+            Head->IomfbInitRc = (int32_t)STATUS_INSUFFICIENT_RESOURCES;
+            Head->IomfbBringUpFailed = TRUE;
+            return;
+        }
+    }
+
+    Rc = ntasi_rtkit_runtime_start_endpoint(&Head->Rtkit.rtkit, ASI_DCPEP_ENDPOINT);
+    if (Rc != NTASI_RTKIT_RUNTIME_OK) {
+        Head->IomfbInitRc = Rc;
+        Head->IomfbBringUpFailed = TRUE;
+        return;
+    }
+
+    Rc = asi_dcp_dcpep_runtime_init(
+        &Head->Dcpep, &Head->Rtkit.rtkit,
+        Head->DcpepShmem.CpuVa, ASI_DCPEP_SHMEM_SIZE, Head->DcpepShmem.Iova,
+        &g_DispExtDcpepOps, Head);
+    if (Rc != ASI_DCP_DCPEP_RUNTIME_OK) {
+        Head->IomfbInitRc = Rc;
+        Head->IomfbBringUpFailed = TRUE;
+        return;
+    }
+
+    Rc = asi_dcp_dcpep_runtime_initialize(&Head->Dcpep);
+    Head->IomfbInitRc = Rc;
+    if (Rc != ASI_DCP_DCPEP_RUNTIME_OK) {
+        Head->IomfbBringUpFailed = TRUE;
+        return;
+    }
+    Head->DcpepReady = TRUE;
+
+    RtlZeroMemory(Regs, sizeof(Regs));
+    if (Head->SlotIndex == 0u) {
+        Regs[0].base = UINT64_C(0x288000000); Regs[0].length = 0x3000000u;
+        Regs[1].base = UINT64_C(0x289320000); Regs[1].length = 0x4000u;
+        Regs[2].base = UINT64_C(0x289344000); Regs[2].length = 0x4000u;
+        Regs[3].base = UINT64_C(0x289800000); Regs[3].length = 0x800000u;
+        BwOff = 0x990u;
+    } else {
+        Regs[0].base = UINT64_C(0x28B000000); Regs[0].length = 0x3000000u;
+        Regs[1].base = UINT64_C(0x28C320000); Regs[1].length = 0x4000u;
+        Regs[2].base = UINT64_C(0x28C344000); Regs[2].length = 0x4000u;
+        Regs[3].base = UINT64_C(0x28C800000); Regs[3].length = 0x800000u;
+        BwOff = 0x998u;
+    }
+    Regs[4].base = DISPEXT_IOMFB_PMGR_DCP_PA;
+    Regs[4].length = DISPEXT_IOMFB_PMGR_DCP_SIZE;
+
+    Rc = asi_dcp_iomfb_client_init(
+        &Head->Iomfb, ASI_DCP_IOMFB_FW_V13_5, &g_DispExtIomfbOps, Head,
+        Regs, 5u, 4u, BwOff, false);
+    if (Rc != ASI_DCP_IOMFB_OK) {
+        Head->IomfbOpenRc = Rc;
+        Head->IomfbBringUpFailed = TRUE;
+        return;
+    }
+
+    SavedQuiet = Head->Dcpep.call_quiet_poll_limit;
+    Head->Dcpep.call_quiet_poll_limit = DISPEXT_IOMFB_OPEN_QUIET_POLLS;
+    StartUs = (uint64_t)DispExtNowUs();
+    Head->Dcpep.call_deadline_us = StartUs + DISPEXT_IOMFB_OPEN_DEADLINE_US;
+    Head->IomfbClientActive = TRUE;
+    Head->DcpepPumpSpin = TRUE;
+
+    Rc = asi_dcp_iomfb_client_open(&Head->Iomfb);
+
+    Head->DcpepPumpSpin = FALSE;
+    Head->Dcpep.call_deadline_us = 0ULL;
+    Head->Dcpep.call_quiet_poll_limit = SavedQuiet;
+    EndUs = (uint64_t)DispExtNowUs();
+    Head->IomfbOpenElapsedMs = (EndUs > StartUs) ? (uint32_t)((EndUs - StartUs) / 1000ULL) : 0u;
+    Head->IomfbOpenRc = Rc;
+
+    if (Rc == ASI_DCP_IOMFB_OK) {
+        Head->IomfbOpen = TRUE;
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleDisplayExt: IOMFB EP 0x37 open OK on slot=%u (%ums, cbs=%u, piodma=%u/%u)\n",
+                   Head->SlotIndex, Head->IomfbOpenElapsedMs,
+                   Head->Dcpep.callbacks_seen, Head->Iomfb.piodma_requests, Head->Iomfb.piodma_rejects);
+    } else {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleDisplayExt: IOMFB EP 0x37 open FAILED rc=%d step=%u boot1=%u/%d; falling back to iBoot\n",
+                   Rc, Head->Iomfb.open_step, Head->Iomfb.boot1_step, Head->Iomfb.boot1_status);
+        DispExtIomfbSettleAfterFailedOpen(Head);
+        Head->IomfbBringUpFailed = TRUE;
+    }
+}
+
+static NTSTATUS DispExtIomfbDoSwap(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _Inout_ PDISPEXT_HEAD Head,
+    _In_ uint32_t FbIndex,
+    _In_ BOOLEAN IsProbe,
+    _In_ uint64_t DeadlineBudgetUs)
+{
+    uint8_t A407In[ASI_DCPEP_SWAP_START_V13_5_INPUT_SIZE];
+    uint8_t A407Out[ASI_DCPEP_SWAP_START_V13_5_OUTPUT_SIZE];
+    uint8_t A408Out[ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE];
+    struct asi_dcpep_swap_submit_v13_5 Cfg;
+    uint32_t SwapId = 0u, A407Ret = 0u;
+    uint8_t OutBool = 0u;
+    uint32_t OpaqueOut = 0u, A408Ret = 0u;
+    uint64_t SavedDeadline;
+    BOOLEAN SavedFastPoll;
+    uint64_t EndUs;
+    int Rc;
+    uint32_t PrevFront;
+
+    if (Head == NULL || !Head->IomfbOpen || Head->IomfbA408InBuf == NULL ||
+        Head->Dcpep.channel_dirty != 0u || FbIndex >= DISPEXT_FB_COUNT ||
+        !Head->FbMapped[FbIndex]) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    SavedDeadline = Head->Dcpep.call_deadline_us;
+    SavedFastPoll = Head->FastPollMode;
+    EndUs = (uint64_t)DispExtNowUs() + DeadlineBudgetUs;
+    Head->Dcpep.call_deadline_us = EndUs;
+    Head->FastPollMode = TRUE;
+
+    Rc = asi_dcpep_swap_start_v13_5_pack(0u, A407In);
+    if (Rc == ASI_DCPEP_OK) {
+        Rc = asi_dcp_dcpep_runtime_call(
+            &Head->Dcpep, "A407", A407In, sizeof(A407In),
+            sizeof(A407Out), A407Out, sizeof(A407Out));
+    }
+    if (IsProbe) {
+        Head->IomfbProbeA407Rc = Rc;
+    }
+    if (Rc != ASI_DCP_DCPEP_RUNTIME_OK ||
+        asi_dcpep_swap_start_v13_5_response_parse(A407Out, sizeof(A407Out), &SwapId, &A407Ret) != ASI_DCPEP_OK ||
+        SwapId == 0u) {
+        Head->Dcpep.call_deadline_us = SavedDeadline;
+        Head->FastPollMode = SavedFastPoll;
+        return STATUS_IO_DEVICE_ERROR;
+    }
+
+    RtlZeroMemory(&Cfg, sizeof(Cfg));
+    Cfg.swap_id = SwapId;
+    Head->IomfbSurfaceIdSeq++;
+    if (Head->IomfbSurfaceIdSeq == 0u) {
+        Head->IomfbSurfaceIdSeq = 1u;
+    }
+    Cfg.surface_id = Head->IomfbSurfaceIdSeq;
+    Cfg.surface_slot = DISPEXT_IOMFB_SURFACE_SLOT;
+    Cfg.clear_surfaces = !Head->IomfbFirstSwapClearDone;
+    Cfg.surface_iova = Head->FbIova[FbIndex];
+    Cfg.width = Ctx->Status.ActiveWidth;
+    Cfg.height = Ctx->Status.ActiveHeight;
+    Cfg.stride = Ctx->Status.ActiveStride;
+    Cfg.use_timestamps = false;
+    Cfg.use_backlight = false;
+
+    Rc = asi_dcpep_swap_submit_v13_5_pack(&Cfg, Head->IomfbA408InBuf);
+    if (Rc != ASI_DCPEP_OK) {
+        if (IsProbe) {
+            Head->IomfbProbeA408Rc = Rc;
+        }
+        Head->Dcpep.call_deadline_us = SavedDeadline;
+        Head->FastPollMode = SavedFastPoll;
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Head->IomfbPendingSwapId = SwapId;
+    Head->IomfbSwapDoneSeen = FALSE;
+    Head->IomfbSwapAbortSeen = FALSE;
+
+    Rc = asi_dcp_dcpep_runtime_call(
+        &Head->Dcpep, "A408", Head->IomfbA408InBuf, ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE,
+        sizeof(A408Out), A408Out, sizeof(A408Out));
+    if (IsProbe) {
+        Head->IomfbProbeA408Rc = Rc;
+    }
+    if (Rc != ASI_DCP_DCPEP_RUNTIME_OK) {
+        Head->IomfbPendingSwapId = 0u;
+        Head->Dcpep.call_deadline_us = SavedDeadline;
+        Head->FastPollMode = SavedFastPoll;
+        return STATUS_IO_DEVICE_ERROR;
+    }
+    if (asi_dcpep_swap_submit_v13_5_response_parse(
+            A408Out, sizeof(A408Out), &OutBool, &OpaqueOut, &A408Ret) != ASI_DCPEP_OK ||
+        A408Ret != 0u) {
+        if (IsProbe) {
+            Head->IomfbProbeA408Ret = A408Ret;
+        }
+        Head->IomfbPendingSwapId = 0u;
+        Head->Dcpep.call_deadline_us = SavedDeadline;
+        Head->FastPollMode = SavedFastPoll;
+        return STATUS_IO_DEVICE_ERROR;
+    }
+    if (IsProbe) {
+        Head->IomfbProbeA408Ret = A408Ret;
+    }
+
+    Head->Dcpep.call_deadline_us = SavedDeadline;
+    while (!Head->IomfbSwapDoneSeen && !Head->IomfbSwapAbortSeen &&
+           Head->State != APPLE_DISPEXT_STATE_ERROR &&
+           (uint64_t)DispExtNowUs() < EndUs) {
+        int PollRc = asi_dcp_dcpep_runtime_poll(&Head->Dcpep);
+        if (PollRc == ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE) {
+            (void)DispExtDcpepPump(Head);
+        } else if (PollRc < 0) {
+            break;
+        }
+    }
+    Head->FastPollMode = SavedFastPoll;
+    Head->IomfbPendingSwapId = 0u;
+
+    if (IsProbe) {
+        Head->IomfbProbeD589Seen = Head->IomfbSwapDoneSeen;
+    }
+    if (!Head->IomfbSwapDoneSeen) {
+        return STATUS_IO_TIMEOUT;
+    }
+
+    Head->IomfbFirstSwapClearDone = TRUE;
+    Head->IomfbConsecSwapFailures = 0u;
+    KeWaitForSingleObject(&Ctx->FbLock, Executive, KernelMode, FALSE, NULL);
+    PrevFront = Ctx->FrontFb;
+    if (PrevFront < DISPEXT_FB_COUNT) {
+        Ctx->FbSupersededUs[PrevFront] = 0ULL;
+    }
+    Ctx->FbSupersededUs[FbIndex] = 0ULL;
+    Ctx->FrontFb = FbIndex;
+    KeReleaseMutex(&Ctx->FbLock, FALSE);
+    Ctx->Status.SwapCount++;
+    return STATUS_SUCCESS;
+}
+
+static VOID DispExtIomfbProbeSwap(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDISPEXT_HEAD Head, _In_ uint32_t FbIndex)
+{
+    NTSTATUS St;
+    if (!Head->IomfbOpen || Head->IomfbBringUpFailed) {
+        return;
+    }
+    St = DispExtIomfbDoSwap(Ctx, Head, FbIndex, TRUE, DISPEXT_IOMFB_PROBE_DEADLINE_US);
+    if (NT_SUCCESS(St) && Head->IomfbProbeD589Seen && Head->IomfbProbeA408Ret == 0u) {
+        Head->IomfbSwapActive = TRUE;
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleDisplayExt: IOMFB EP 0x37 D589 swap ACTIVE on slot=%u (d589Len=%u)\n",
+                   Head->SlotIndex, Head->IomfbD589InLen);
+    } else {
+        Head->IomfbSwapActive = FALSE;
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleDisplayExt: IOMFB probe swap failed st=0x%08X a407=%d a408=%d ret=0x%X d589=%u; keeping direct scanout\n",
+                   St, Head->IomfbProbeA407Rc, Head->IomfbProbeA408Rc,
+                   Head->IomfbProbeA408Ret, Head->IomfbProbeD589Seen ? 1u : 0u);
+    }
+}
+
 static __forceinline BOOLEAN DispExtUsesDirectScanout(_In_opt_ const DISPEXT_CONTEXT *Ctx)
 {
     /*
      * Apple's T6000 dcpext1 AFKv1 iBoot firmware leaks an internal object on
      * every ASI_DCP_IB_OP_SET_SURFACE call (~0.65 us/swap linear growth until
      * RTKit panics around swap #23,522). After the initial SET_SURFACE on link
-     * up or mode change, update the live WC frontbuffer directly in place.
+     * up or mode change, update the live WC frontbuffer directly in place
+     * unless native EP 0x37 IOMFB D589 page-flipping is active.
      */
     return (Ctx != NULL &&
             Ctx->ActiveHead != NULL &&
+            !Ctx->ActiveHead->IomfbSwapActive &&
             !Ctx->ActiveHead->IbootWireV2 &&
             Ctx->ChipId == 0x6000u &&
             Ctx->UseSetSurface != 0u) ? TRUE : FALSE;
+}
+
+static VOID DispExtFillIomfbInfoLocked(
+    _In_ const DISPEXT_CONTEXT *Ctx,
+    _In_opt_ const DISPEXT_HEAD *Head,
+    _Out_ APPLE_DISPEXT_IOMFB_INFO *OutInfo)
+{
+    uint32_t i;
+    RtlZeroMemory(OutInfo, sizeof(*OutInfo));
+    OutInfo->IomfbDisabledAfterCrash = Ctx->IomfbDisabledAfterCrash ? 1u : 0u;
+    OutInfo->DcpDartErr = Ctx->LastCrashDcpDartErr;
+    OutInfo->DispDartErr = Ctx->LastCrashDispDartErr;
+    if (Head != NULL) {
+        OutInfo->Supported = (Ctx->ChipId == 0x6000u &&
+                              (Head->RtkitEndpointsMask & (UINT64_C(1) << ASI_DCPEP_ENDPOINT)) != 0u) ? 1u : 0u;
+        OutInfo->DcpepReady         = Head->DcpepReady ? 1u : 0u;
+        OutInfo->OpenComplete       = Head->IomfbOpen ? 1u : 0u;
+        OutInfo->SwapActive         = Head->IomfbSwapActive ? 1u : 0u;
+        OutInfo->BringUpFailed      = Head->IomfbBringUpFailed ? 1u : 0u;
+        OutInfo->OpenStep           = Head->Iomfb.open_step;
+        OutInfo->Boot1Step          = Head->Iomfb.boot1_step;
+        OutInfo->InitRc             = Head->IomfbInitRc;
+        OutInfo->OpenRc             = Head->IomfbOpenRc;
+        OutInfo->Boot1Status        = Head->Iomfb.boot1_status;
+        OutInfo->OpenElapsedMs      = Head->IomfbOpenElapsedMs;
+        OutInfo->CallbacksSeen      = Head->Dcpep.callbacks_seen;
+        OutInfo->CallbacksUnknown   = Head->Iomfb.callbacks_unknown;
+        OutInfo->LastUnknownCb      = Head->Iomfb.last_unknown_id;
+        OutInfo->PiodmaRequests     = Head->Iomfb.piodma_requests;
+        OutInfo->PiodmaRejects      = Head->Iomfb.piodma_rejects;
+        OutInfo->ProbeA407Rc        = Head->IomfbProbeA407Rc;
+        OutInfo->ProbeA408Rc        = Head->IomfbProbeA408Rc;
+        OutInfo->ProbeA408Ret       = Head->IomfbProbeA408Ret;
+        OutInfo->ProbeD589Seen      = Head->IomfbProbeD589Seen ? 1u : 0u;
+        OutInfo->D589Count          = Head->IomfbD589Count;
+        OutInfo->D592Count          = Head->IomfbD592Count;
+        OutInfo->D589InLen          = Head->IomfbD589InLen;
+        OutInfo->LastSwapId         = Head->IomfbLastSwapId;
+        OutInfo->PiodmaSharedRoot   = Head->PiodmaSharedRoot ? 1u : 0u;
+        OutInfo->ConsecSwapFailures = Head->IomfbConsecSwapFailures;
+        OutInfo->FallbackCount      = Head->IomfbFallbackCount;
+        OutInfo->PiodmaReady        = Head->PiodmaReady ? 1u : 0u;
+        OutInfo->MemdescAllocs      = Head->Iomfb.memdesc_allocs;
+        OutInfo->LastCbCount        = Head->IomfbLastCbCount;
+        for (i = 0u; i < 8u; i++) {
+            OutInfo->LastCbTags[i] = Head->IomfbLastCbTags[i];
+        }
+        if (Head->IomfbSwapActive) {
+            OutInfo->ActiveSwapPath = APPLE_DISPEXT_SWAP_PATH_IOMFB;
+        } else if (DispExtUsesDirectScanout(Ctx)) {
+            OutInfo->ActiveSwapPath = APPLE_DISPEXT_SWAP_PATH_DIRECT;
+        } else {
+            OutInfo->ActiveSwapPath = APPLE_DISPEXT_SWAP_PATH_IBOOT;
+        }
+    }
 }
 
 static NTSTATUS DispExtSwapBuffer(
@@ -2501,6 +3527,25 @@ static NTSTATUS DispExtSwapBuffer(
 
     if (Head == NULL || FbIndex >= DISPEXT_FB_COUNT || !Head->FbMapped[FbIndex]) {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (Head->IomfbSwapActive) {
+        NTSTATUS IomfbSt = DispExtIomfbDoSwap(
+            Ctx, Head, FbIndex, FALSE, DISPEXT_IOMFB_SWAP_DEADLINE_US);
+        if (NT_SUCCESS(IomfbSt)) {
+            return STATUS_SUCCESS;
+        }
+        Head->IomfbConsecSwapFailures++;
+        if (Head->IomfbConsecSwapFailures < 3u && Head->Dcpep.channel_dirty == 0u) {
+            return IomfbSt;
+        }
+        /* Fail-closed watchdog: revert cleanly to iBoot direct scanout. */
+        Head->IomfbFallbackCount++;
+        Head->IomfbSwapActive = FALSE;
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleDisplayExt: IOMFB swap fallback #%u (st=0x%08X fails=%u dirty=%u)\n",
+                   Head->IomfbFallbackCount, IomfbSt, Head->IomfbConsecSwapFailures,
+                   Head->Dcpep.channel_dirty);
     }
 
     uint32_t Fmt = Ctx->LayerFmt ? Ctx->LayerFmt : ASI_DCP_FMT_BGRA;
@@ -3262,17 +4307,55 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                 return Status;
             }
         }
+        /* On T6000, attach dispext*_dart SID 4 (piodma) so EP 0x37 IOMFB D201/D202 can map buffers. */
+        if (Head->DispDartIsT6000 && !Head->PiodmaReady &&
+            Head->DispDartSize >= (0x200u + (DISPEXT_IOMFB_DART_SID_PIODMA + 1u) * 0x10u)) {
+            uint32_t Tcr4 = READ_REGISTER_ULONG(
+                (volatile ULONG *)(Head->DispDartBase + 0x100u + DISPEXT_IOMFB_DART_SID_PIODMA * 4u));
+            uint32_t Ttbr4 = READ_REGISTER_ULONG(
+                (volatile ULONG *)(Head->DispDartBase + 0x200u + DISPEXT_IOMFB_DART_SID_PIODMA * 0x10u));
+            if ((Tcr4 & 0x80u) != 0u && (Tcr4 & 0x100u) == 0u && (Ttbr4 & 0x80000000u) != 0u) {
+                uint64_t RootPa4 = (uint64_t)(Ttbr4 & 0x7FFFFFFFu) << 12u;
+                if (NT_SUCCESS(AppleDisplayDartPlatformAttachT6000Mmio(
+                        &Head->PiodmaDart, Head->DispDartBase, Head->DispDartSize,
+                        DISPEXT_IOMFB_DART_SID_PIODMA))) {
+                    Head->PiodmaSharedRoot =
+                        (RootPa4 == (uint64_t)Head->DispDart.RootPhysical.QuadPart);
+                    Head->PiodmaReady = TRUE;
+                }
+            } else {
+                WRITE_REGISTER_ULONG(
+                    (volatile ULONG *)(Head->DispDartBase + 0x200u + DISPEXT_IOMFB_DART_SID_PIODMA * 0x10u),
+                    Head->DispDart.Snapshot.ttbr);
+                KeMemoryBarrier();
+                WRITE_REGISTER_ULONG(
+                    (volatile ULONG *)(Head->DispDartBase + 0x100u + DISPEXT_IOMFB_DART_SID_PIODMA * 4u),
+                    Head->DispDart.Snapshot.tcr);
+                KeMemoryBarrier();
+                if (NT_SUCCESS(AppleDisplayDartPlatformAttachT6000Mmio(
+                        &Head->PiodmaDart, Head->DispDartBase, Head->DispDartSize,
+                        DISPEXT_IOMFB_DART_SID_PIODMA))) {
+                    (void)AppleDisplayDartPlatformInvalidate(&Head->PiodmaDart);
+                    Head->PiodmaSharedRoot = TRUE;
+                    Head->PiodmaReady = TRUE;
+                }
+            }
+        }
         /*
          * AppleDisplayDartPlatformAttachT6000Mmio() maps RootVa without initializing
          * Platform->Runtime; select a mutually free L1 IOVA window across both T6000
-         * DART roots and initialize handoff.
+         * DART roots (and distinct SID 4 piodma root if present) and initialize handoff.
          */
         if ((Head->DcpDartIsT6000 && Head->DcpDart.Runtime.window_count == 0u) ||
-            (Head->DispDartIsT6000 && Head->DispDart.Runtime.window_count == 0u)) {
+            (Head->DispDartIsT6000 && Head->DispDart.Runtime.window_count == 0u) ||
+            (Head->PiodmaReady && !Head->PiodmaSharedRoot && Head->PiodmaDart.Runtime.window_count == 0u)) {
             uint64_t ChosenIovaBase = 0u;
             uint32_t Slot;
-            const uint64_t *DcpRoot  = (const uint64_t *)Head->DcpDart.RootVa;
-            const uint64_t *DispRoot = (const uint64_t *)Head->DispDart.RootVa;
+            const uint64_t *DcpRoot    = (const uint64_t *)Head->DcpDart.RootVa;
+            const uint64_t *DispRoot   = (const uint64_t *)Head->DispDart.RootVa;
+            const uint64_t *PiodmaRoot = (Head->PiodmaReady && !Head->PiodmaSharedRoot)
+                                             ? (const uint64_t *)Head->PiodmaDart.RootVa
+                                             : NULL;
 
             if (DcpRoot == NULL || DispRoot == NULL) {
                 Ctx->Status.LastError = (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -3282,7 +4365,8 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                 uint32_t Run;
                 BOOLEAN FreeRun = TRUE;
                 for (Run = 0u; Run < NTASI_DART_HANDOFF_MAX_WINDOWS; Run++) {
-                    if (DcpRoot[Slot + Run] != 0u || DispRoot[Slot + Run] != 0u) {
+                    if (DcpRoot[Slot + Run] != 0u || DispRoot[Slot + Run] != 0u ||
+                        (PiodmaRoot != NULL && PiodmaRoot[Slot + Run] != 0u)) {
                         FreeRun = FALSE;
                         break;
                     }
@@ -3310,6 +4394,13 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                 if (!NT_SUCCESS(Status)) {
                     Ctx->Status.LastError = (int32_t)Status;
                     return Status;
+                }
+            }
+            if (Head->PiodmaReady && !Head->PiodmaSharedRoot && Head->PiodmaDart.Runtime.window_count == 0u) {
+                Status = AppleDisplayDartPlatformInitHandoff(
+                    &Head->PiodmaDart, ChosenIovaBase, APPLE_DISPLAY_DART_IOVA_LENGTH);
+                if (!NT_SUCCESS(Status)) {
+                    Head->PiodmaReady = FALSE;
                 }
             }
         }
@@ -3710,9 +4801,15 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         if (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
             return STATUS_CANCELLED;
         }
+        if (Head->State == APPLE_DISPEXT_STATE_ERROR) {
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
         for (Sub = 0; Sub < 4u; Sub++) {
             DispExtPumpOnce(Head);
             DispExtDrainAllRx(Head);
+            if (Head->State == APPLE_DISPEXT_STATE_ERROR) {
+                return STATUS_DEVICE_HARDWARE_ERROR;
+            }
             DispExtSleepMs(1u);
         }
 
@@ -3720,6 +4817,9 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         RespLen = 0;
         rc = DispExtIbootCmd(
             Head, ASI_DCP_IB_OP_GET_HPD, Req, ReqLen, Resp, sizeof(Resp), &RespLen, FALSE);
+        if (Head->State == APPLE_DISPEXT_STATE_ERROR) {
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
         if (rc == ASI_DCP_IBOOT_RUNTIME_OK && RespLen >= ASI_DCP_IB_RXHDR_SIZE + ASI_DCP_GET_HPD_RESP_SIZE) {
             if (asi_dcp_ib_get_hpd_parse(
                     Resp + ASI_DCP_IB_RXHDR_SIZE, RespLen - ASI_DCP_IB_RXHDR_SIZE,
@@ -4121,6 +5221,17 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         return Status;
     }
 
+    /* Step 14b: Now that DPTX link training, SET_MODE, and initial iBoot scanout
+     * succeeded cleanly, open EP 0x37 IOMFB and probe one native D589 swap. */
+    DispExtIomfbBringUp(Ctx, Head);
+    if (Head->State == APPLE_DISPEXT_STATE_ERROR) {
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    DispExtIomfbProbeSwap(Ctx, Head, 0u);
+    if (Head->State == APPLE_DISPEXT_STATE_ERROR) {
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+
     if (Ctx->EdidLength == 0u && !Head->IbootWireV2) {
         DispExtReadRealEdid(Ctx, Head);
     }
@@ -4198,8 +5309,31 @@ static VOID DispExtRecoverCrashedHeadLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout
     DispExtFreeOolBufLocked(Head, &Head->DptxRxBuf);
     DispExtFreeOolBufLocked(Head, &Head->DpavTxBuf);
     DispExtFreeOolBufLocked(Head, &Head->DpavRxBuf);
+    DispExtFreeOolBufLocked(Head, &Head->DcpepShmem);
+    if (Head->IomfbMappings != NULL) {
+        for (i = 0u; i < DISPEXT_IOMFB_MAPPING_CAPACITY; i++) {
+            if (Head->IomfbMappings[i].Used) {
+                DispExtIomfbOpsReleaseMapping(Head, &Head->IomfbMappings[i]);
+            }
+        }
+        RtlZeroMemory(Head->IomfbMappings,
+                      (SIZE_T)DISPEXT_IOMFB_MAPPING_CAPACITY * sizeof(DISPEXT_IOMFB_MAPPING));
+    }
 
-    /* Keep Head->CoprocBase, DcpDart, DispDart, and FbMapped[]/FbIova[] intact. */
+    /* Keep Head->CoprocBase, DcpDart, DispDart, PiodmaDart, and FbMapped[]/FbIova[] intact. */
+    RtlZeroMemory(&Head->Dcpep, sizeof(Head->Dcpep));
+    RtlZeroMemory(&Head->Iomfb, sizeof(Head->Iomfb));
+    Head->DcpepReady = FALSE;
+    Head->IomfbClientActive = FALSE;
+    Head->IomfbOpen = FALSE;
+    Head->IomfbSwapActive = FALSE;
+    Head->IomfbBringUpFailed = FALSE;
+    Head->IomfbFirstSwapClearDone = FALSE;
+    Head->DcpepPumpSpin = FALSE;
+    Head->IomfbPendingSwapId = 0u;
+    Head->IomfbSwapDoneSeen = FALSE;
+    Head->IomfbSwapAbortSeen = FALSE;
+    Head->IomfbConsecSwapFailures = 0u;
     RtlZeroMemory(&Head->Asc, sizeof(Head->Asc));
     RtlZeroMemory(&Head->Rtkit, sizeof(Head->Rtkit));
     RtlZeroMemory(&Head->AfkSystem, sizeof(Head->AfkSystem));
@@ -4279,7 +5413,8 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_opt_ PDISPE
     APPLE_TYPEC_DP_RATE_REQUEST RateReq;
     uint32_t Polls;
 
-    if (Head == NULL || Head->State < APPLE_DISPEXT_STATE_DPTX_READY) {
+    if (Head == NULL || Head->State < APPLE_DISPEXT_STATE_DPTX_READY ||
+        Head->State == APPLE_DISPEXT_STATE_ERROR) {
         return;
     }
 
@@ -4472,6 +5607,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         if (WaitSt == STATUS_WAIT_1) {
             KeClearEvent(&Ctx->ReconnectEvent);
             Ctx->RetryBackoffUntilMs = 0ULL;
+            Ctx->IomfbDisabledAfterCrash = FALSE;
             if (Ctx->ActiveHead != NULL && Ctx->ActiveHead->State == APPLE_DISPEXT_STATE_ERROR) {
                 Ctx->ConsecCrashRecoveries = 0u;
                 DispExtRecoverCrashedHeadLocked(Ctx, Ctx->ActiveHead);
@@ -4859,6 +5995,7 @@ static VOID DispExtEvtIoDeviceControl(
                     Ctx->Status.ActiveFps    = Ctx->Status.Modes[BestIdx].FpsInt +
                                                ((Ctx->Status.Modes[BestIdx].FpsFrac >= 32768u) ? 1u : 0u);
                     Ctx->Status.ActiveStride = ((Ctx->Status.ActiveWidth * 4u) + 63u) & ~63u;
+                    Head->IomfbFirstSwapClearDone = FALSE;
                     /* Pump EP callbacks triggered by SET_MODE so link/xbar settles before swap */
                     for (Polls = 0; Polls < 15u; Polls++) {
                         DispExtPumpOnce(Head);
@@ -5052,6 +6189,35 @@ static VOID DispExtEvtIoDeviceControl(
         break;
     }
 
+    case IOCTL_APPLE_DISPEXT_GET_IOMFB: {
+        APPLE_DISPEXT_IOMFB_INFO *OutInfo = NULL;
+        PDISPEXT_HEAD Head = Ctx->ActiveHead;
+        if (OutputBufferLength < sizeof(APPLE_DISPEXT_IOMFB_INFO)) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(APPLE_DISPEXT_IOMFB_INFO), (PVOID *)&OutInfo, NULL);
+        if (!NT_SUCCESS(Status)) break;
+        if (Ctx->IomfbDisabledAfterCrash && Ctx->HasLastCrashIomfb &&
+            (Head == NULL || !Head->DcpepReady)) {
+            RtlCopyMemory(OutInfo, &Ctx->LastCrashIomfb, sizeof(*OutInfo));
+            OutInfo->IomfbDisabledAfterCrash = 1u;
+            OutInfo->DcpDartErr = Ctx->LastCrashDcpDartErr;
+            OutInfo->DispDartErr = Ctx->LastCrashDispDartErr;
+            if (Head != NULL && Head->IomfbSwapActive) {
+                OutInfo->ActiveSwapPath = APPLE_DISPEXT_SWAP_PATH_IOMFB;
+            } else if (DispExtUsesDirectScanout(Ctx)) {
+                OutInfo->ActiveSwapPath = APPLE_DISPEXT_SWAP_PATH_DIRECT;
+            } else {
+                OutInfo->ActiveSwapPath = APPLE_DISPEXT_SWAP_PATH_IBOOT;
+            }
+        } else {
+            DispExtFillIomfbInfoLocked(Ctx, Head, OutInfo);
+        }
+        BytesReturned = sizeof(APPLE_DISPEXT_IOMFB_INFO);
+        break;
+    }
+
     case IOCTL_APPLE_DISPEXT_GET_EDID: {
         APPLE_DISPEXT_EDID *OutEdid = NULL;
         uint32_t CopyLen;
@@ -5214,6 +6380,12 @@ static VOID DispExtUnmapHeadHardware(_Inout_ PDISPEXT_HEAD Head)
         MmUnmapIoSpace(Head->DcpDart.RootVa, NTASI_DART_PAGE_SIZE);
     }
     RtlZeroMemory(&Head->DcpDart, sizeof(Head->DcpDart));
+    if (Head->PiodmaDart.RootVa != NULL && Head->PiodmaDart.RootVa != Head->DispDart.RootVa) {
+        MmUnmapIoSpace(Head->PiodmaDart.RootVa, NTASI_DART_PAGE_SIZE);
+    }
+    RtlZeroMemory(&Head->PiodmaDart, sizeof(Head->PiodmaDart));
+    Head->PiodmaSharedRoot = FALSE;
+    Head->PiodmaReady = FALSE;
     if (Head->DispDart.RootVa != NULL) {
         MmUnmapIoSpace(Head->DispDart.RootVa, NTASI_DART_PAGE_SIZE);
     }
@@ -5422,6 +6594,38 @@ static VOID DispExtResetColdHeadLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDI
     Head->DpavRxBuf.Mapped = FALSE;
     Head->DpavRxBuf.Iova = 0u;
     Head->DpavRxBuf.MappedLength = 0u;
+
+    if (Head->IomfbMappings != NULL) {
+        for (i = 0u; i < DISPEXT_IOMFB_MAPPING_CAPACITY; i++) {
+            if (Head->IomfbMappings[i].Used && Head->IomfbMappings[i].IsAllocation &&
+                Head->IomfbMappings[i].CpuVa != NULL) {
+                DispExtFreeContigPages(
+                    Head->IomfbMappings[i].CpuVa,
+                    Head->IomfbMappings[i].PhysPages,
+                    Head->IomfbMappings[i].PageCount);
+            }
+        }
+        RtlZeroMemory(Head->IomfbMappings,
+                      (SIZE_T)DISPEXT_IOMFB_MAPPING_CAPACITY * sizeof(DISPEXT_IOMFB_MAPPING));
+    }
+    if (Head->DcpepShmem.CpuVa != NULL) {
+        DispExtFreeContigPages(
+            Head->DcpepShmem.CpuVa, Head->DcpepShmem.PhysPages, Head->DcpepShmem.PageCount);
+        RtlZeroMemory(&Head->DcpepShmem, sizeof(Head->DcpepShmem));
+    }
+    RtlZeroMemory(&Head->Dcpep, sizeof(Head->Dcpep));
+    RtlZeroMemory(&Head->Iomfb, sizeof(Head->Iomfb));
+    Head->DcpepReady = FALSE;
+    Head->IomfbClientActive = FALSE;
+    Head->IomfbOpen = FALSE;
+    Head->IomfbSwapActive = FALSE;
+    Head->IomfbBringUpFailed = FALSE;
+    Head->IomfbFirstSwapClearDone = FALSE;
+    Head->DcpepPumpSpin = FALSE;
+    Head->IomfbPendingSwapId = 0u;
+    Head->IomfbSwapDoneSeen = FALSE;
+    Head->IomfbSwapAbortSeen = FALSE;
+    Head->IomfbConsecSwapFailures = 0u;
 
     for (i = 0; i < DISPEXT_FB_COUNT; i++) {
         Head->FbMapped[i] = FALSE;
@@ -5993,10 +7197,12 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
     DispExtStopWorker(Ctx);
     for (h = 0u; h < DISPEXT_ADT_MAX_SLOTS; h++) {
         if (Ctx->Heads[h] != NULL) {
-            if (Ctx->Heads[h]->State >= APPLE_DISPEXT_STATE_HPD_HIGH) {
+            if (Ctx->Heads[h]->State >= APPLE_DISPEXT_STATE_HPD_HIGH &&
+                Ctx->Heads[h]->State != APPLE_DISPEXT_STATE_ERROR) {
                 DispExtTeardownLink(Ctx, Ctx->Heads[h]);
             }
             if (Ctx->Heads[h]->State >= APPLE_DISPEXT_STATE_RTKIT_UP &&
+                Ctx->Heads[h]->State != APPLE_DISPEXT_STATE_ERROR &&
                 Ctx->Heads[h]->CoprocBase != NULL) {
                 DispExtQuiesceLiveHead(Ctx->Heads[h]);
             }
@@ -6034,6 +7240,14 @@ static VOID DispExtEvtDeviceCleanup(_In_ WDFOBJECT DeviceObject)
     }
     for (h = 0u; h < DISPEXT_ADT_MAX_SLOTS; h++) {
         if (Ctx->Heads[h] != NULL) {
+            if (Ctx->Heads[h]->IomfbMappings != NULL) {
+                ExFreePoolWithTag(Ctx->Heads[h]->IomfbMappings, DISPEXT_TAG);
+                Ctx->Heads[h]->IomfbMappings = NULL;
+            }
+            if (Ctx->Heads[h]->IomfbA408InBuf != NULL) {
+                ExFreePoolWithTag(Ctx->Heads[h]->IomfbA408InBuf, DISPEXT_TAG);
+                Ctx->Heads[h]->IomfbA408InBuf = NULL;
+            }
             ExFreePoolWithTag(Ctx->Heads[h], DISPEXT_TAG);
             Ctx->Heads[h] = NULL;
         }

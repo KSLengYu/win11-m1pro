@@ -56,6 +56,9 @@ sources=(
     "$project_dir/drivers/AppleDcp/AppleDcpIbootCore.c"
     "$project_dir/drivers/AppleDcp/AppleDcpIbootRuntimeCore.c"
     "$project_dir/drivers/AppleDcp/AppleDcpDptxCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpDcpepCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpDcpepRuntimeCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpIomfbCore.c"
 )
 objects=()
 for source in $sources; do

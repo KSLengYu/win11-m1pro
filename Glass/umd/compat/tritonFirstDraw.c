@@ -44,6 +44,8 @@ static DWORD g_fd_umd_raw, g_fd_test_raw, g_fd_all_raw;
 static DWORD g_fd_present;               /* AgxwFirstDrawPresent, 0 if absent */
 static LONG g_fd_present_status = ERROR_FILE_NOT_FOUND;
 static WCHAR g_fd_log[MAX_PATH];         /* AgxwFirstDrawLog, empty = silent */
+static WCHAR g_fd_allow_list[512];       /* AgxwFirstDrawAllowList (REG_SZ) */
+static LONG g_fd_allow_list_status = ERROR_FILE_NOT_FOUND;
 static LONG g_fd_lines;
 static LONG g_fd_env_set;                /* this DLL set FD_ENV (tail SET) */
 
@@ -118,6 +120,13 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
                                        &g_fd_test_status, &g_fd_test_raw);
         g_fd_all = tritonFdReadSwitch(key, L"AgxwFirstDrawAll",
                                       &g_fd_all_status, &g_fd_all_raw);
+        size = sizeof(g_fd_allow_list);
+        g_fd_allow_list_status = RegGetValueW(key, NULL,
+                                              L"AgxwFirstDrawAllowList",
+                                              RRF_RT_REG_SZ, NULL,
+                                              g_fd_allow_list, &size);
+        if (g_fd_allow_list_status != ERROR_SUCCESS)
+            g_fd_allow_list[0] = L'\0';
         RegCloseKey(key);
     }
     g_fd_status = status;
@@ -487,9 +496,10 @@ tritonFdLogRefusal(const struct triton_fd_gate_in *in)
                     AGXW_AGREE_TEST_IMAGE " nor " AGXW_AGREE_GEARS_IMAGE
                     " (AgxwFirstDrawUmd 0x%08lx, "
                     "AgxwFirstDrawTest 0x%08lx, "
-                    "AgxwFirstDrawAll 0x%08lx status %ld)",
+                    "AgxwFirstDrawAll 0x%08lx status %ld, "
+                    "AgxwFirstDrawAllowList status %ld)",
                     g_fd_umd_raw, g_fd_test_raw, g_fd_all_raw,
-                    g_fd_all_status);
+                    g_fd_all_status, g_fd_allow_list_status);
 }
 
 /* CreateDevice's gate. Admission only by a driver-key switch: the decision
@@ -528,6 +538,8 @@ tritonFirstDrawGate(void)
     in.umd = g_fd_umd;
     in.test = g_fd_test;
     in.all = g_fd_all;
+    in.allow_list = g_fd_allow_list[0] != L'\0' ? g_fd_allow_list : NULL;
+    in.allow_list_len = g_fd_allow_list[0] != L'\0' ? wcslen(g_fd_allow_list) : 0u;
     in.image = n != 0u ? image : NULL;
     in.image_len = n;
     verdict = tritonFdGateDecide(&in);
@@ -549,6 +561,8 @@ tritonFirstDrawGate(void)
     else if (verdict == TRITON_FD_ADMIT_TEST)
         who = "AgxwFirstDrawTest and " AGXW_AGREE_TEST_IMAGE " or "
               AGXW_AGREE_GEARS_IMAGE;
+    else if (verdict == TRITON_FD_ADMIT_ALLOWLIST)
+        who = "AgxwFirstDrawAllowList";
     else
         who = "AgxwFirstDrawAll";
     /* The tail shared by all admissions: FD_ENV=1 in both views, read back;

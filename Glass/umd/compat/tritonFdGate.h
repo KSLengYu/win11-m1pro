@@ -11,6 +11,9 @@
  *   AgxwFirstDrawAll  = 'J13F'  admits any non-dwm.exe process with a valid
  *                               image base name; no latch, never dwm's latch.
  *                               dwm.exe still requires AgxwFirstDrawUmd.
+ *   AgxwFirstDrawAllowList      REG_SZ semicolon-separated ASCII image base
+ *                               names (e.g. "WUDFHost.exe;obs64.exe"); no
+ *                               latch, never dwm.exe.
  *
  * All admissions then run one shared tail, tritonFdEnvApply(): the process
  * gets HONEYKRISP_RT_DEVICE=1 in both environment views (Mesa reads it to
@@ -39,15 +42,18 @@ struct triton_fd_gate_in {
     struct triton_fd_dword umd;   /* AgxwFirstDrawUmd */
     struct triton_fd_dword test;  /* AgxwFirstDrawTest */
     struct triton_fd_dword all;   /* AgxwFirstDrawAll */
+    const uint16_t *allow_list;   /* AgxwFirstDrawAllowList (UTF-16, no NUL) */
+    size_t allow_list_len;        /* in UTF-16 units */
     const uint16_t *image;        /* the process image path (UTF-16) */
     size_t image_len;             /* in UTF-16 units, no terminator */
 };
 
 enum triton_fd_verdict {
     TRITON_FD_REFUSE = 0,
-    TRITON_FD_ADMIT_DWM = 1,  /* then the per-boot latch decides */
-    TRITON_FD_ADMIT_TEST = 2, /* the test program; no latch */
-    TRITON_FD_ADMIT_ALL = 3   /* any non-dwm process; no latch */
+    TRITON_FD_ADMIT_DWM = 1,       /* then the per-boot latch decides */
+    TRITON_FD_ADMIT_TEST = 2,      /* the test program; no latch */
+    TRITON_FD_ADMIT_ALL = 3,       /* any non-dwm process; no latch */
+    TRITON_FD_ADMIT_ALLOWLIST = 4  /* named non-dwm process; no latch */
 };
 
 /* The input from one RegGetValueW(..., RRF_RT_REG_DWORD, &type, &value,
@@ -55,6 +61,8 @@ enum triton_fd_verdict {
 struct triton_fd_dword tritonFdDwordRead(long status, uint32_t type,
                                          uint32_t size, uint32_t value);
 int tritonFdBaseNameIs(const uint16_t *image, size_t len, const char *name);
+int tritonFdBaseNameInList(const uint16_t *image, size_t len,
+                           const uint16_t *list, size_t list_len);
 enum triton_fd_verdict tritonFdGateDecide(const struct triton_fd_gate_in *in);
 
 /* The shared admit tail, over the process's two environment views (the

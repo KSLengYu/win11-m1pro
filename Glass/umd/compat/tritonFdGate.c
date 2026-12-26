@@ -75,6 +75,64 @@ tritonFdSwitchOn(struct triton_fd_dword d)
     return d.present && d.value == AGXW_AGREE_SWITCH_ON;
 }
 
+/* Nonzero when the base name of image[0..len) matches any trimmed pure-basename
+ * entry in semicolon-separated UTF-16 list[0..list_len). */
+int
+tritonFdBaseNameInList(const uint16_t *image, size_t len,
+                       const uint16_t *list, size_t list_len)
+{
+    size_t start = 0, base_len, i, seg_start;
+
+    if (image == NULL || len == 0 || list == NULL || list_len == 0)
+        return 0;
+    for (i = 0; i < len; i++) {
+        if (image[i] == 0)
+            return 0;
+        if (image[i] == '\\' || image[i] == '/')
+            start = i + 1;
+    }
+    base_len = len - start;
+    if (base_len == 0)
+        return 0;
+    for (i = 0; i < list_len; i++) {
+        if (list[i] == 0)
+            return 0;
+    }
+    seg_start = 0;
+    while (seg_start <= list_len) {
+        size_t seg_end = seg_start, a, b, bad = 0;
+        while (seg_end < list_len && list[seg_end] != ';')
+            seg_end++;
+        a = seg_start;
+        b = seg_end;
+        while (a < b && (list[a] == ' ' || list[a] == '\t'))
+            a++;
+        while (b > a && (list[b - 1] == ' ' || list[b - 1] == '\t'))
+            b--;
+        if (b > a) {
+            for (i = a; i < b; i++) {
+                if (list[i] == '\\' || list[i] == '/') {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (!bad && (b - a) == base_len) {
+                int eq = 1;
+                for (i = 0; i < base_len; i++) {
+                    if (fold(list[a + i]) != fold(image[start + i])) {
+                        eq = 0;
+                        break;
+                    }
+                }
+                if (eq)
+                    return 1;
+            }
+        }
+        seg_start = seg_end + 1;
+    }
+    return 0;
+}
+
 enum triton_fd_verdict
 tritonFdGateDecide(const struct triton_fd_gate_in *in)
 {
@@ -88,17 +146,26 @@ tritonFdGateDecide(const struct triton_fd_gate_in *in)
         tritonFdBaseNameIs(in->image, in->image_len, AGXW_AGREE_GEARS_IMAGE)) {
         if (tritonFdSwitchOn(in->test))
             return TRITON_FD_ADMIT_TEST;
-        return tritonFdSwitchOn(in->all) ? TRITON_FD_ADMIT_ALL
-                                         : TRITON_FD_REFUSE;
+        if (tritonFdSwitchOn(in->all))
+            return TRITON_FD_ADMIT_ALL;
+        return tritonFdBaseNameInList(in->image, in->image_len,
+                                      in->allow_list, in->allow_list_len)
+                   ? TRITON_FD_ADMIT_ALLOWLIST
+                   : TRITON_FD_REFUSE;
     }
     if (tritonFdBaseNameIs(in->image, in->image_len, "dwm.exe"))
         return tritonFdSwitchOn(in->umd) ? TRITON_FD_ADMIT_DWM
                                          : TRITON_FD_REFUSE;
-    /* General desktop/application processes under AgxwFirstDrawAll (no latch,
-     * never dwm.exe). Reject malformed or empty-basename paths. */
-    if (tritonFdSwitchOn(in->all) &&
-        tritonFdHasValidBaseName(in->image, in->image_len))
-        return TRITON_FD_ADMIT_ALL;
+    /* General desktop/application processes under AgxwFirstDrawAll or explicit
+     * AgxwFirstDrawAllowList (no latch, never dwm.exe). Reject malformed or
+     * empty-basename paths. */
+    if (tritonFdHasValidBaseName(in->image, in->image_len)) {
+        if (tritonFdSwitchOn(in->all))
+            return TRITON_FD_ADMIT_ALL;
+        if (tritonFdBaseNameInList(in->image, in->image_len,
+                                   in->allow_list, in->allow_list_len))
+            return TRITON_FD_ADMIT_ALLOWLIST;
+    }
     /* Every other process, whatever its environment holds. */
     return TRITON_FD_REFUSE;
 }

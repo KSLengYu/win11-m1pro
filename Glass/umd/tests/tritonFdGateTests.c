@@ -521,6 +521,81 @@ row18_all(void)
           "TRITON_FD_ADMIT_ALL is distinct from REFUSE, ADMIT_DWM and ADMIT_TEST");
 }
 
+static enum triton_fd_verdict
+decide_allow(int key_open, struct triton_fd_dword umd,
+             struct triton_fd_dword test, struct triton_fd_dword all,
+             struct img allow_list, struct img image)
+{
+    struct triton_fd_gate_in in;
+
+    memset(&in, 0, sizeof(in));
+    in.key_open = key_open;
+    in.umd = umd;
+    in.test = test;
+    in.all = all;
+    in.allow_list = allow_list.p;
+    in.allow_list_len = allow_list.n;
+    in.image = image.p;
+    in.image_len = image.n;
+    return tritonFdGateDecide(&in);
+}
+
+static void
+row19_allowlist(void)
+{
+    struct img list = IMG("WUDFHost.exe;obs64.exe");
+    struct img padded = IMG(" ; \tWUDFHost.exe ; ; obs64.exe ; ");
+    struct img with_dwm = IMG("dwm.exe;obs64.exe");
+    struct img with_path = IMG("C:\\Program Files\\obs64.exe;foo/bar.exe");
+    struct img with_nul = IMG("WUDFHost.exe\0obs64.exe");
+
+    check(decide_allow(1, ABSENT, ABSENT, ABSENT, list,
+                       IMG("C:\\Windows\\System32\\WUDFHost.exe")) ==
+              TRITON_FD_ADMIT_ALLOWLIST, 19,
+          "allowlist admits WUDFHost.exe when AgxwFirstDrawAll is absent");
+    check(decide_allow(1, ABSENT, ABSENT, dw(0u), list,
+                       IMG("C:\\Program Files\\obs-studio\\bin\\64bit\\OBS64.EXE")) ==
+              TRITON_FD_ADMIT_ALLOWLIST, 19,
+          "allowlist admits obs64.exe case-insensitively when AgxwFirstDrawAll is 0");
+    check(decide_allow(1, ABSENT, ABSENT, ABSENT, padded,
+                       IMG("C:\\Windows\\System32\\wudfhost.exe")) ==
+              TRITON_FD_ADMIT_ALLOWLIST, 19,
+          "allowlist trims whitespace and skips empty entries");
+    check(decide_allow(1, ABSENT, ABSENT, ABSENT, padded,
+                       IMG("C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe")) ==
+              TRITON_FD_ADMIT_ALLOWLIST, 19,
+          "allowlist matches second trimmed entry");
+    check(decide_allow(1, ABSENT, ABSENT, ABSENT, list,
+                       IMG("C:\\Windows\\explorer.exe")) ==
+              TRITON_FD_REFUSE, 19,
+          "allowlist refuses unlisted process explorer.exe");
+    check(decide_allow(1, ABSENT, ABSENT, ABSENT, with_dwm,
+                       IMG("C:\\Windows\\System32\\dwm.exe")) ==
+              TRITON_FD_REFUSE, 19,
+          "allowlist NEVER admits dwm.exe without AgxwFirstDrawUmd");
+    check(decide_allow(1, SET_ON, ABSENT, ABSENT, with_dwm,
+                       IMG("C:\\Windows\\System32\\dwm.exe")) ==
+              TRITON_FD_ADMIT_DWM, 19,
+          "dwm.exe with AgxwFirstDrawUmd still gets ADMIT_DWM");
+    check(decide_allow(1, ABSENT, ABSENT, ABSENT, with_path,
+                       IMG("C:\\Program Files\\obs64.exe")) ==
+              TRITON_FD_REFUSE, 19,
+          "allowlist ignores entries containing path separators");
+    check(decide_allow(0, SET_ON, SET_ON, SET_ON, list,
+                       IMG("C:\\Windows\\System32\\WUDFHost.exe")) ==
+              TRITON_FD_REFUSE, 19,
+          "closed driver key refuses even when matched in allowlist");
+    check(decide_allow(1, ABSENT, ABSENT, ABSENT, with_nul,
+                       IMG("C:\\Windows\\System32\\WUDFHost.exe")) ==
+              TRITON_FD_REFUSE, 19,
+          "embedded NUL in allowlist refuses");
+    check(TRITON_FD_ADMIT_ALLOWLIST != TRITON_FD_REFUSE &&
+              TRITON_FD_ADMIT_ALLOWLIST != TRITON_FD_ADMIT_DWM &&
+              TRITON_FD_ADMIT_ALLOWLIST != TRITON_FD_ADMIT_TEST &&
+              TRITON_FD_ADMIT_ALLOWLIST != TRITON_FD_ADMIT_ALL, 19,
+          "TRITON_FD_ADMIT_ALLOWLIST is distinct from all other verdicts");
+}
+
 int
 main(void)
 {
@@ -540,11 +615,12 @@ main(void)
     row14_readback();
     row17_gears();
     row18_all();
+    row19_allowlist();
     if (g_failed != 0) {
         printf("tritonFdGate host test: %u of %u checks FAILED\n", g_failed,
                g_checks);
         return 1;
     }
-    printf("tritonFdGate host test: %u checks OK (rows 1-14, 17-18)\n", g_checks);
+    printf("tritonFdGate host test: %u checks OK (rows 1-14, 17-19)\n", g_checks);
     return 0;
 }

@@ -36,7 +36,8 @@ def main() -> int:
     if count != 201:
         print(f"expected 201 WDK constants, found {count}; header pin changed", file=sys.stderr)
         return 3
-    path.write_text(rewritten, encoding="utf-8", newline="")
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(rewritten)
     return 0
 
 

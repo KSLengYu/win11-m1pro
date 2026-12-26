@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleDisplayInternal.h"
+#include "AppleDisplayLibrary.h"
 
 static VOID AppleDisplayCursorWorker(_In_ PVOID Context);
 static VOID AppleDisplayRingWorker(_In_ PVOID Context);
@@ -1699,9 +1700,23 @@ NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext,
         return STATUS_INVALID_PARAMETER;
     }
     if (DeviceUid != APPLE_DISPLAY_CHILD_UID &&
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        DeviceUid != APPLE_DISPLAY_EXT_CHILD_UID &&
+#endif
         DeviceUid != DISPLAY_ADAPTER_HW_ID) {
         return STATUS_INVALID_PARAMETER;
     }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    if (DeviceUid == APPLE_DISPLAY_EXT_CHILD_UID) {
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        if (DevicePowerState != PowerDeviceD0) {
+            (VOID)AppleDisplayLibraryExtSetBlank(Device, TRUE);
+        }
+        return STATUS_SUCCESS;
+    }
+#endif
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
     }

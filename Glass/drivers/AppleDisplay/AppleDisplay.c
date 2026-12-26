@@ -24,6 +24,62 @@
  */
 
 #include "AppleDisplayInternal.h"
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+static APPLE_DISPLAY_EXT_STATE g_AppleDisplayExtState;
+static BOOLEAN g_AppleDisplayExtStateInited;
+static __forceinline PAPPLE_DISPLAY_EXT_STATE AppleDisplayExtGet(_In_opt_ const APPLE_DISPLAY_DEVICE *Device)
+{
+    UNREFERENCED_PARAMETER(Device);
+    return &g_AppleDisplayExtState;
+}
+static VOID AppleDisplayExtInitStorage(_Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static VOID AppleDisplayExtStartAttach(_Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static VOID AppleDisplayExtStop(_Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static VOID AppleDisplayExtFillSignalInfo(
+    _In_ uint32_t Width, _In_ uint32_t Height,
+    _In_ uint32_t FpsInt, _In_ uint32_t FpsFrac,
+    _Out_ D3DKMDT_VIDEO_SIGNAL_INFO *Signal);
+static BOOLEAN AppleDisplayExtPickPreferredMode(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _Out_ uint32_t *OutW, _Out_ uint32_t *OutH,
+    _Out_ uint32_t *OutFpsInt, _Out_ uint32_t *OutFpsFrac,
+    _Out_ BOOLEAN *OutHdrSupported);
+static NTSTATUS AppleDisplayExtAddSourceModes(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const DXGK_VIDPNSOURCEMODESET_INTERFACE *ModeSetInterface,
+    _In_ D3DKMDT_HVIDPNSOURCEMODESET hModeSet);
+static NTSTATUS AppleDisplayExtAddTargetModes(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const DXGK_VIDPNTARGETMODESET_INTERFACE *ModeSetInterface,
+    _In_ D3DKMDT_HVIDPNTARGETMODESET hModeSet);
+static NTSTATUS AppleDisplayExtValidatePath(
+    _In_ const D3DKMDT_VIDPN_PRESENT_PATH *Path, _In_ BOOLEAN AllowUnpinned);
+static BOOLEAN AppleDisplayExtSourceModeMatches(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const D3DKMDT_VIDPN_SOURCE_MODE *Mode);
+static BOOLEAN AppleDisplayExtTargetModeMatches(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const D3DKMDT_VIDPN_TARGET_MODE *Mode,
+    _Out_opt_ uint32_t *OutW, _Out_opt_ uint32_t *OutH,
+    _Out_opt_ uint32_t *OutFpsInt, _Out_opt_ uint32_t *OutFpsFrac);
+static NTSTATUS AppleDisplayExtHandleCommit(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ BOOLEAN PresentInVidPn,
+    _In_ const DXGK_VIDPN_INTERFACE *VidPnInterface,
+    _In_ D3DKMDT_HVIDPN hVidPn,
+    _In_ D3DKMDT_HVIDPNTOPOLOGY hTopology,
+    _In_ const DXGK_VIDPNTOPOLOGY_INTERFACE *TopologyInterface);
+static NTSTATUS AppleDisplayExtEnumCofuncPath(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const DXGKARG_ENUMVIDPNCOFUNCMODALITY *EnumArgs,
+    _In_ const DXGK_VIDPN_INTERFACE *VidPnInterface,
+    _In_ D3DKMDT_HVIDPNTOPOLOGY hTopology,
+    _In_ const DXGK_VIDPNTOPOLOGY_INTERFACE *TopologyInterface,
+    _In_ const D3DKMDT_VIDPN_PRESENT_PATH *Path);
+static NTSTATUS AppleDisplayExtRecommendMonitorModes(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const DXGKARG_RECOMMENDMONITORMODES *Args);
+#endif
 #if APPLE_DISPLAY_DIRECT_SESSION
 /* J813 gate 7: brightness goes through the panel owner, not the J414s DAC. */
 static VOID AppleDisplayDirectAttach(_In_ PAPPLE_DISPLAY_DEVICE Device);
@@ -1687,6 +1743,9 @@ static NTSTATUS AppleDisplayInitializeDeviceStorage(
         &Device->ChildConnectLastStatus,
         (LONG)STATUS_DEVICE_NOT_READY);
     Device->AdapterPowerState = PowerDeviceD0;
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    AppleDisplayExtInitStorage(Device);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -2869,6 +2928,9 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         Device, APPLE_DISPLAY_START_STAGE_COMPLETE, STATUS_SUCCESS, TRUE);
     if (!Device->EmbeddedSuppressNotifyDpc)
         AppleDisplayArmIsrRingInternal(Device, TRUE);
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    AppleDisplayExtStartAttach(Device);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -2960,6 +3022,9 @@ static NTSTATUS AppleDisplayStopDevice(_In_ const PVOID MiniportDeviceContext)
         return Status;
     }
     AppleDisplayQuiesceChildConnect(Device);
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    AppleDisplayExtStop(Device);
+#endif
     AppleDisplayUnmapFrameBuffer(Device);
     return STATUS_SUCCESS;
 }
@@ -3036,6 +3101,9 @@ static NTSTATUS AppleDisplayStopDeviceAndReleasePostDisplayOwnership(
     Device->Started = FALSE;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayQuiesceChildConnect(Device);
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    AppleDisplayExtStop(Device);
+#endif
     AppleDisplayUnmapFrameBuffer(Device);
     return STATUS_SUCCESS;
 }
@@ -3128,6 +3196,1002 @@ static NTSTATUS AppleDisplayRemoveDevice(_In_ const PVOID MiniportDeviceContext)
         AppleDisplayFromContext(MiniportDeviceContext), TRUE);
 }
 
+/* ---- external DisplayPort bridge (Source 1 / Target 1 / Child 1) ---- */
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+
+static ULONG AppleDisplayGcdUlong(ULONG A, ULONG B);
+static BOOLEAN AppleDisplaySourceModeSetWasConsumed(NTSTATUS Status);
+static BOOLEAN AppleDisplayTargetModeSetWasConsumed(NTSTATUS Status);
+static uint32_t AppleDisplayScalingSupportMask(
+    _In_ const D3DKMDT_VIDPN_PRESENT_PATH_SCALING_SUPPORT *Support);
+static uint32_t AppleDisplayRotationSupportMask(
+    _In_ const D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT *Support);
+
+static uint32_t AppleDisplayExtMilliHz(uint32_t FpsInt, uint32_t FpsFrac)
+{
+    uint32_t Milli = FpsInt * 1000u + (((FpsFrac & 0xFFFFu) * 1000u + 32768u) >> 16);
+    return (Milli != 0u) ? Milli : 60000u;
+}
+
+static VOID AppleDisplayExtFillSignalInfo(
+    _In_ uint32_t Width, _In_ uint32_t Height,
+    _In_ uint32_t FpsInt, _In_ uint32_t FpsFrac,
+    _Out_ D3DKMDT_VIDEO_SIGNAL_INFO *Signal)
+{
+    uint32_t FpsMilli = AppleDisplayExtMilliHz(FpsInt, FpsFrac);
+    ULONGLONG HSyncNum = (ULONGLONG)Height * (ULONGLONG)FpsMilli;
+    ULONGLONG HSyncDen = 1000ull;
+    ULONGLONG PixRate = ((ULONGLONG)Width * (ULONGLONG)Height * (ULONGLONG)FpsMilli) / 1000ull;
+    ULONG VNum = FpsMilli;
+    ULONG VDen = 1000u;
+    ULONG Div = AppleDisplayGcdUlong(VNum, VDen);
+    VNum /= Div;
+    VDen /= Div;
+
+    RtlZeroMemory(Signal, sizeof(*Signal));
+    Signal->VideoStandard = D3DKMDT_VSS_OTHER;
+    Signal->TotalSize.cx = (LONG)Width;
+    Signal->TotalSize.cy = (LONG)Height;
+    Signal->ActiveSize.cx = (LONG)Width;
+    Signal->ActiveSize.cy = (LONG)Height;
+    Signal->VSyncFreq.Numerator = VNum;
+    Signal->VSyncFreq.Denominator = VDen;
+    while (HSyncNum > (ULONGLONG)MAXULONG && HSyncDen >= 10ull) {
+        HSyncNum /= 10ull;
+        HSyncDen /= 10ull;
+    }
+    Signal->HSyncFreq.Numerator = (ULONG)HSyncNum;
+    Signal->HSyncFreq.Denominator = (ULONG)HSyncDen;
+    Signal->PixelRate = PixRate;
+    Signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+}
+
+static BOOLEAN AppleDisplayExtPickPreferredMode(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _Out_ uint32_t *OutW, _Out_ uint32_t *OutH,
+    _Out_ uint32_t *OutFpsInt, _Out_ uint32_t *OutFpsFrac,
+    _Out_ BOOLEAN *OutHdrSupported)
+{
+    BOOLEAN Found = FALSE;
+    uint64_t BestScore = 0ull;
+    uint32_t i;
+
+    *OutW = 0u;
+    *OutH = 0u;
+    *OutFpsInt = 0u;
+    *OutFpsFrac = 0u;
+    *OutHdrSupported = FALSE;
+
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    if (AppleDisplayExtGet(Device)->Connected) {
+        *OutHdrSupported = AppleDisplayExtGet(Device)->HdrSupported;
+        for (i = 0u; i < AppleDisplayExtGet(Device)->ModeCount && i < APPLE_DISPEXT_MAX_MODES; i++) {
+            const APPLE_DISPEXT_TIMING_MODE *M = &AppleDisplayExtGet(Device)->Modes[i];
+            BOOLEAN Synth = ((M->Reserved[0] & APPLE_DISPEXT_TIMING_FLAG_SYNTHETIC) != 0u);
+            uint32_t Milli;
+            uint64_t Score;
+            if (!M->Valid || M->Width == 0u || M->Height == 0u || Synth) {
+                continue;
+            }
+            Milli = AppleDisplayExtMilliHz(M->FpsInt, M->FpsFrac);
+            Score = (((uint64_t)M->Width * (uint64_t)M->Height) << 24) | (uint64_t)Milli;
+            if (!Found || Score > BestScore) {
+                Found = TRUE;
+                BestScore = Score;
+                *OutW = M->Width;
+                *OutH = M->Height;
+                *OutFpsInt = M->FpsInt;
+                *OutFpsFrac = M->FpsFrac;
+            }
+        }
+        if (!Found && AppleDisplayExtGet(Device)->ActiveWidth > 0u && AppleDisplayExtGet(Device)->ActiveHeight > 0u) {
+            Found = TRUE;
+            *OutW = AppleDisplayExtGet(Device)->ActiveWidth;
+            *OutH = AppleDisplayExtGet(Device)->ActiveHeight;
+            *OutFpsInt = AppleDisplayExtGet(Device)->ActiveFpsInt ? AppleDisplayExtGet(Device)->ActiveFpsInt : 60u;
+            *OutFpsFrac = AppleDisplayExtGet(Device)->ActiveFpsFrac;
+        }
+    }
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    return Found;
+}
+
+static NTSTATUS AppleDisplayExtAddOneSourceMode(
+    _In_ const DXGK_VIDPNSOURCEMODESET_INTERFACE *ModeSetInterface,
+    _In_ D3DKMDT_HVIDPNSOURCEMODESET hModeSet,
+    _In_ uint32_t W, _In_ uint32_t H, _In_ D3DDDIFORMAT Fmt)
+{
+    D3DKMDT_VIDPN_SOURCE_MODE *Mode;
+    NTSTATUS St = ModeSetInterface->pfnCreateNewModeInfo(hModeSet, &Mode);
+    if (!NT_SUCCESS(St)) {
+        return St;
+    }
+    Mode->Type = D3DKMDT_RMT_GRAPHICS;
+    Mode->Format.Graphics.PrimSurfSize.cx = (LONG)W;
+    Mode->Format.Graphics.PrimSurfSize.cy = (LONG)H;
+    Mode->Format.Graphics.VisibleRegionSize = Mode->Format.Graphics.PrimSurfSize;
+    Mode->Format.Graphics.Stride = W * 4u;
+    Mode->Format.Graphics.PixelFormat = Fmt;
+    Mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
+    Mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
+    St = ModeSetInterface->pfnAddMode(hModeSet, Mode);
+    if (!NT_SUCCESS(St)) {
+        (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);
+        if (St == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+            St = STATUS_SUCCESS;
+        }
+    }
+    return St;
+}
+
+static NTSTATUS AppleDisplayExtAddSourceModes(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const DXGK_VIDPNSOURCEMODESET_INTERFACE *ModeSetInterface,
+    _In_ D3DKMDT_HVIDPNSOURCEMODESET hModeSet)
+{
+    struct { uint32_t W, H; } Unique[32];
+    uint32_t UniqueCount = 0u;
+    uint32_t PrefW = 0u, PrefH = 0u, PrefFpsI = 0u, PrefFpsF = 0u;
+    BOOLEAN HdrSupported = FALSE;
+    uint32_t i, j;
+    NTSTATUS St = STATUS_SUCCESS;
+
+    if (AppleDisplayExtPickPreferredMode(Device, &PrefW, &PrefH, &PrefFpsI, &PrefFpsF, &HdrSupported) &&
+        PrefW > 0u && PrefH > 0u) {
+        Unique[0].W = PrefW;
+        Unique[0].H = PrefH;
+        UniqueCount = 1u;
+    }
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    HdrSupported = AppleDisplayExtGet(Device)->HdrSupported;
+    for (i = 0u; i < AppleDisplayExtGet(Device)->ModeCount && i < APPLE_DISPEXT_MAX_MODES; i++) {
+        const APPLE_DISPEXT_TIMING_MODE *M = &AppleDisplayExtGet(Device)->Modes[i];
+        BOOLEAN Synth = ((M->Reserved[0] & APPLE_DISPEXT_TIMING_FLAG_SYNTHETIC) != 0u);
+        BOOLEAN Dup = FALSE;
+        if (!M->Valid || M->Width == 0u || M->Height == 0u || Synth) {
+            continue;
+        }
+        for (j = 0u; j < UniqueCount; j++) {
+            if (Unique[j].W == M->Width && Unique[j].H == M->Height) {
+                Dup = TRUE;
+                break;
+            }
+        }
+        if (!Dup && UniqueCount < ARRAYSIZE(Unique)) {
+            Unique[UniqueCount].W = M->Width;
+            Unique[UniqueCount].H = M->Height;
+            UniqueCount++;
+        }
+    }
+    if (UniqueCount == 0u && AppleDisplayExtGet(Device)->ActiveWidth > 0u && AppleDisplayExtGet(Device)->ActiveHeight > 0u) {
+        Unique[0].W = AppleDisplayExtGet(Device)->ActiveWidth;
+        Unique[0].H = AppleDisplayExtGet(Device)->ActiveHeight;
+        UniqueCount = 1u;
+    }
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+
+    for (i = 0u; i < UniqueCount && NT_SUCCESS(St); i++) {
+        St = AppleDisplayExtAddOneSourceMode(ModeSetInterface, hModeSet, Unique[i].W, Unique[i].H, D3DDDIFMT_A8R8G8B8);
+        if (NT_SUCCESS(St)) {
+            St = AppleDisplayExtAddOneSourceMode(ModeSetInterface, hModeSet, Unique[i].W, Unique[i].H, D3DDDIFMT_X8R8G8B8);
+        }
+        if (NT_SUCCESS(St) && HdrSupported) {
+            St = AppleDisplayExtAddOneSourceMode(ModeSetInterface, hModeSet, Unique[i].W, Unique[i].H, D3DDDIFMT_A2R10G10B10);
+        }
+        if (NT_SUCCESS(St)) {
+            (VOID)AppleDisplayExtAddOneSourceMode(ModeSetInterface, hModeSet, Unique[i].W, Unique[i].H, D3DDDIFMT_A8B8G8R8);
+        }
+    }
+    return (UniqueCount > 0u) ? St : STATUS_GRAPHICS_NO_AVAILABLE_VIDPN_TARGET;
+}
+
+static NTSTATUS AppleDisplayExtAddTargetModes(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const DXGK_VIDPNTARGETMODESET_INTERFACE *ModeSetInterface,
+    _In_ D3DKMDT_HVIDPNTARGETMODESET hModeSet)
+{
+    APPLE_DISPEXT_TIMING_MODE Copy[APPLE_DISPEXT_MAX_MODES];
+    uint32_t Count = 0u;
+    uint32_t PrefW = 0u, PrefH = 0u, PrefFpsI = 0u, PrefFpsF = 0u;
+    BOOLEAN HdrSupported = FALSE;
+    BOOLEAN HasPref = FALSE;
+    uint32_t i, Added = 0u;
+    NTSTATUS St = STATUS_SUCCESS;
+
+    HasPref = AppleDisplayExtPickPreferredMode(Device, &PrefW, &PrefH, &PrefFpsI, &PrefFpsF, &HdrSupported);
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    Count = AppleDisplayExtGet(Device)->ModeCount;
+    if (Count > APPLE_DISPEXT_MAX_MODES) Count = APPLE_DISPEXT_MAX_MODES;
+    if (Count > 0u) {
+        RtlCopyMemory(Copy, AppleDisplayExtGet(Device)->Modes, Count * sizeof(Copy[0]));
+    }
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+
+    /* Add preferred mode FIRST so AcquireFirstModeInfo in RecommendFunctionalVidPn pins it. */
+    if (HasPref && PrefW > 0u && PrefH > 0u) {
+        D3DKMDT_VIDPN_TARGET_MODE *Mode;
+        St = ModeSetInterface->pfnCreateNewModeInfo(hModeSet, &Mode);
+        if (!NT_SUCCESS(St)) {
+            return St;
+        }
+        AppleDisplayExtFillSignalInfo(PrefW, PrefH, PrefFpsI, PrefFpsF, &Mode->VideoSignalInfo);
+        Mode->Preference = D3DKMDT_MP_PREFERRED;
+        Mode->WireFormatAndPreference.Rgb = 0x2u | (HdrSupported ? 0x4u : 0x0u);
+        Mode->WireFormatAndPreference.YCbCr444 = 0u;
+        Mode->WireFormatAndPreference.YCbCr422 = 0u;
+        Mode->WireFormatAndPreference.YCbCr420 = 0u;
+        Mode->WireFormatAndPreference.Intensity = 0u;
+        St = ModeSetInterface->pfnAddMode(hModeSet, Mode);
+        if (!NT_SUCCESS(St)) {
+            (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);
+            if (St != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+                return St;
+            }
+        }
+        Added++;
+    }
+
+    for (i = 0u; i < Count; i++) {
+        D3DKMDT_VIDPN_TARGET_MODE *Mode;
+        BOOLEAN Synth = ((Copy[i].Reserved[0] & APPLE_DISPEXT_TIMING_FLAG_SYNTHETIC) != 0u);
+        if (!Copy[i].Valid || Copy[i].Width == 0u || Copy[i].Height == 0u || Synth) {
+            continue;
+        }
+        if (HasPref && Copy[i].Width == PrefW && Copy[i].Height == PrefH &&
+            Copy[i].FpsInt == PrefFpsI && Copy[i].FpsFrac == PrefFpsF) {
+            continue;
+        }
+        St = ModeSetInterface->pfnCreateNewModeInfo(hModeSet, &Mode);
+        if (!NT_SUCCESS(St)) {
+            return St;
+        }
+        AppleDisplayExtFillSignalInfo(
+            Copy[i].Width, Copy[i].Height, Copy[i].FpsInt, Copy[i].FpsFrac, &Mode->VideoSignalInfo);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wbitfield-constant-conversion"
+        Mode->Preference = D3DKMDT_MP_NOTPREFERRED;
+#pragma clang diagnostic pop
+        Mode->WireFormatAndPreference.Rgb = 0x2u | (HdrSupported ? 0x4u : 0x0u);
+        Mode->WireFormatAndPreference.YCbCr444 = 0u;
+        Mode->WireFormatAndPreference.YCbCr422 = 0u;
+        Mode->WireFormatAndPreference.YCbCr420 = 0u;
+        Mode->WireFormatAndPreference.Intensity = 0u;
+        St = ModeSetInterface->pfnAddMode(hModeSet, Mode);
+        if (!NT_SUCCESS(St)) {
+            (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);
+            if (St == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+                St = STATUS_SUCCESS;
+                Added++;
+            } else {
+                return St;
+            }
+        } else {
+            Added++;
+        }
+    }
+    return (Added > 0u) ? STATUS_SUCCESS : STATUS_GRAPHICS_NO_AVAILABLE_VIDPN_TARGET;
+}
+
+static NTSTATUS AppleDisplayExtValidatePath(
+    _In_ const D3DKMDT_VIDPN_PRESENT_PATH *Path, _In_ BOOLEAN AllowUnpinned)
+{
+    BOOLEAN ScalingOk;
+    BOOLEAN RotationOk;
+
+    if (Path == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Path->VidPnSourceId != APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
+    }
+    if (Path->VidPnTargetId != APPLE_DISPLAY_EXT_VIDPN_TARGET_ID) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    }
+    if (Path->GammaRamp.Type != D3DDDI_GAMMARAMP_DEFAULT) {
+        return STATUS_GRAPHICS_GAMMA_RAMP_NOT_SUPPORTED;
+    }
+    ScalingOk = Path->ContentTransformation.Scaling == D3DKMDT_VPPS_IDENTITY ||
+                Path->ContentTransformation.Scaling == D3DKMDT_VPPS_NOTSPECIFIED ||
+                Path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNINITIALIZED ||
+                (AllowUnpinned && Path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED);
+    RotationOk = Path->ContentTransformation.Rotation == D3DKMDT_VPPR_IDENTITY ||
+                 Path->ContentTransformation.Rotation == D3DKMDT_VPPR_NOTSPECIFIED ||
+                 Path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNINITIALIZED ||
+                 (AllowUnpinned && Path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED);
+    return (ScalingOk && RotationOk) ? STATUS_SUCCESS : STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+}
+
+static BOOLEAN AppleDisplayExtSourceModeMatches(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const D3DKMDT_VIDPN_SOURCE_MODE *Mode)
+{
+    uint32_t i;
+    BOOLEAN Match = FALSE;
+    uint32_t W, H;
+    D3DDDIFORMAT Fmt;
+
+    if (Mode == NULL || Mode->Type != D3DKMDT_RMT_GRAPHICS) {
+        return FALSE;
+    }
+    W = (uint32_t)Mode->Format.Graphics.PrimSurfSize.cx;
+    H = (uint32_t)Mode->Format.Graphics.PrimSurfSize.cy;
+    Fmt = Mode->Format.Graphics.PixelFormat;
+    if (W == 0u || H == 0u ||
+        Mode->Format.Graphics.VisibleRegionSize.cx != W ||
+        Mode->Format.Graphics.VisibleRegionSize.cy != H ||
+        (Mode->Format.Graphics.Stride != 0u && Mode->Format.Graphics.Stride < W * 4u)) {
+        return FALSE;
+    }
+    if (Fmt != D3DDDIFMT_A8R8G8B8 && Fmt != D3DDDIFMT_X8R8G8B8 &&
+        Fmt != D3DDDIFMT_A8B8G8R8 && Fmt != D3DDDIFMT_A2R10G10B10) {
+        return FALSE;
+    }
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    if (Fmt == D3DDDIFMT_A2R10G10B10 && !AppleDisplayExtGet(Device)->HdrSupported) {
+        ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+        return FALSE;
+    }
+    for (i = 0u; i < AppleDisplayExtGet(Device)->ModeCount && i < APPLE_DISPEXT_MAX_MODES; i++) {
+        const APPLE_DISPEXT_TIMING_MODE *M = &AppleDisplayExtGet(Device)->Modes[i];
+        BOOLEAN Synth = ((M->Reserved[0] & APPLE_DISPEXT_TIMING_FLAG_SYNTHETIC) != 0u);
+        if (M->Valid && !Synth && M->Width == W && M->Height == H) {
+            Match = TRUE;
+            break;
+        }
+    }
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    return Match;
+}
+
+static BOOLEAN AppleDisplayExtTargetModeMatches(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const D3DKMDT_VIDPN_TARGET_MODE *Mode,
+    _Out_opt_ uint32_t *OutW, _Out_opt_ uint32_t *OutH,
+    _Out_opt_ uint32_t *OutFpsInt, _Out_opt_ uint32_t *OutFpsFrac)
+{
+    uint32_t W, H, ReqMilli;
+    uint32_t i;
+    BOOLEAN Match = FALSE;
+
+    if (Mode == NULL) {
+        return FALSE;
+    }
+    W = (uint32_t)Mode->VideoSignalInfo.ActiveSize.cx;
+    H = (uint32_t)Mode->VideoSignalInfo.ActiveSize.cy;
+    if (W == 0u || H == 0u || Mode->VideoSignalInfo.VSyncFreq.Denominator == 0u) {
+        return FALSE;
+    }
+    ReqMilli = (uint32_t)(((ULONGLONG)Mode->VideoSignalInfo.VSyncFreq.Numerator * 1000ull) /
+                          (ULONGLONG)Mode->VideoSignalInfo.VSyncFreq.Denominator);
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    for (i = 0u; i < AppleDisplayExtGet(Device)->ModeCount && i < APPLE_DISPEXT_MAX_MODES; i++) {
+        const APPLE_DISPEXT_TIMING_MODE *M = &AppleDisplayExtGet(Device)->Modes[i];
+        BOOLEAN Synth = ((M->Reserved[0] & APPLE_DISPEXT_TIMING_FLAG_SYNTHETIC) != 0u);
+        uint32_t Milli, Diff;
+        if (!M->Valid || Synth || M->Width != W || M->Height != H) {
+            continue;
+        }
+        Milli = AppleDisplayExtMilliHz(M->FpsInt, M->FpsFrac);
+        Diff = (Milli >= ReqMilli) ? (Milli - ReqMilli) : (ReqMilli - Milli);
+        if (Diff <= 150u) {
+            Match = TRUE;
+            if (OutW != NULL) *OutW = M->Width;
+            if (OutH != NULL) *OutH = M->Height;
+            if (OutFpsInt != NULL) *OutFpsInt = M->FpsInt;
+            if (OutFpsFrac != NULL) *OutFpsFrac = M->FpsFrac;
+            break;
+        }
+    }
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    return Match;
+}
+
+static NTSTATUS AppleDisplayExtRecommendMonitorModes(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const DXGKARG_RECOMMENDMONITORMODES *Args)
+{
+    APPLE_DISPEXT_TIMING_MODE Copy[APPLE_DISPEXT_MAX_MODES];
+    uint32_t Count = 0u;
+    uint32_t PrefW = 0u, PrefH = 0u, PrefFpsI = 0u, PrefFpsF = 0u;
+    BOOLEAN HdrSupported = FALSE;
+    const DXGK_MONITORSOURCEMODESET_INTERFACE *If = Args->pMonitorSourceModeSetInterface;
+    uint32_t i;
+
+    if (!AppleDisplayExtPickPreferredMode(Device, &PrefW, &PrefH, &PrefFpsI, &PrefFpsF, &HdrSupported)) {
+        return STATUS_SUCCESS;
+    }
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    Count = AppleDisplayExtGet(Device)->ModeCount;
+    if (Count > APPLE_DISPEXT_MAX_MODES) Count = APPLE_DISPEXT_MAX_MODES;
+    if (Count > 0u) {
+        RtlCopyMemory(Copy, AppleDisplayExtGet(Device)->Modes, Count * sizeof(Copy[0]));
+    }
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+
+    for (i = 0u; i < Count; i++) {
+        D3DKMDT_MONITOR_SOURCE_MODE *Mode;
+        const D3DKMDT_MONITOR_SOURCE_MODE *Existing = NULL;
+        BOOLEAN Synth = ((Copy[i].Reserved[0] & APPLE_DISPEXT_TIMING_FLAG_SYNTHETIC) != 0u);
+        BOOLEAN Exists = FALSE;
+        uint32_t CandMilli;
+        NTSTATUS St;
+        if (!Copy[i].Valid || Synth || Copy[i].Width == 0u || Copy[i].Height == 0u) {
+            continue;
+        }
+        CandMilli = AppleDisplayExtMilliHz(Copy[i].FpsInt, Copy[i].FpsFrac);
+        for (St = If->pfnAcquireFirstModeInfo(Args->hMonitorSourceModeSet, &Existing);
+             St == STATUS_SUCCESS && Existing != NULL;) {
+            const D3DKMDT_MONITOR_SOURCE_MODE *Next = NULL;
+            if ((uint32_t)Existing->VideoSignalInfo.ActiveSize.cx == Copy[i].Width &&
+                (uint32_t)Existing->VideoSignalInfo.ActiveSize.cy == Copy[i].Height &&
+                Existing->VideoSignalInfo.VSyncFreq.Denominator != 0u) {
+                uint32_t ExMilli = (uint32_t)(((ULONGLONG)Existing->VideoSignalInfo.VSyncFreq.Numerator * 1000ull) /
+                                              (ULONGLONG)Existing->VideoSignalInfo.VSyncFreq.Denominator);
+                uint32_t Diff = (ExMilli >= CandMilli) ? (ExMilli - CandMilli) : (CandMilli - ExMilli);
+                if (Diff <= 150u) {
+                    Exists = TRUE;
+                }
+            }
+            St = If->pfnAcquireNextModeInfo(Args->hMonitorSourceModeSet, Existing, &Next);
+            (VOID)If->pfnReleaseModeInfo(Args->hMonitorSourceModeSet, Existing);
+            Existing = Next;
+            if (Exists || St == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
+                if (Existing != NULL) {
+                    (VOID)If->pfnReleaseModeInfo(Args->hMonitorSourceModeSet, Existing);
+                }
+                break;
+            }
+        }
+        if (Exists) {
+            continue;
+        }
+        St = If->pfnCreateNewModeInfo(Args->hMonitorSourceModeSet, &Mode);
+        if (!NT_SUCCESS(St)) {
+            return St;
+        }
+        AppleDisplayExtFillSignalInfo(
+            Copy[i].Width, Copy[i].Height, Copy[i].FpsInt, Copy[i].FpsFrac, &Mode->VideoSignalInfo);
+        Mode->Origin = D3DKMDT_MCO_DRIVER;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wbitfield-constant-conversion"
+        Mode->Preference = (Copy[i].Width == PrefW && Copy[i].Height == PrefH &&
+                            Copy[i].FpsInt == PrefFpsI && Copy[i].FpsFrac == PrefFpsF)
+                               ? D3DKMDT_MP_PREFERRED
+                               : D3DKMDT_MP_NOTPREFERRED;
+#pragma clang diagnostic pop
+        Mode->ColorBasis = D3DKMDT_CB_SRGB;
+        Mode->ColorCoeffDynamicRanges.FirstChannel = HdrSupported ? 10u : 8u;
+        Mode->ColorCoeffDynamicRanges.SecondChannel = HdrSupported ? 10u : 8u;
+        Mode->ColorCoeffDynamicRanges.ThirdChannel = HdrSupported ? 10u : 8u;
+        Mode->ColorCoeffDynamicRanges.FourthChannel = 0u;
+        St = If->pfnAddMode(Args->hMonitorSourceModeSet, Mode);
+        if (!NT_SUCCESS(St)) {
+            (VOID)If->pfnReleaseModeInfo(Args->hMonitorSourceModeSet, Mode);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AppleDisplayExtEnumCofuncPath(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const DXGKARG_ENUMVIDPNCOFUNCMODALITY *EnumArgs,
+    _In_ const DXGK_VIDPN_INTERFACE *VidPnInterface,
+    _In_ D3DKMDT_HVIDPNTOPOLOGY hTopology,
+    _In_ const DXGK_VIDPNTOPOLOGY_INTERFACE *TopologyInterface,
+    _In_ const D3DKMDT_VIDPN_PRESENT_PATH *Path)
+{
+    NTSTATUS St;
+    D3DKMDT_HVIDPNSOURCEMODESET hSrc = 0;
+    const DXGK_VIDPNSOURCEMODESET_INTERFACE *SrcIf = NULL;
+    const D3DKMDT_VIDPN_SOURCE_MODE *PinnedSrc = NULL;
+    D3DKMDT_HVIDPNTARGETMODESET hTgt = 0;
+    const DXGK_VIDPNTARGETMODESET_INTERFACE *TgtIf = NULL;
+    const D3DKMDT_VIDPN_TARGET_MODE *PinnedTgt = NULL;
+    D3DKMDT_VIDPN_PRESENT_PATH ModPath = *Path;
+    BOOLEAN Changed = FALSE;
+
+    St = AppleDisplayExtValidatePath(Path, TRUE);
+    if (!NT_SUCCESS(St)) {
+        return St;
+    }
+    St = VidPnInterface->pfnAcquireSourceModeSet(EnumArgs->hConstrainingVidPn, Path->VidPnSourceId, &hSrc, &SrcIf);
+    if (!NT_SUCCESS(St)) {
+        return St;
+    }
+    (VOID)SrcIf->pfnAcquirePinnedModeInfo(hSrc, &PinnedSrc);
+    if (PinnedSrc != NULL) {
+        (VOID)SrcIf->pfnReleaseModeInfo(hSrc, PinnedSrc);
+        (VOID)VidPnInterface->pfnReleaseSourceModeSet(EnumArgs->hConstrainingVidPn, hSrc);
+    } else if (!(EnumArgs->EnumPivotType == D3DKMDT_EPT_VIDPNSOURCE &&
+                 EnumArgs->EnumPivot.VidPnSourceId == Path->VidPnSourceId)) {
+        D3DKMDT_HVIDPNSOURCEMODESET hNew = 0;
+        const DXGK_VIDPNSOURCEMODESET_INTERFACE *NewIf = NULL;
+        (VOID)VidPnInterface->pfnReleaseSourceModeSet(EnumArgs->hConstrainingVidPn, hSrc);
+        St = VidPnInterface->pfnCreateNewSourceModeSet(EnumArgs->hConstrainingVidPn, Path->VidPnSourceId, &hNew, &NewIf);
+        if (!NT_SUCCESS(St)) return St;
+        St = AppleDisplayExtAddSourceModes(Device, NewIf, hNew);
+        if (NT_SUCCESS(St)) {
+            St = VidPnInterface->pfnAssignSourceModeSet(EnumArgs->hConstrainingVidPn, Path->VidPnSourceId, hNew);
+            if (!AppleDisplaySourceModeSetWasConsumed(St)) {
+                (VOID)VidPnInterface->pfnReleaseSourceModeSet(EnumArgs->hConstrainingVidPn, hNew);
+            }
+        } else {
+            (VOID)VidPnInterface->pfnReleaseSourceModeSet(EnumArgs->hConstrainingVidPn, hNew);
+        }
+        if (!NT_SUCCESS(St)) return St;
+    } else {
+        (VOID)VidPnInterface->pfnReleaseSourceModeSet(EnumArgs->hConstrainingVidPn, hSrc);
+    }
+
+    St = VidPnInterface->pfnAcquireTargetModeSet(EnumArgs->hConstrainingVidPn, Path->VidPnTargetId, &hTgt, &TgtIf);
+    if (!NT_SUCCESS(St)) {
+        return St;
+    }
+    (VOID)TgtIf->pfnAcquirePinnedModeInfo(hTgt, &PinnedTgt);
+    if (PinnedTgt != NULL) {
+        (VOID)TgtIf->pfnReleaseModeInfo(hTgt, PinnedTgt);
+        (VOID)VidPnInterface->pfnReleaseTargetModeSet(EnumArgs->hConstrainingVidPn, hTgt);
+    } else if (!(EnumArgs->EnumPivotType == D3DKMDT_EPT_VIDPNTARGET &&
+                 EnumArgs->EnumPivot.VidPnTargetId == Path->VidPnTargetId)) {
+        D3DKMDT_HVIDPNTARGETMODESET hNew = 0;
+        const DXGK_VIDPNTARGETMODESET_INTERFACE *NewIf = NULL;
+        (VOID)VidPnInterface->pfnReleaseTargetModeSet(EnumArgs->hConstrainingVidPn, hTgt);
+        St = VidPnInterface->pfnCreateNewTargetModeSet(EnumArgs->hConstrainingVidPn, Path->VidPnTargetId, &hNew, &NewIf);
+        if (!NT_SUCCESS(St)) return St;
+        St = AppleDisplayExtAddTargetModes(Device, NewIf, hNew);
+        if (NT_SUCCESS(St)) {
+            St = VidPnInterface->pfnAssignTargetModeSet(EnumArgs->hConstrainingVidPn, Path->VidPnTargetId, hNew);
+            if (!AppleDisplayTargetModeSetWasConsumed(St)) {
+                (VOID)VidPnInterface->pfnReleaseTargetModeSet(EnumArgs->hConstrainingVidPn, hNew);
+            }
+        } else {
+            (VOID)VidPnInterface->pfnReleaseTargetModeSet(EnumArgs->hConstrainingVidPn, hNew);
+        }
+        if (!NT_SUCCESS(St)) return St;
+    } else {
+        (VOID)VidPnInterface->pfnReleaseTargetModeSet(EnumArgs->hConstrainingVidPn, hTgt);
+    }
+
+    if (ModPath.ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED &&
+        !(EnumArgs->EnumPivotType == D3DKMDT_EPT_SCALING &&
+          EnumArgs->EnumPivot.VidPnSourceId == Path->VidPnSourceId &&
+          EnumArgs->EnumPivot.VidPnTargetId == Path->VidPnTargetId)) {
+        RtlZeroMemory(&ModPath.ContentTransformation.ScalingSupport,
+                      sizeof(ModPath.ContentTransformation.ScalingSupport));
+        ModPath.ContentTransformation.ScalingSupport.Identity = 1;
+        if (AppleDisplayScalingSupportMask(&ModPath.ContentTransformation.ScalingSupport) !=
+            AppleDisplayScalingSupportMask(&Path->ContentTransformation.ScalingSupport)) {
+            Changed = TRUE;
+        }
+    }
+    if (ModPath.ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED &&
+        !(EnumArgs->EnumPivotType == D3DKMDT_EPT_ROTATION &&
+          EnumArgs->EnumPivot.VidPnSourceId == Path->VidPnSourceId &&
+          EnumArgs->EnumPivot.VidPnTargetId == Path->VidPnTargetId)) {
+        RtlZeroMemory(&ModPath.ContentTransformation.RotationSupport,
+                      sizeof(ModPath.ContentTransformation.RotationSupport));
+        ModPath.ContentTransformation.RotationSupport.Identity = 1;
+        ModPath.ContentTransformation.RotationSupport.Offset0 = 1;
+        if (AppleDisplayRotationSupportMask(&ModPath.ContentTransformation.RotationSupport) !=
+            AppleDisplayRotationSupportMask(&Path->ContentTransformation.RotationSupport)) {
+            Changed = TRUE;
+        }
+    }
+    if (Changed && !AppleDisplayExtGet(Device)->PathEverLive) {
+        St = TopologyInterface->pfnUpdatePathSupportInfo(hTopology, &ModPath);
+        if (!NT_SUCCESS(St)) return St;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AppleDisplayExtHandleCommit(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ BOOLEAN PresentInVidPn,
+    _In_ const DXGK_VIDPN_INTERFACE *VidPnInterface,
+    _In_ D3DKMDT_HVIDPN hVidPn,
+    _In_ D3DKMDT_HVIDPNTOPOLOGY hTopology,
+    _In_ const DXGK_VIDPNTOPOLOGY_INTERFACE *TopologyInterface)
+{
+    VOID (*Cb)(PVOID, BOOLEAN, BOOLEAN) = NULL;
+    PVOID CbCtx = NULL;
+    BOOLEAN Connected = FALSE;
+    APPLE_DISPEXT_KERNEL_INTERFACE_V1 ExtIf;
+    BOOLEAN HasIf = FALSE;
+
+    if (!PresentInVidPn) {
+        BOOLEAN WasCommitted = FALSE;
+        ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+        WasCommitted = AppleDisplayExtGet(Device)->Committed;
+        Connected = AppleDisplayExtGet(Device)->Connected;
+        AppleDisplayExtGet(Device)->Committed = FALSE;
+        Cb = AppleDisplayExtGet(Device)->OnStateChanged;
+        CbCtx = AppleDisplayExtGet(Device)->OnStateChangedCtx;
+        ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+        if (WasCommitted && Connected) {
+            (VOID)AppleDisplayLibraryExtSetBlank(Device, TRUE);
+        }
+        if (Cb != NULL) {
+            Cb(CbCtx, Connected, FALSE);
+        }
+        return STATUS_SUCCESS;
+    }
+
+    {
+        D3DKMDT_HVIDPNSOURCEMODESET hSrc = 0;
+        const DXGK_VIDPNSOURCEMODESET_INTERFACE *SrcIf = NULL;
+        const D3DKMDT_VIDPN_SOURCE_MODE *PinnedSrc = NULL;
+        D3DKMDT_HVIDPNTARGETMODESET hTgt = 0;
+        const DXGK_VIDPNTARGETMODESET_INTERFACE *TgtIf = NULL;
+        const D3DKMDT_VIDPN_TARGET_MODE *PinnedTgt = NULL;
+        const D3DKMDT_VIDPN_PRESENT_PATH *Path = NULL;
+        uint32_t W = 0u, H = 0u, FpsI = 60u, FpsF = 0u, Milli;
+        D3DDDIFORMAT Fmt = D3DDDIFMT_A8R8G8B8;
+        BOOLEAN WantHdr = FALSE;
+        NTSTATUS St;
+
+        St = VidPnInterface->pfnAcquireSourceModeSet(hVidPn, APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID, &hSrc, &SrcIf);
+        if (!NT_SUCCESS(St)) return St;
+        St = SrcIf->pfnAcquirePinnedModeInfo(hSrc, &PinnedSrc);
+        if (!NT_SUCCESS(St) || PinnedSrc == NULL || !AppleDisplayExtSourceModeMatches(Device, PinnedSrc)) {
+            if (PinnedSrc != NULL) (VOID)SrcIf->pfnReleaseModeInfo(hSrc, PinnedSrc);
+            (VOID)VidPnInterface->pfnReleaseSourceModeSet(hVidPn, hSrc);
+            return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+        }
+        Fmt = PinnedSrc->Format.Graphics.PixelFormat;
+        WantHdr = (Fmt == D3DDDIFMT_A2R10G10B10);
+        (VOID)SrcIf->pfnReleaseModeInfo(hSrc, PinnedSrc);
+        (VOID)VidPnInterface->pfnReleaseSourceModeSet(hVidPn, hSrc);
+
+        St = VidPnInterface->pfnAcquireTargetModeSet(hVidPn, APPLE_DISPLAY_EXT_VIDPN_TARGET_ID, &hTgt, &TgtIf);
+        if (!NT_SUCCESS(St)) return St;
+        St = TgtIf->pfnAcquirePinnedModeInfo(hTgt, &PinnedTgt);
+        if (!NT_SUCCESS(St) || PinnedTgt == NULL ||
+            !AppleDisplayExtTargetModeMatches(Device, PinnedTgt, &W, &H, &FpsI, &FpsF)) {
+            if (PinnedTgt != NULL) (VOID)TgtIf->pfnReleaseModeInfo(hTgt, PinnedTgt);
+            (VOID)VidPnInterface->pfnReleaseTargetModeSet(hVidPn, hTgt);
+            return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
+        }
+        (VOID)TgtIf->pfnReleaseModeInfo(hTgt, PinnedTgt);
+        (VOID)VidPnInterface->pfnReleaseTargetModeSet(hVidPn, hTgt);
+
+        St = TopologyInterface->pfnAcquirePathInfo(
+            hTopology, APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID, APPLE_DISPLAY_EXT_VIDPN_TARGET_ID, &Path);
+        if (!NT_SUCCESS(St)) return St;
+        St = AppleDisplayExtValidatePath(Path, FALSE);
+        (VOID)TopologyInterface->pfnReleasePathInfo(hTopology, Path);
+        if (!NT_SUCCESS(St)) return St;
+
+        HasIf = AppleDisplayLibraryGetExtInterface(Device, &ExtIf);
+        if (HasIf) {
+            St = ExtIf.SetMode(ExtIf.Context, W, H, FpsI, (uint16_t)FpsF, WantHdr);
+            ExtIf.Dereference(ExtIf.Context);
+            if (!NT_SUCCESS(St)) {
+                return St;
+            }
+        }
+        Milli = AppleDisplayExtMilliHz(FpsI, FpsF);
+        ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+        AppleDisplayExtGet(Device)->PathEverLive = TRUE;
+        AppleDisplayExtGet(Device)->Committed = TRUE;
+        AppleDisplayExtGet(Device)->CommittedWidth = W;
+        AppleDisplayExtGet(Device)->CommittedHeight = H;
+        AppleDisplayExtGet(Device)->CommittedFpsInt = FpsI;
+        AppleDisplayExtGet(Device)->CommittedFpsFrac = FpsF;
+        AppleDisplayExtGet(Device)->CommittedFormat = Fmt;
+        AppleDisplayExtGet(Device)->HdrActive = WantHdr;
+        {
+            ULONG Div = AppleDisplayGcdUlong(Milli, 1000u);
+            AppleDisplayExtGet(Device)->CommittedVsyncNum = Milli / Div;
+            AppleDisplayExtGet(Device)->CommittedVsyncDen = 1000u / Div;
+        }
+        AppleDisplayExtGet(Device)->CommittedVsyncPeriod100ns = (uint32_t)(10000000000ull / (ULONGLONG)Milli);
+        Connected = AppleDisplayExtGet(Device)->Connected;
+        Cb = AppleDisplayExtGet(Device)->OnStateChanged;
+        CbCtx = AppleDisplayExtGet(Device)->OnStateChangedCtx;
+        ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+        if (Cb != NULL) {
+            Cb(CbCtx, Connected, TRUE);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID AppleDisplayExtIndicateChildStatus(_In_ PAPPLE_DISPLAY_DEVICE Device, _In_ BOOLEAN Connected)
+{
+    DXGK_CHILD_STATUS ChildStatus;
+    if (Device == NULL || Device->DxgkInterface.DxgkCbIndicateChildStatus == NULL) {
+        return;
+    }
+    RtlZeroMemory(&ChildStatus, sizeof(ChildStatus));
+    ChildStatus.Type = StatusConnection;
+    ChildStatus.ChildUid = APPLE_DISPLAY_EXT_CHILD_UID;
+    ChildStatus.HotPlug.Connected = Connected;
+    (VOID)Device->DxgkInterface.DxgkCbIndicateChildStatus(
+        Device->DxgkInterface.DeviceHandle, &ChildStatus);
+}
+
+static VOID AppleDisplayExtRefreshAndNotify(_Inout_ PAPPLE_DISPLAY_DEVICE Device, _In_ BOOLEAN HintConnected)
+{
+    APPLE_DISPEXT_KERNEL_INTERFACE_V1 ExtIf;
+    APPLE_DISPEXT_KERNEL_SNAPSHOT Snap;
+    VOID (*Cb)(PVOID, BOOLEAN, BOOLEAN) = NULL;
+    PVOID CbCtx = NULL;
+    BOOLEAN Connected = FALSE;
+    BOOLEAN Committed = FALSE;
+    BOOLEAN WasConnected = FALSE;
+
+    if (!AppleDisplayLibraryGetExtInterface(Device, &ExtIf)) {
+        return;
+    }
+    RtlZeroMemory(&Snap, sizeof(Snap));
+    if (NT_SUCCESS(ExtIf.QuerySnapshot(ExtIf.Context, &Snap))) {
+        Connected = Snap.Connected;
+    } else {
+        Connected = HintConnected;
+    }
+    ExtIf.Dereference(ExtIf.Context);
+
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    WasConnected = AppleDisplayExtGet(Device)->Connected;
+    AppleDisplayExtGet(Device)->Connected = Connected;
+    if (Connected && Snap.ModeCount > 0u) {
+        AppleDisplayExtGet(Device)->IomfbActive = Snap.IomfbActive;
+        AppleDisplayExtGet(Device)->HdrSupported = Snap.HdrSupported;
+        AppleDisplayExtGet(Device)->HdrActive = Snap.HdrActive;
+        AppleDisplayExtGet(Device)->ModeGeneration = Snap.ModeGeneration;
+        AppleDisplayExtGet(Device)->EdidLength = (Snap.EdidLength <= APPLE_DISPEXT_MAX_EDID_BYTES)
+                                     ? Snap.EdidLength
+                                     : APPLE_DISPEXT_MAX_EDID_BYTES;
+        if (AppleDisplayExtGet(Device)->EdidLength > 0u) {
+            RtlCopyMemory(AppleDisplayExtGet(Device)->Edid, Snap.Edid, AppleDisplayExtGet(Device)->EdidLength);
+        }
+        AppleDisplayExtGet(Device)->ModeCount = (Snap.ModeCount <= APPLE_DISPEXT_MAX_MODES)
+                                    ? Snap.ModeCount
+                                    : APPLE_DISPEXT_MAX_MODES;
+        RtlCopyMemory(AppleDisplayExtGet(Device)->Modes, Snap.Modes,
+                      AppleDisplayExtGet(Device)->ModeCount * sizeof(AppleDisplayExtGet(Device)->Modes[0]));
+        AppleDisplayExtGet(Device)->ActiveWidth = Snap.ActiveWidth;
+        AppleDisplayExtGet(Device)->ActiveHeight = Snap.ActiveHeight;
+        AppleDisplayExtGet(Device)->ActiveFpsInt = Snap.ActiveFpsInt;
+        AppleDisplayExtGet(Device)->ActiveFpsFrac = Snap.ActiveFpsFrac;
+    } else if (!Connected) {
+        AppleDisplayExtGet(Device)->Committed = FALSE;
+        AppleDisplayExtGet(Device)->ModeCount = 0u;
+        AppleDisplayExtGet(Device)->EdidLength = 0u;
+    }
+    Committed = AppleDisplayExtGet(Device)->Committed;
+    Cb = AppleDisplayExtGet(Device)->OnStateChanged;
+    CbCtx = AppleDisplayExtGet(Device)->OnStateChangedCtx;
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+
+    if (Cb != NULL) {
+        Cb(CbCtx, Connected, Committed);
+    }
+    if (Connected != WasConnected) {
+        AppleDisplayExtIndicateChildStatus(Device, Connected);
+    }
+}
+
+static VOID AppleDisplayExtHotplugWorkRoutine(_In_ PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = (PAPPLE_DISPLAY_DEVICE)Context;
+    BOOLEAN Connected = (InterlockedCompareExchange(&AppleDisplayExtGet(Device)->PendingConnected, 0, 0) != 0);
+    InterlockedExchange(&AppleDisplayExtGet(Device)->HotplugWorkQueued, 0);
+    AppleDisplayExtRefreshAndNotify(Device, Connected);
+    ExReleaseRundownProtection(&AppleDisplayExtGet(Device)->HotplugRundown);
+}
+
+static VOID AppleDisplayExtHotplugCallback(_In_opt_ PVOID Context, _In_ BOOLEAN Connected)
+{
+    PAPPLE_DISPLAY_DEVICE Device = (PAPPLE_DISPLAY_DEVICE)Context;
+    if (Device == NULL) return;
+    InterlockedExchange(&AppleDisplayExtGet(Device)->PendingConnected, Connected ? 1 : 0);
+    if (!ExAcquireRundownProtection(&AppleDisplayExtGet(Device)->HotplugRundown)) {
+        return;
+    }
+    if (InterlockedCompareExchange(&AppleDisplayExtGet(Device)->HotplugWorkQueued, 1, 0) == 0) {
+        ExQueueWorkItem(&AppleDisplayExtGet(Device)->HotplugWorkItem, DelayedWorkQueue);
+    } else {
+        ExReleaseRundownProtection(&AppleDisplayExtGet(Device)->HotplugRundown);
+    }
+}
+
+static VOID AppleDisplayExtAttachWorkRoutine(_In_ PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = (PAPPLE_DISPLAY_DEVICE)Context;
+    UNICODE_STRING DevName;
+    PFILE_OBJECT FileObj = NULL;
+    PDEVICE_OBJECT DevObj = NULL;
+    APPLE_DISPEXT_KERNEL_INTERFACE_V1 ExtIf;
+    IO_STATUS_BLOCK IoStatus;
+    KEVENT Event;
+    PIRP Irp;
+    NTSTATUS St;
+    BOOLEAN InitConn = FALSE;
+
+    InterlockedExchange(&AppleDisplayExtGet(Device)->AttachWorkQueued, 0);
+    if (!Device->Started || Device->ScanoutQuiescing || AppleDisplayExtGet(Device)->Attached ||
+        AppleDisplayExtGet(Device)->DisabledByRegistry) {
+        ExReleaseRundownProtection(&AppleDisplayExtGet(Device)->HotplugRundown);
+        return;
+    }
+    RtlInitUnicodeString(&DevName, APPLE_DISPEXT_NT_DEVICE_NAME);
+    St = IoGetDeviceObjectPointer(&DevName, FILE_READ_DATA, &FileObj, &DevObj);
+    if (!NT_SUCCESS(St)) {
+        goto ReArm;
+    }
+    RtlZeroMemory(&ExtIf, sizeof(ExtIf));
+    RtlZeroMemory(&IoStatus, sizeof(IoStatus));
+    KeInitializeEvent(&Event, NotificationEvent, FALSE);
+    Irp = IoBuildDeviceIoControlRequest(
+        IOCTL_APPLE_DISPEXT_GET_KERNEL_INTERFACE,
+        DevObj, NULL, 0u, &ExtIf, sizeof(ExtIf), TRUE, &Event, &IoStatus);
+    if (Irp == NULL) {
+        ObDereferenceObject(FileObj);
+        goto ReArm;
+    }
+    St = IoCallDriver(DevObj, Irp);
+    if (St == STATUS_PENDING) {
+        (VOID)KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+        St = IoStatus.Status;
+    }
+    if (!NT_SUCCESS(St) || ExtIf.Version != APPLE_DISPEXT_KERNEL_INTERFACE_VERSION_1 ||
+        ExtIf.Size < sizeof(ExtIf) || ExtIf.RegisterClient == NULL) {
+        if (NT_SUCCESS(St) && ExtIf.Dereference != NULL) {
+            ExtIf.Dereference(ExtIf.Context);
+        }
+        ObDereferenceObject(FileObj);
+        goto ReArm;
+    }
+
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    AppleDisplayExtGet(Device)->FileObj = FileObj;
+    AppleDisplayExtGet(Device)->DevObj = DevObj;
+    AppleDisplayExtGet(Device)->If = ExtIf;
+    AppleDisplayExtGet(Device)->Attached = TRUE;
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+
+    St = ExtIf.RegisterClient(ExtIf.Context, AppleDisplayExtHotplugCallback, Device, &InitConn);
+    if (NT_SUCCESS(St) && InitConn) {
+        AppleDisplayExtRefreshAndNotify(Device, TRUE);
+    }
+    ExReleaseRundownProtection(&AppleDisplayExtGet(Device)->HotplugRundown);
+    return;
+
+ReArm:
+    if (AppleDisplayExtGet(Device)->AttachTimer != NULL && !Device->ScanoutQuiescing) {
+        LARGE_INTEGER Due;
+        Due.QuadPart = -(2000LL * 10000LL);
+        (VOID)ExSetTimer(AppleDisplayExtGet(Device)->AttachTimer, Due.QuadPart, 0, NULL);
+    }
+    ExReleaseRundownProtection(&AppleDisplayExtGet(Device)->HotplugRundown);
+}
+
+static VOID AppleDisplayExtAttachTimerCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = (PAPPLE_DISPLAY_DEVICE)Context;
+    UNREFERENCED_PARAMETER(Timer);
+    if (Device == NULL || AppleDisplayExtGet(Device)->Attached || Device->ScanoutQuiescing) {
+        return;
+    }
+    if (!ExAcquireRundownProtection(&AppleDisplayExtGet(Device)->HotplugRundown)) {
+        return;
+    }
+    if (InterlockedCompareExchange(&AppleDisplayExtGet(Device)->AttachWorkQueued, 1, 0) == 0) {
+        ExQueueWorkItem(&AppleDisplayExtGet(Device)->AttachWorkItem, DelayedWorkQueue);
+    } else {
+        ExReleaseRundownProtection(&AppleDisplayExtGet(Device)->HotplugRundown);
+    }
+}
+
+static BOOLEAN AppleDisplayExtReadDisabledRegistry(_In_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    HANDLE Key = NULL;
+    ULONG Value = 0u;
+    UNICODE_STRING ValName;
+    UCHAR Buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    ULONG ResLen = 0u;
+    NTSTATUS St;
+
+    if (Device == NULL || Device->PhysicalDeviceObject == NULL) {
+        return FALSE;
+    }
+    St = IoOpenDeviceRegistryKey(
+        Device->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER, KEY_READ, &Key);
+    if (!NT_SUCCESS(St)) {
+        return FALSE;
+    }
+    RtlInitUnicodeString(&ValName, L"DisableNativeExtDisplay");
+    St = ZwQueryValueKey(Key, &ValName, KeyValuePartialInformation, Buf, sizeof(Buf), &ResLen);
+    if (NT_SUCCESS(St)) {
+        PKEY_VALUE_PARTIAL_INFORMATION Info = (PKEY_VALUE_PARTIAL_INFORMATION)Buf;
+        if (Info->Type == REG_DWORD && Info->DataLength >= sizeof(ULONG)) {
+            RtlCopyMemory(&Value, Info->Data, sizeof(ULONG));
+        }
+    }
+    ZwClose(Key);
+    return (Value != 0u);
+}
+
+static VOID AppleDisplayExtInitStorage(_Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (!g_AppleDisplayExtStateInited) {
+        RtlZeroMemory(&g_AppleDisplayExtState, sizeof(g_AppleDisplayExtState));
+        ExInitializeFastMutex(&g_AppleDisplayExtState.Lock);
+        ExInitializeRundownProtection(&g_AppleDisplayExtState.HotplugRundown);
+        InterlockedExchange(&g_AppleDisplayExtState.HotplugRundownDone, 0);
+        g_AppleDisplayExtStateInited = TRUE;
+    }
+    ExInitializeWorkItem(&g_AppleDisplayExtState.AttachWorkItem, AppleDisplayExtAttachWorkRoutine, Device);
+    ExInitializeWorkItem(&g_AppleDisplayExtState.HotplugWorkItem, AppleDisplayExtHotplugWorkRoutine, Device);
+}
+
+static VOID AppleDisplayExtStartAttach(_Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (AppleDisplayExtGet(Device)->DisabledByRegistry) {
+        return;
+    }
+    AppleDisplayExtGet(Device)->DisabledByRegistry = AppleDisplayExtReadDisabledRegistry(Device);
+    if (AppleDisplayExtGet(Device)->DisabledByRegistry) {
+        return;
+    }
+    if (InterlockedCompareExchange(&AppleDisplayExtGet(Device)->HotplugRundownDone, 0, 0) != 0) {
+        ExReInitializeRundownProtection(&AppleDisplayExtGet(Device)->HotplugRundown);
+        InterlockedExchange(&AppleDisplayExtGet(Device)->HotplugRundownDone, 0);
+    }
+    if (AppleDisplayExtGet(Device)->AttachTimer == NULL) {
+        AppleDisplayExtGet(Device)->AttachTimer = ExAllocateTimer(
+            AppleDisplayExtAttachTimerCallback, Device, 0u);
+    }
+    if (AppleDisplayExtGet(Device)->AttachTimer != NULL) {
+        LARGE_INTEGER Due;
+        Due.QuadPart = -(500LL * 10000LL);
+        (VOID)ExSetTimer(AppleDisplayExtGet(Device)->AttachTimer, Due.QuadPart, 0, NULL);
+    }
+}
+
+static VOID AppleDisplayExtStop(_Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    APPLE_DISPEXT_KERNEL_INTERFACE_V1 ExtIf;
+    PFILE_OBJECT FileObj = NULL;
+    BOOLEAN HadIf = FALSE;
+
+    if (AppleDisplayExtGet(Device)->AttachTimer != NULL) {
+        (VOID)ExDeleteTimer(AppleDisplayExtGet(Device)->AttachTimer, TRUE, TRUE, NULL);
+        AppleDisplayExtGet(Device)->AttachTimer = NULL;
+    }
+    if (InterlockedExchange(&AppleDisplayExtGet(Device)->HotplugRundownDone, 1) == 0) {
+        ExWaitForRundownProtectionRelease(&AppleDisplayExtGet(Device)->HotplugRundown);
+    }
+    RtlZeroMemory(&ExtIf, sizeof(ExtIf));
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    if (AppleDisplayExtGet(Device)->Attached) {
+        ExtIf = AppleDisplayExtGet(Device)->If;
+        FileObj = AppleDisplayExtGet(Device)->FileObj;
+        AppleDisplayExtGet(Device)->Attached = FALSE;
+        AppleDisplayExtGet(Device)->Connected = FALSE;
+        AppleDisplayExtGet(Device)->Committed = FALSE;
+        RtlZeroMemory(&AppleDisplayExtGet(Device)->If, sizeof(AppleDisplayExtGet(Device)->If));
+        AppleDisplayExtGet(Device)->FileObj = NULL;
+        AppleDisplayExtGet(Device)->DevObj = NULL;
+        HadIf = TRUE;
+    }
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    if (HadIf) {
+        if (ExtIf.RegisterClient != NULL) {
+            (VOID)ExtIf.RegisterClient(ExtIf.Context, NULL, NULL, NULL);
+        }
+        if (ExtIf.Dereference != NULL) {
+            ExtIf.Dereference(ExtIf.Context);
+        }
+    }
+    if (FileObj != NULL) {
+        ObDereferenceObject(FileObj);
+    }
+}
+
+#endif /* APPLE_DISPLAY_HAS_EXT_TARGET */
+
 /* ---- children / monitor ---- */
 
 static NTSTATUS AppleDisplayQueryChildRelationsInner(
@@ -3178,6 +4242,18 @@ static NTSTATUS AppleDisplayQueryChildRelationsInner(
     ChildRelations[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
     ChildRelations[0].AcpiUid = 0;
     ChildRelations[0].ChildUid = APPLE_DISPLAY_CHILD_UID;
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    ChildRelations[1].ChildDeviceType = TypeVideoOutput;
+    ChildRelations[1].ChildCapabilities.HpdAwareness =
+        HpdAwarenessInterruptible;
+    ChildRelations[1].ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
+        D3DKMDT_VOT_DISPLAYPORT_EXTERNAL;
+    ChildRelations[1].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness =
+        D3DKMDT_MOA_NONE;
+    ChildRelations[1].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
+    ChildRelations[1].AcpiUid = 1;
+    ChildRelations[1].ChildUid = APPLE_DISPLAY_EXT_CHILD_UID;
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -3191,9 +4267,26 @@ static NTSTATUS AppleDisplayQueryChildStatusInner(_In_ const PVOID MiniportDevic
     UNREFERENCED_PARAMETER(NonDestructiveOnly);
 
     if (Device == NULL || ChildStatus == NULL ||
-        ChildStatus->ChildUid != APPLE_DISPLAY_CHILD_UID) {
+        (ChildStatus->ChildUid != APPLE_DISPLAY_CHILD_UID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+         && ChildStatus->ChildUid != APPLE_DISPLAY_EXT_CHILD_UID
+#endif
+        )) {
         return STATUS_INVALID_PARAMETER;
     }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    if (ChildStatus->ChildUid == APPLE_DISPLAY_EXT_CHILD_UID) {
+        if (ChildStatus->Type == StatusConnection) {
+            BOOLEAN Connected = FALSE;
+            ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+            Connected = AppleDisplayExtGet(Device)->Connected;
+            ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+            ChildStatus->HotPlug.Connected = Connected;
+            return STATUS_SUCCESS;
+        }
+        return (ChildStatus->Type == StatusRotation) ? STATUS_INVALID_PARAMETER : STATUS_NOT_SUPPORTED;
+    }
+#endif
     switch (ChildStatus->Type) {
     case StatusConnection: {
         LONG Connected;
@@ -3239,11 +4332,37 @@ static NTSTATUS AppleDisplayQueryDeviceDescriptorInner(
     ULONG Remaining;
 
     if (Device == NULL || DeviceDescriptor == NULL ||
-        ChildUid != APPLE_DISPLAY_CHILD_UID ||
+        (ChildUid != APPLE_DISPLAY_CHILD_UID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+         && ChildUid != APPLE_DISPLAY_EXT_CHILD_UID
+#endif
+        ) ||
         DeviceDescriptor->DescriptorBuffer == NULL ||
         DeviceDescriptor->DescriptorLength == 0) {
         return STATUS_INVALID_PARAMETER;
     }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    if (ChildUid == APPLE_DISPLAY_EXT_CHILD_UID) {
+        ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+        if (!AppleDisplayExtGet(Device)->Connected || AppleDisplayExtGet(Device)->EdidLength == 0u) {
+            ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+            return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
+        }
+        if (DeviceDescriptor->DescriptorOffset >= AppleDisplayExtGet(Device)->EdidLength) {
+            ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+            return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
+        }
+        Remaining = AppleDisplayExtGet(Device)->EdidLength - DeviceDescriptor->DescriptorOffset;
+        if (Remaining > DeviceDescriptor->DescriptorLength) {
+            Remaining = DeviceDescriptor->DescriptorLength;
+        }
+        RtlCopyMemory(DeviceDescriptor->DescriptorBuffer,
+                      AppleDisplayExtGet(Device)->Edid + DeviceDescriptor->DescriptorOffset, Remaining);
+        DeviceDescriptor->DescriptorLength = Remaining;
+        ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+        return STATUS_SUCCESS;
+    }
+#endif
     {
         const UINT8 *EdidSrc = g_AppleDisplayHdrEdidValid
                                    ? g_AppleDisplayHdrEdid
@@ -4374,6 +5493,39 @@ static NTSTATUS AppleDisplayIsSupportedVidPnInner(
         if (!NT_SUCCESS(Status)) {
             return Status;
         }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        if (Path->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID &&
+            Path->VidPnTargetId == APPLE_DISPLAY_EXT_VIDPN_TARGET_ID) {
+            BOOLEAN ExtOk = NT_SUCCESS(AppleDisplayExtValidatePath(Path, TRUE));
+            (VOID)TopologyInterface->pfnReleasePathInfo(hTopology, Path);
+            if (ExtOk) {
+                D3DKMDT_HVIDPNSOURCEMODESET hSrc = 0;
+                const DXGK_VIDPNSOURCEMODESET_INTERFACE *SrcIf = NULL;
+                const D3DKMDT_VIDPN_SOURCE_MODE *SrcMode = NULL;
+                D3DKMDT_HVIDPNTARGETMODESET hTgt = 0;
+                const DXGK_VIDPNTARGETMODESET_INTERFACE *TgtIf = NULL;
+                const D3DKMDT_VIDPN_TARGET_MODE *TgtMode = NULL;
+                if (NT_SUCCESS(VidPnInterface->pfnAcquireSourceModeSet(
+                        pIsSupportedVidPn->hDesiredVidPn, APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID, &hSrc, &SrcIf))) {
+                    if (NT_SUCCESS(SrcIf->pfnAcquirePinnedModeInfo(hSrc, &SrcMode)) && SrcMode != NULL) {
+                        if (!AppleDisplayExtSourceModeMatches(Device, SrcMode)) ExtOk = FALSE;
+                        (VOID)SrcIf->pfnReleaseModeInfo(hSrc, SrcMode);
+                    }
+                    (VOID)VidPnInterface->pfnReleaseSourceModeSet(pIsSupportedVidPn->hDesiredVidPn, hSrc);
+                }
+                if (ExtOk && NT_SUCCESS(VidPnInterface->pfnAcquireTargetModeSet(
+                        pIsSupportedVidPn->hDesiredVidPn, APPLE_DISPLAY_EXT_VIDPN_TARGET_ID, &hTgt, &TgtIf))) {
+                    if (NT_SUCCESS(TgtIf->pfnAcquirePinnedModeInfo(hTgt, &TgtMode)) && TgtMode != NULL) {
+                        if (!AppleDisplayExtTargetModeMatches(Device, TgtMode, NULL, NULL, NULL, NULL)) ExtOk = FALSE;
+                        (VOID)TgtIf->pfnReleaseModeInfo(hTgt, TgtMode);
+                    }
+                    (VOID)VidPnInterface->pfnReleaseTargetModeSet(pIsSupportedVidPn->hDesiredVidPn, hTgt);
+                }
+            }
+            pIsSupportedVidPn->IsVidPnSupported = ExtOk;
+            return STATUS_SUCCESS;
+        }
+#endif
         PathScaling = Path->ContentTransformation.Scaling;
         pIsSupportedVidPn->IsVidPnSupported =
             AppleDisplayPathMatches(Device, Path, TRUE);
@@ -4404,6 +5556,67 @@ static NTSTATUS AppleDisplayIsSupportedVidPnInner(
          * what blocked the commit -> the 0.1.204 black).  Answer IsSupportedVidPn
          * naturally now. */
     }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    else if (NumPaths == 2) {
+        const D3DKMDT_VIDPN_PRESENT_PATH *Path = NULL;
+        const D3DKMDT_VIDPN_PRESENT_PATH *NextPath = NULL;
+        BOOLEAN Seen0 = FALSE, Seen1 = FALSE, Ok = TRUE;
+        D3DKMDT_VIDPN_PRESENT_PATH_SCALING Scale0 = D3DKMDT_VPPS_UNPINNED;
+
+        for (Status = TopologyInterface->pfnAcquireFirstPathInfo(hTopology, &Path);
+             Status == STATUS_SUCCESS && Path != NULL;) {
+            if (Path->VidPnSourceId == APPLE_DISPLAY_VIDPN_SOURCE_ID &&
+                Path->VidPnTargetId == APPLE_DISPLAY_VIDPN_TARGET_ID && !Seen0) {
+                Seen0 = TRUE;
+                Scale0 = Path->ContentTransformation.Scaling;
+                if (!AppleDisplayPathMatches(Device, Path, TRUE)) Ok = FALSE;
+            } else if (Path->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID &&
+                       Path->VidPnTargetId == APPLE_DISPLAY_EXT_VIDPN_TARGET_ID && !Seen1) {
+                Seen1 = TRUE;
+                if (!NT_SUCCESS(AppleDisplayExtValidatePath(Path, TRUE))) Ok = FALSE;
+            } else {
+                Ok = FALSE;
+            }
+            Status = TopologyInterface->pfnAcquireNextPathInfo(hTopology, Path, &NextPath);
+            (VOID)TopologyInterface->pfnReleasePathInfo(hTopology, Path);
+            Path = NextPath;
+            if (Status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) break;
+        }
+        if (Ok && Seen0 && Seen1) {
+            BOOLEAN ModesMatch = FALSE, BothPinned = FALSE;
+            if (!NT_SUCCESS(AppleDisplayPinnedModesMatch(
+                    Device, VidPnInterface, pIsSupportedVidPn->hDesiredVidPn,
+                    Scale0, &ModesMatch, &BothPinned)) || !ModesMatch) {
+                Ok = FALSE;
+            }
+        }
+        if (Ok && Seen0 && Seen1) {
+            D3DKMDT_HVIDPNSOURCEMODESET hSrc = 0;
+            const DXGK_VIDPNSOURCEMODESET_INTERFACE *SrcIf = NULL;
+            const D3DKMDT_VIDPN_SOURCE_MODE *SrcMode = NULL;
+            D3DKMDT_HVIDPNTARGETMODESET hTgt = 0;
+            const DXGK_VIDPNTARGETMODESET_INTERFACE *TgtIf = NULL;
+            const D3DKMDT_VIDPN_TARGET_MODE *TgtMode = NULL;
+            if (NT_SUCCESS(VidPnInterface->pfnAcquireSourceModeSet(
+                    pIsSupportedVidPn->hDesiredVidPn, APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID, &hSrc, &SrcIf))) {
+                if (NT_SUCCESS(SrcIf->pfnAcquirePinnedModeInfo(hSrc, &SrcMode)) && SrcMode != NULL) {
+                    if (!AppleDisplayExtSourceModeMatches(Device, SrcMode)) Ok = FALSE;
+                    (VOID)SrcIf->pfnReleaseModeInfo(hSrc, SrcMode);
+                }
+                (VOID)VidPnInterface->pfnReleaseSourceModeSet(pIsSupportedVidPn->hDesiredVidPn, hSrc);
+            }
+            if (Ok && NT_SUCCESS(VidPnInterface->pfnAcquireTargetModeSet(
+                    pIsSupportedVidPn->hDesiredVidPn, APPLE_DISPLAY_EXT_VIDPN_TARGET_ID, &hTgt, &TgtIf))) {
+                if (NT_SUCCESS(TgtIf->pfnAcquirePinnedModeInfo(hTgt, &TgtMode)) && TgtMode != NULL) {
+                    if (!AppleDisplayExtTargetModeMatches(Device, TgtMode, NULL, NULL, NULL, NULL)) Ok = FALSE;
+                    (VOID)TgtIf->pfnReleaseModeInfo(hTgt, TgtMode);
+                }
+                (VOID)VidPnInterface->pfnReleaseTargetModeSet(pIsSupportedVidPn->hDesiredVidPn, hTgt);
+            }
+        }
+        pIsSupportedVidPn->IsVidPnSupported = (Ok && Seen0 && Seen1);
+    }
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -4609,6 +5822,76 @@ static NTSTATUS AppleDisplayRecommendFunctionalVidPn(
     if (!NT_SUCCESS(Status)) {
         goto Done;
     }
+
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    {
+        uint32_t ExtW = 0u, ExtH = 0u, ExtFpsI = 0u, ExtFpsF = 0u;
+        BOOLEAN ExtHdr = FALSE;
+        if (AppleDisplayExtPickPreferredMode(Device, &ExtW, &ExtH, &ExtFpsI, &ExtFpsF, &ExtHdr)) {
+            D3DKMDT_VIDPN_PRESENT_PATH *ExtPath = NULL;
+            D3DKMDT_HVIDPNSOURCEMODESET hExtSrc = 0;
+            const DXGK_VIDPNSOURCEMODESET_INTERFACE *ExtSrcIf = NULL;
+            D3DKMDT_HVIDPNTARGETMODESET hExtTgt = 0;
+            const DXGK_VIDPNTARGETMODESET_INTERFACE *ExtTgtIf = NULL;
+            if (NT_SUCCESS(TopologyInterface->pfnCreateNewPathInfo(hTopology, &ExtPath))) {
+                ExtPath->VidPnSourceId = APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID;
+                ExtPath->VidPnTargetId = APPLE_DISPLAY_EXT_VIDPN_TARGET_ID;
+                ExtPath->ImportanceOrdinal = D3DKMDT_VPPI_SECONDARY;
+                ExtPath->ContentTransformation.Scaling = D3DKMDT_VPPS_IDENTITY;
+                ExtPath->ContentTransformation.ScalingSupport.Identity = 1;
+                ExtPath->ContentTransformation.Rotation = D3DKMDT_VPPR_IDENTITY;
+                ExtPath->ContentTransformation.RotationSupport.Identity = 1;
+                ExtPath->ContentTransformation.RotationSupport.Offset0 = 1;
+                ExtPath->VidPnTargetColorBasis = D3DKMDT_CB_SCRGB;
+                ExtPath->VidPnTargetColorCoeffDynamicRanges.FirstChannel = ExtHdr ? 10 : 8;
+                ExtPath->VidPnTargetColorCoeffDynamicRanges.SecondChannel = ExtHdr ? 10 : 8;
+                ExtPath->VidPnTargetColorCoeffDynamicRanges.ThirdChannel = ExtHdr ? 10 : 8;
+                ExtPath->VidPnTargetColorCoeffDynamicRanges.FourthChannel = 0;
+                ExtPath->Content = D3DKMDT_VPPC_GRAPHICS;
+                ExtPath->CopyProtection.CopyProtectionType = D3DKMDT_VPPMT_NOPROTECTION;
+                ExtPath->CopyProtection.CopyProtectionSupport.NoProtection = 1;
+                ExtPath->GammaRamp.Type = D3DDDI_GAMMARAMP_DEFAULT;
+                ExtPath->GammaRamp.DataSize = 0;
+                if (!NT_SUCCESS(TopologyInterface->pfnAddPath(hTopology, ExtPath))) {
+                    (VOID)TopologyInterface->pfnReleasePathInfo(hTopology, ExtPath);
+                } else {
+                    if (NT_SUCCESS(VidPnInterface->pfnCreateNewSourceModeSet(
+                            hVidPn, APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID, &hExtSrc, &ExtSrcIf))) {
+                        const D3DKMDT_VIDPN_SOURCE_MODE *FirstSrc = NULL;
+                        if (NT_SUCCESS(AppleDisplayExtAddSourceModes(Device, ExtSrcIf, hExtSrc)) &&
+                            NT_SUCCESS(ExtSrcIf->pfnAcquireFirstModeInfo(hExtSrc, &FirstSrc)) &&
+                            FirstSrc != NULL) {
+                            D3DKMDT_VIDEO_PRESENT_SOURCE_MODE_ID SrcId = FirstSrc->Id;
+                            (VOID)ExtSrcIf->pfnReleaseModeInfo(hExtSrc, FirstSrc);
+                            (VOID)ExtSrcIf->pfnPinMode(hExtSrc, SrcId);
+                        }
+                        if (!AppleDisplaySourceModeSetWasConsumed(
+                                VidPnInterface->pfnAssignSourceModeSet(
+                                    hVidPn, APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID, hExtSrc))) {
+                            (VOID)VidPnInterface->pfnReleaseSourceModeSet(hVidPn, hExtSrc);
+                        }
+                    }
+                    if (NT_SUCCESS(VidPnInterface->pfnCreateNewTargetModeSet(
+                            hVidPn, APPLE_DISPLAY_EXT_VIDPN_TARGET_ID, &hExtTgt, &ExtTgtIf))) {
+                        const D3DKMDT_VIDPN_TARGET_MODE *FirstTgt = NULL;
+                        if (NT_SUCCESS(AppleDisplayExtAddTargetModes(Device, ExtTgtIf, hExtTgt)) &&
+                            NT_SUCCESS(ExtTgtIf->pfnAcquireFirstModeInfo(hExtTgt, &FirstTgt)) &&
+                            FirstTgt != NULL) {
+                            D3DKMDT_VIDEO_PRESENT_TARGET_MODE_ID TgtId = FirstTgt->Id;
+                            (VOID)ExtTgtIf->pfnReleaseModeInfo(hExtTgt, FirstTgt);
+                            (VOID)ExtTgtIf->pfnPinMode(hExtTgt, TgtId);
+                        }
+                        if (!AppleDisplayTargetModeSetWasConsumed(
+                                VidPnInterface->pfnAssignTargetModeSet(
+                                    hVidPn, APPLE_DISPLAY_EXT_VIDPN_TARGET_ID, hExtTgt))) {
+                            (VOID)VidPnInterface->pfnReleaseTargetModeSet(hVidPn, hExtTgt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     Status = STATUS_SUCCESS;
 
@@ -5138,6 +6421,19 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModalityInner(
             AppleDisplayWriteDiagValue(Device, DbgKey, DbgPacked, FALSE);
         }
 
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        if (Path->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID &&
+            Path->VidPnTargetId == APPLE_DISPLAY_EXT_VIDPN_TARGET_ID) {
+            Status = AppleDisplayExtEnumCofuncPath(
+                Device, pEnumCofuncModality, VidPnInterface,
+                hTopology, TopologyInterface, Path);
+            if (!NT_SUCCESS(Status)) {
+                goto ReleasePath;
+            }
+            goto AdvanceCofuncPath;
+        }
+#endif
+
         *FailStep = APPLE_DISPLAY_ENUM_STEP_VALIDATE_PATH;
         Status = AppleDisplayValidatePath(Device, Path, TRUE);
         if (!NT_SUCCESS(Status)) {
@@ -5513,6 +6809,9 @@ TargetModeSetDone:
             }
         }
 
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+AdvanceCofuncPath:
+#endif
         *FailStep = APPLE_DISPLAY_ENUM_STEP_PATH_NEXT;
         Status = TopologyInterface->pfnAcquireNextPathInfo(
             hTopology, Path, &NextPath);
@@ -5567,6 +6866,10 @@ static NTSTATUS AppleDisplayCommitVidPnInner(
     if (Device == NULL || pCommitVidPn == NULL ||
         (pCommitVidPn->AffectedVidPnSourceId !=
              APPLE_DISPLAY_VIDPN_SOURCE_ID &&
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+         pCommitVidPn->AffectedVidPnSourceId !=
+             APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID &&
+#endif
          pCommitVidPn->AffectedVidPnSourceId != D3DDDI_ID_ALL)) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -5607,17 +6910,69 @@ static NTSTATUS AppleDisplayCommitVidPnInner(
                 (uint8_t)ASI_DISP_SCALING_IDENTITY);
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
-#if APPLE_DISPLAY_DIRECT_SESSION
+#if APPLE_DISPLAY_HAS_EXT_TARGET
         if (NT_SUCCESS(Status) && AppleDisplayDirectOwnerActive()) {
             AppleDisplayDirectOwnerSetActiveSourceMode(
                 0u, 0u, (uint8_t)ASI_DISP_SCALING_IDENTITY);
         }
+        if (NT_SUCCESS(Status)) {
+            (VOID)AppleDisplayExtHandleCommit(
+                Device, FALSE, VidPnInterface, pCommitVidPn->hFunctionalVidPn,
+                hTopology, TopologyInterface);
+        }
 #endif
         return Status;
     }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    {
+        BOOLEAN HasPath0 = FALSE;
+        BOOLEAN HasPath1 = FALSE;
+        const D3DKMDT_VIDPN_PRESENT_PATH *ScanPath = NULL;
+        const D3DKMDT_VIDPN_PRESENT_PATH *NextPath = NULL;
+        NTSTATUS ScanSt;
+
+        if (NumPaths > 2) {
+            return STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
+        }
+        for (ScanSt = TopologyInterface->pfnAcquireFirstPathInfo(hTopology, &ScanPath);
+             ScanSt == STATUS_SUCCESS && ScanPath != NULL;) {
+            if (ScanPath->VidPnSourceId == APPLE_DISPLAY_VIDPN_SOURCE_ID &&
+                ScanPath->VidPnTargetId == APPLE_DISPLAY_VIDPN_TARGET_ID) {
+                HasPath0 = TRUE;
+            } else if (ScanPath->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID &&
+                       ScanPath->VidPnTargetId == APPLE_DISPLAY_EXT_VIDPN_TARGET_ID) {
+                HasPath1 = TRUE;
+            } else {
+                (VOID)TopologyInterface->pfnReleasePathInfo(hTopology, ScanPath);
+                return STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
+            }
+            ScanSt = TopologyInterface->pfnAcquireNextPathInfo(hTopology, ScanPath, &NextPath);
+            (VOID)TopologyInterface->pfnReleasePathInfo(hTopology, ScanPath);
+            ScanPath = NextPath;
+            if (ScanSt == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) break;
+        }
+        Status = AppleDisplayExtHandleCommit(
+            Device, HasPath1, VidPnInterface, pCommitVidPn->hFunctionalVidPn,
+            hTopology, TopologyInterface);
+        if (!NT_SUCCESS(Status)) {
+            return Status;
+        }
+        if (!HasPath0) {
+            ExAcquireFastMutex(&Device->DcpRuntimeLock);
+            if (Device->Started && Device->FrameBuffer.base != NULL) {
+                (VOID)AppleDisplaySetSourceVisibilityLocked(Device, FALSE);
+                Device->Committed = FALSE;
+                Device->FullscreenPresentPending = FALSE;
+            }
+            ExReleaseFastMutex(&Device->DcpRuntimeLock);
+            return STATUS_SUCCESS;
+        }
+    }
+#else
     if (NumPaths != 1) {
         return STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
     }
+#endif
 
     Status = VidPnInterface->pfnAcquireSourceModeSet(
         pCommitVidPn->hFunctionalVidPn,
@@ -5799,6 +7154,16 @@ static NTSTATUS AppleDisplayUpdateActiveVidPnPresentPathInner(
         return STATUS_INVALID_PARAMETER;
     }
     Path = &pUpdateActiveVidPnPresentPath->VidPnPresentPathInfo;
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    if (Path->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID &&
+        Path->VidPnTargetId == APPLE_DISPLAY_EXT_VIDPN_TARGET_ID) {
+        NTSTATUS ExtSt = AppleDisplayExtValidatePath(Path, FALSE);
+        if (NT_SUCCESS(ExtSt)) {
+            AppleDisplayExtGet(Device)->PathEverLive = TRUE;
+        }
+        return ExtSt;
+    }
+#endif
     UINT ActiveSrcW = (UINT)InterlockedCompareExchange(
         &g_AppleDisplayActiveSourceWidth, 0, 0);
     UINT ActiveSrcH = (UINT)InterlockedCompareExchange(
@@ -5864,9 +7229,16 @@ static NTSTATUS AppleDisplayRecommendMonitorModesInner(
     if (Device == NULL || pRecommendMonitorModes == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (pRecommendMonitorModes->pMonitorSourceModeSetInterface == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    if (pRecommendMonitorModes->VideoPresentTargetId == APPLE_DISPLAY_EXT_VIDPN_TARGET_ID) {
+        return AppleDisplayExtRecommendMonitorModes(Device, pRecommendMonitorModes);
+    }
+#endif
     if (pRecommendMonitorModes->VideoPresentTargetId !=
-            APPLE_DISPLAY_VIDPN_TARGET_ID ||
-        pRecommendMonitorModes->pMonitorSourceModeSetInterface == NULL) {
+            APPLE_DISPLAY_VIDPN_TARGET_ID) {
         return STATUS_INVALID_PARAMETER;
     }
     Interface = pRecommendMonitorModes->pMonitorSourceModeSetInterface;
@@ -6215,12 +7587,33 @@ static NTSTATUS AppleDisplaySetVidPnSourceVisibility(
     if (Device == NULL || pSetVidPnSourceVisibility == NULL ||
         (pSetVidPnSourceVisibility->VidPnSourceId !=
              APPLE_DISPLAY_VIDPN_SOURCE_ID &&
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+         pSetVidPnSourceVisibility->VidPnSourceId !=
+             APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID &&
+#endif
          pSetVidPnSourceVisibility->VidPnSourceId != D3DDDI_ID_ALL)) {
         return STATUS_INVALID_PARAMETER;
     }
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    if (pSetVidPnSourceVisibility->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID ||
+        pSetVidPnSourceVisibility->VidPnSourceId == D3DDDI_ID_ALL) {
+        ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+        AppleDisplayExtGet(Device)->SourceVisible = pSetVidPnSourceVisibility->Visible ? TRUE : FALSE;
+        if (pSetVidPnSourceVisibility->Visible) {
+            AppleDisplayExtGet(Device)->PathEverLive = TRUE;
+        }
+        ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+        if (!pSetVidPnSourceVisibility->Visible) {
+            (VOID)AppleDisplayLibraryExtSetBlank(Device, TRUE);
+        }
+        if (pSetVidPnSourceVisibility->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
+            return STATUS_SUCCESS;
+        }
+    }
+#endif
     /* Publish the deferred child-connect outcome from here.
      *
      * The announcement runs in a timer DPC at DISPATCH_LEVEL, which cannot
@@ -6285,9 +7678,21 @@ static NTSTATUS AppleDisplayQueryVidPnHWCapability(
     struct apple_display_runtime_telemetry_v1 Snapshot;
     NTSTATUS Status = STATUS_SUCCESS;
 
-    if (Device == NULL || pVidPnHWCaps == NULL ||
-        pVidPnHWCaps->SourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
-        pVidPnHWCaps->TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID) {
+    if (Device == NULL || pVidPnHWCaps == NULL) {
+        Status = STATUS_INVALID_PARAMETER;
+    }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    else if (pVidPnHWCaps->SourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID &&
+             pVidPnHWCaps->TargetId == APPLE_DISPLAY_EXT_VIDPN_TARGET_ID) {
+        RtlZeroMemory(&pVidPnHWCaps->VidPnHWCaps, sizeof(pVidPnHWCaps->VidPnHWCaps));
+        pVidPnHWCaps->VidPnHWCaps.DriverRotation = 0;
+        pVidPnHWCaps->VidPnHWCaps.DriverScaling = 0;
+        pVidPnHWCaps->VidPnHWCaps.DriverColorConvert = 1;
+        Status = STATUS_SUCCESS;
+    }
+#endif
+    else if (pVidPnHWCaps->SourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
+             pVidPnHWCaps->TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID) {
         Status = STATUS_INVALID_PARAMETER;
     } else {
         RtlZeroMemory(&pVidPnHWCaps->VidPnHWCaps,
@@ -6967,6 +8372,93 @@ VOID AppleDisplayLibraryResetDevice(const PVOID Context)
 {
     AppleDisplayResetDevice(Context);
 }
+
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+VOID AppleDisplayLibraryRegisterExtStateCallback(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_opt_ PAPPLE_DISPLAY_EXT_STATE_CALLBACK Callback,
+    _In_opt_ PVOID Context)
+{
+    if (Device == NULL) return;
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    AppleDisplayExtGet(Device)->OnStateChanged = Callback;
+    AppleDisplayExtGet(Device)->OnStateChangedCtx = Context;
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+}
+
+BOOLEAN AppleDisplayLibraryGetExtInterface(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _Out_ PAPPLE_DISPEXT_KERNEL_INTERFACE_V1 OutIf)
+{
+    BOOLEAN Ok = FALSE;
+    if (OutIf != NULL) RtlZeroMemory(OutIf, sizeof(*OutIf));
+    if (Device == NULL || OutIf == NULL) return FALSE;
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    if (AppleDisplayExtGet(Device)->Attached && AppleDisplayExtGet(Device)->If.Reference != NULL) {
+        *OutIf = AppleDisplayExtGet(Device)->If;
+        OutIf->Reference(OutIf->Context);
+        Ok = TRUE;
+    }
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    return Ok;
+}
+
+VOID AppleDisplayLibraryGetExtActiveMode(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _Out_ UINT *Width,
+    _Out_ UINT *Height,
+    _Out_opt_ UINT *VsyncPeriod100ns,
+    _Out_opt_ BOOLEAN *HdrSupported,
+    _Out_opt_ BOOLEAN *Connected,
+    _Out_opt_ BOOLEAN *Committed)
+{
+    if (Width != NULL) *Width = 0u;
+    if (Height != NULL) *Height = 0u;
+    if (VsyncPeriod100ns != NULL) *VsyncPeriod100ns = 0u;
+    if (HdrSupported != NULL) *HdrSupported = FALSE;
+    if (Connected != NULL) *Connected = FALSE;
+    if (Committed != NULL) *Committed = FALSE;
+    if (Device == NULL) return;
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    if (Width != NULL) *Width = AppleDisplayExtGet(Device)->CommittedWidth ? AppleDisplayExtGet(Device)->CommittedWidth : AppleDisplayExtGet(Device)->ActiveWidth;
+    if (Height != NULL) *Height = AppleDisplayExtGet(Device)->CommittedHeight ? AppleDisplayExtGet(Device)->CommittedHeight : AppleDisplayExtGet(Device)->ActiveHeight;
+    if (VsyncPeriod100ns != NULL) *VsyncPeriod100ns = AppleDisplayExtGet(Device)->CommittedVsyncPeriod100ns;
+    if (HdrSupported != NULL) *HdrSupported = AppleDisplayExtGet(Device)->HdrSupported;
+    if (Connected != NULL) *Connected = AppleDisplayExtGet(Device)->Connected;
+    if (Committed != NULL) *Committed = AppleDisplayExtGet(Device)->Committed;
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+}
+
+VOID AppleDisplayLibraryGetExtVSyncFrequency(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _Out_ UINT *Numerator,
+    _Out_ UINT *Denominator)
+{
+    if (Numerator != NULL) *Numerator = 60u;
+    if (Denominator != NULL) *Denominator = 1u;
+    if (Device == NULL) return;
+    ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    if (AppleDisplayExtGet(Device)->CommittedVsyncNum != 0u && AppleDisplayExtGet(Device)->CommittedVsyncDen != 0u) {
+        if (Numerator != NULL) *Numerator = AppleDisplayExtGet(Device)->CommittedVsyncNum;
+        if (Denominator != NULL) *Denominator = AppleDisplayExtGet(Device)->CommittedVsyncDen;
+    }
+    ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
+}
+
+NTSTATUS AppleDisplayLibraryExtSetBlank(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ BOOLEAN Blank)
+{
+    APPLE_DISPEXT_KERNEL_INTERFACE_V1 ExtIf;
+    NTSTATUS St;
+    if (!AppleDisplayLibraryGetExtInterface(Device, &ExtIf)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    St = (ExtIf.SetBlank != NULL) ? ExtIf.SetBlank(ExtIf.Context, Blank) : STATUS_NOT_SUPPORTED;
+    ExtIf.Dereference(ExtIf.Context);
+    return St;
+}
+#endif
 
 APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
     AppleDisplayLibraryQueryInterface, AppleDisplayQueryInterface,

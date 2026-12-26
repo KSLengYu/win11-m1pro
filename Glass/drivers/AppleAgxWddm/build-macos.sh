@@ -109,6 +109,7 @@ cflags=(
     /I "$project_dir/drivers/AppleDart"
     /I "$project_dir/drivers/AppleDcp"
     /I "$project_dir/drivers/AppleDisplay"
+    /I "$project_dir/drivers/AppleDisplayExt"
     /I "$driver_dir/km"
     /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
     # HVCI. NOTE: this define is INERT on its own -- it only remaps the legacy
@@ -147,6 +148,7 @@ sources=(
     "$driver_dir/km/AppleAgxWddmContext.c"
     "$driver_dir/km/AppleAgxWddmDevice.c"
     "$driver_dir/km/AppleAgxWddmDisplay.c"
+    "$driver_dir/km/AppleAgxWddmExtDisplay.c"
     "$driver_dir/km/AppleAgxWddmDirectBinding.c"
     "$driver_dir/km/AppleAgxWddmEscape.c"
     "$driver_dir/km/AppleAgxWddmFirmware.c"

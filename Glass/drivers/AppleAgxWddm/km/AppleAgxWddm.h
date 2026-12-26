@@ -4441,7 +4441,102 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG FlushTlbAllCalls;
     volatile LONG GpuTlbiHvcOkCount;
     volatile LONG GpuTlbiHvcFailCount;
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    struct {
+        BOOLEAN Started;
+        volatile LONG Stopping;
+        volatile LONG Active;
+        volatile LONG Period100ns;
+        volatile LONG InPresent;
+        volatile LONG NeedInvalidateHandles;
+        volatile LONG VsyncRundownDone;
+        volatile LONG64 FlipGen;
+        volatile LONG64 DisplayedAddress;
+        volatile LONG64 LastHwQpc;
+        volatile LONG64 FlipCount;
+        volatile LONG64 VsyncCount;
+        volatile LONG64 MapMissCount;
+        volatile LONG64 MapHitCount;
+        volatile LONG LastPresentStatus;
+        PVOID volatile DisplayedAllocation;
+        PVOID volatile PendingBltAllocation;
+        volatile LONG64 PendingBltAddress;
+        volatile LONG64 BltFlipCount;
+        volatile LONG64 DroppedMpoPresentId;
+        volatile LONG64 PendingMpo3PresentId;
+        ULONG SnapshotToggle;
+        PVOID CurrentExtHandle;
+        AGXW_DISPLAY_MPO_STATE ActiveMpoState;
+        FAST_MUTEX SurfaceLock;
+        KEVENT StopEvent;
+        KEVENT FlipEvent;
+        KEVENT VsyncEvent;
+        KDPC FlipKickDpc;
+        PEX_TIMER VsyncTimer;
+        EX_RUNDOWN_REF VsyncRundown;
+        PKTHREAD WorkerThread;
+        struct _AGXW_EXT_FLIP_SLOT {
+            volatile LONG Busy;
+            volatile LONG Ready;
+            AGXW_DISPLAY_ALLOCATION_VIEW View;
+            PHYSICAL_ADDRESS PrimaryAddress;
+            ULONG64 Generation;
+            AGXW_DISPLAY_MPO_STATE MpoState;
+        } FlipSlots[8];
+        struct _AGXW_EXT_SURFACE {
+            BOOLEAN InUse;
+            BOOLEAN FallbackBacked;
+            HANDLE Allocation;
+            PHYSICAL_ADDRESS PrimaryAddress;
+            UINT Width;
+            UINT Height;
+            UINT Stride;
+            D3DDDIFORMAT Format;
+            PVOID ExtHandle;
+            uint64_t Iova;
+            PAGXW_DISPLAY_PHYSICAL_REFERENCE PhysicalReferences;
+            uint64_t *PhysicalPages;
+            SIZE_T ReferenceCapacity;
+            SIZE_T ReferenceCount;
+            ULONG64 LastUseGen;
+        } Surfaces[6];
+        struct _AGXW_EXT_SNAPSHOT {
+            PVOID RawBase;
+            PUCHAR AlignedBase;
+            SIZE_T AllocBytes;
+            SIZE_T UsableBytes;
+            uint64_t *PhysPages;
+            uint32_t PageCount;
+            PVOID ExtHandle;
+            uint64_t Iova;
+        } Snapshots[2];
+    } ExtPipe;
+#endif
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
+
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+#define AGXW_EXT_FLIP_SLOT_COUNT 8u
+#define AGXW_EXT_SURFACE_COUNT   6u
+typedef struct _AGXW_EXT_FLIP_SLOT AGXW_EXT_FLIP_SLOT, *PAGXW_EXT_FLIP_SLOT;
+typedef struct _AGXW_EXT_SURFACE   AGXW_EXT_SURFACE,   *PAGXW_EXT_SURFACE;
+typedef struct _AGXW_EXT_SNAPSHOT  AGXW_EXT_SNAPSHOT,  *PAGXW_EXT_SNAPSHOT;
+
+NTSTATUS AgxwExtDisplayStart(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwExtDisplayQuiesce(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwExtDisplayFinalize(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwExtDisplaySyncVsyncTimer(_Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwExtSetVidPnSourceAddress(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const DXGKARG_SETVIDPNSOURCEADDRESS *Args,
+    _In_opt_ const AGXW_DISPLAY_MPO_STATE *MpoState);
+NTSTATUS AgxwExtQueueFlipForBlt(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE Allocation,
+    _In_ PHYSICAL_ADDRESS PrimaryAddress);
+VOID AgxwExtDisplayEvictAllocation(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE Allocation);
+#endif
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u
 

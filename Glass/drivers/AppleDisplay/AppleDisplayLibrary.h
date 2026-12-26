@@ -91,4 +91,34 @@ NTSTATUS AppleDisplayLibraryReconfigureScanout(
     _In_ APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     _In_ uint32_t Width, _In_ uint32_t Height, _In_ uint32_t Stride);
 
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+typedef VOID (*PAPPLE_DISPLAY_EXT_STATE_CALLBACK)(
+    _In_opt_ PVOID Context,
+    _In_ BOOLEAN Connected,
+    _In_ BOOLEAN Committed);
+
+VOID AppleDisplayLibraryRegisterExtStateCallback(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_opt_ PAPPLE_DISPLAY_EXT_STATE_CALLBACK Callback,
+    _In_opt_ PVOID Context);
+BOOLEAN AppleDisplayLibraryGetExtInterface(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _Out_ PAPPLE_DISPEXT_KERNEL_INTERFACE_V1 OutIf);
+VOID AppleDisplayLibraryGetExtActiveMode(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _Out_ UINT *Width,
+    _Out_ UINT *Height,
+    _Out_opt_ UINT *VsyncPeriod100ns,
+    _Out_opt_ BOOLEAN *HdrSupported,
+    _Out_opt_ BOOLEAN *Connected,
+    _Out_opt_ BOOLEAN *Committed);
+VOID AppleDisplayLibraryGetExtVSyncFrequency(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _Out_ UINT *Numerator,
+    _Out_ UINT *Denominator);
+NTSTATUS AppleDisplayLibraryExtSetBlank(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ BOOLEAN Blank);
+#endif
+
 #endif /* ASI_APPLE_DISPLAY_LIBRARY_H */

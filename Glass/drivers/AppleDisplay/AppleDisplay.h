@@ -71,16 +71,32 @@
 #include "AppleDisplayRuntimeTelemetry.h"
 #include "AppleDisplayModeSetCensus.h"
 #include "AppleDisplayDcpPlatform.h"
+#if defined(_KERNEL_MODE) && (defined(APPLE_DISPLAY_EMBEDDED_LIBRARY) || defined(APPLE_AGX_WDDM_H))
+#include "../AppleDisplayExt/AppleDisplayExtKernelInterface.h"
+#define APPLE_DISPLAY_HAS_EXT_TARGET 1
+#else
+#define APPLE_DISPLAY_HAS_EXT_TARGET 0
+#endif
 
 #define APPLE_DISPLAY_POOL_TAG 'psiD' /* 'Disp' */
 #define APPLE_DISPLAY_SCANOUT_POOL_TAG 'ocSD' /* 'DSco' */
 
-/* Single source, single target, single child: the internal panel. */
+/* Source 0 / Target 0 / Child 0: internal panel.
+ * Embedded AppleAgxWddm also exposes Source 1 / Target 1 / Child 1 for
+ * external DisplayPort bridged in-kernel to \Device\AppleDisplayExt. */
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+#define APPLE_DISPLAY_VIDPN_SOURCE_COUNT 2u
+#define APPLE_DISPLAY_CHILD_COUNT        2u
+#else
 #define APPLE_DISPLAY_VIDPN_SOURCE_COUNT 1u
 #define APPLE_DISPLAY_CHILD_COUNT        1u
+#endif
 #define APPLE_DISPLAY_CHILD_UID          0u
-#define APPLE_DISPLAY_VIDPN_SOURCE_ID     0u
-#define APPLE_DISPLAY_VIDPN_TARGET_ID     0u
+#define APPLE_DISPLAY_VIDPN_SOURCE_ID    0u
+#define APPLE_DISPLAY_VIDPN_TARGET_ID    0u
+#define APPLE_DISPLAY_EXT_CHILD_UID      1u
+#define APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID 1u
+#define APPLE_DISPLAY_EXT_VIDPN_TARGET_ID 1u
 
 /* Pointer DDIs retain only cursor-local intent. A single paced PASSIVE worker
  * folds the latest state into DCP's atomic overlay transaction, so pointer
@@ -268,6 +284,51 @@ typedef struct _APPLE_DISPLAY_DEVICE {
     BOOLEAN D589CompletionProven;
 
 } APPLE_DISPLAY_DEVICE, *PAPPLE_DISPLAY_DEVICE;
+
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+typedef struct _APPLE_DISPLAY_EXT_STATE {
+    FAST_MUTEX Lock;
+    EX_RUNDOWN_REF HotplugRundown;
+    volatile LONG HotplugRundownDone;
+    PFILE_OBJECT FileObj;
+    PDEVICE_OBJECT DevObj;
+    APPLE_DISPEXT_KERNEL_INTERFACE_V1 If;
+    BOOLEAN Attached;
+    BOOLEAN DisabledByRegistry;
+    PEX_TIMER AttachTimer;
+    WORK_QUEUE_ITEM AttachWorkItem;
+    volatile LONG AttachWorkQueued;
+    WORK_QUEUE_ITEM HotplugWorkItem;
+    volatile LONG HotplugWorkQueued;
+    volatile LONG PendingConnected;
+    BOOLEAN Connected;
+    BOOLEAN IomfbActive;
+    BOOLEAN HdrSupported;
+    BOOLEAN HdrActive;
+    BOOLEAN Committed;
+    BOOLEAN SourceVisible;
+    BOOLEAN PathEverLive;
+    uint32_t ModeGeneration;
+    uint32_t EdidLength;
+    uint8_t  Edid[APPLE_DISPEXT_MAX_EDID_BYTES];
+    uint32_t ModeCount;
+    APPLE_DISPEXT_TIMING_MODE Modes[APPLE_DISPEXT_MAX_MODES];
+    uint32_t ActiveWidth;
+    uint32_t ActiveHeight;
+    uint32_t ActiveFpsInt;
+    uint32_t ActiveFpsFrac;
+    uint32_t CommittedWidth;
+    uint32_t CommittedHeight;
+    uint32_t CommittedFpsInt;
+    uint32_t CommittedFpsFrac;
+    D3DDDIFORMAT CommittedFormat;
+    uint32_t CommittedVsyncNum;
+    uint32_t CommittedVsyncDen;
+    uint32_t CommittedVsyncPeriod100ns;
+    VOID (*OnStateChanged)(_In_opt_ PVOID Ctx, _In_ BOOLEAN Connected, _In_ BOOLEAN Committed);
+    PVOID OnStateChangedCtx;
+} APPLE_DISPLAY_EXT_STATE, *PAPPLE_DISPLAY_EXT_STATE;
+#endif
 
 #if !defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
 DRIVER_INITIALIZE DriverEntry;

@@ -1226,7 +1226,7 @@ tritonDxgiGetMultiplaneOverlayCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *args)
     TRITON_DDI_PROGRESS();
     FD_FIRST_CALL("call: GetMultiplaneOverlayCaps source=%u", args ? (unsigned)args->VidPnSourceId : 0u);
     TR_LOG("DXGI DDI: DxgiGetMultiplaneOverlayCaps");
-    if (args == NULL || args->VidPnSourceId != 0u)
+    if (args == NULL || args->VidPnSourceId > 1u)
         return E_INVALIDARG;
     memset(&args->MultiplaneOverlayCaps, 0,
            sizeof(args->MultiplaneOverlayCaps));
@@ -1245,7 +1245,7 @@ tritonDxgiGetMultiplaneOverlayGroupCaps(
     TRITON_DDI_PROGRESS();
     FD_FIRST_CALL("call: GetMultiplaneOverlayGroupCaps source=%u group=%u", args ? (unsigned)args->VidPnSourceId : 0u, args ? (unsigned)args->GroupIndex : 0u);
     TR_LOG("DXGI DDI: DxgiGetMultiplaneOverlayGroupCaps");
-    if (args == NULL || args->VidPnSourceId != 0u ||
+    if (args == NULL || args->VidPnSourceId > 1u ||
         args->GroupIndex != 0u)
         return E_INVALIDARG;
     memset(&args->MultiplaneOverlayGroupCaps, 0,
@@ -1268,12 +1268,14 @@ tritonDxgiCheckMultiplaneOverlayColorSpaceSupport(
     TRITON_DDI_PROGRESS();
     FD_FIRST_CALL("call: CheckMultiplaneOverlayColorSpaceSupport source=%u format=%u colorspace=%u", args ? (unsigned)args->VidPnSourceId : 0u, args ? (unsigned)args->Format : 0u, args ? (unsigned)args->ColorSpace : 0u);
     TR_LOG("DXGI DDI: DxgiCheckMultiplaneOverlayColorSpaceSupport");
-    if (args == NULL || args->VidPnSourceId != 0u)
+    if (args == NULL || args->VidPnSourceId > 1u)
         return E_INVALIDARG;
     args->Supported =
         (args->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
          args->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
-         args->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) &&
+         args->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+         args->Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+         args->Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) &&
         args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     TR_LOG("MPO colorspace: source=%u format=%u colorspace=%u supported=%u",
            (unsigned)args->VidPnSourceId, (unsigned)args->Format,
@@ -1389,7 +1391,7 @@ tritonDxgiPresentMultiplaneOverlay(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *args)
     PTRITON_RESOURCE resource;
 
     TR_LOG("DXGI DDI: DxgiPresentMultiplaneOverlay");
-    if (args == NULL || args->VidPnSourceId != 0u)
+    if (args == NULL || args->VidPnSourceId > 1u)
         return E_INVALIDARG;
     if (args->PresentPlaneCount == 0u)
         return tritonSubmitMpo(
@@ -1437,7 +1439,7 @@ tritonDxgiPresentMultiplaneOverlay1(
     PTRITON_RESOURCE resource;
 
     TR_LOG("DXGI DDI: DxgiPresentMultiplaneOverlay1");
-    if (args == NULL || args->VidPnSourceId != 0u)
+    if (args == NULL || args->VidPnSourceId > 1u)
         return E_INVALIDARG;
     if (args->PresentPlaneCount == 0u)
         return tritonSubmitMpo(

@@ -1741,6 +1741,12 @@ NTSTATUS AppleDisplaySetPointerPosition(
         return STATUS_INVALID_PARAMETER;
     }
     if (pSetPointerPosition->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID) {
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        if (pSetPointerPosition->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
+            return pSetPointerPosition->Flags.Visible ? STATUS_UNSUCCESSFUL
+                                                      : STATUS_SUCCESS;
+        }
+#endif
         return STATUS_INVALID_PARAMETER;
     }
 #if !APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
@@ -2061,8 +2067,14 @@ NTSTATUS AppleDisplaySetPointerShape(
         KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (pSetPointerShape->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID)
+    if (pSetPointerShape->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID) {
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        if (pSetPointerShape->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
+            return STATUS_UNSUCCESSFUL;
+        }
+#endif
         return STATUS_INVALID_PARAMETER;
+    }
 #if !APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     return STATUS_NOT_IMPLEMENTED;
 #else

@@ -21,6 +21,7 @@
 
 #include "AppleAdtCore.h"
 #include "AppleDisplayExtIoctl.h"
+#include "AppleDisplayExtKernelInterface.h"
 #include "../AppleTypeC/AppleTypeCIoctl.h"
 #include "../AppleDisplay/AppleDisplayDartPlatform.h"
 #include "../AppleRtkit/AppleAscCore.h"
@@ -103,6 +104,21 @@
 #define DISPEXT_IOMFB_SETTLE_BUDGET_US   (500ULL * 1000ULL)
 #define DISPEXT_IOMFB_SETTLE_QUIET_POLLS 10u
 #define DISPEXT_IOMFB_SWAP_DEADLINE_US   (100ULL * 1000ULL)
+#define DISPEXT_MAX_NATIVE_SURFACES      16u
+#define DISPEXT_NATIVE_SLOT_NONE         0xFFFFFFFFu
+#define DISPEXT_NATIVE_SWAP_DEADLINE_US  (50ULL * 1000ULL)
+
+typedef struct _DISPEXT_NATIVE_SURFACE {
+    BOOLEAN  Used;
+    BOOLEAN  MappedDcpDart;
+    uint32_t Gen;
+    uint32_t Width;
+    uint32_t Height;
+    uint32_t Stride;
+    uint32_t Format;
+    uint64_t Iova;
+    uint64_t MappedLength;
+} DISPEXT_NATIVE_SURFACE;
 #define DISPEXT_IOMFB_PROBE_DEADLINE_US  (250ULL * 1000ULL)
 #define DISPEXT_IOMFB_PMGR_DCP_PA        UINT64_C(0x28E3D0000)
 #define DISPEXT_IOMFB_PMGR_DCP_SIZE      0x4000u
@@ -372,6 +388,12 @@ typedef struct _DISPEXT_HEAD {
     uint64_t FbIova[DISPEXT_FB_COUNT];
     BOOLEAN  FbMapped[DISPEXT_FB_COUNT];
 
+    /* Native AppleAgxWddm zero-copy scanout surface mappings */
+    DISPEXT_NATIVE_SURFACE NativeSurfaces[DISPEXT_MAX_NATIVE_SURFACES];
+    uint32_t NativeHeadGen;
+    uint32_t NativeHandleSeq;
+    uint32_t ActiveNativeSlot;
+
     /* Streaming low-CPU iBoot poll mode */
     BOOLEAN   FastPollMode;
     uint32_t  EmptyPollCount;
@@ -471,6 +493,14 @@ typedef struct _DISPEXT_CONTEXT {
     /* Raw physical monitor EDID retrieved from dcpav-service-epic (EP 0x28) */
     uint32_t EdidLength;
     uint8_t  EdidData[APPLE_DISPEXT_MAX_EDID_SIZE];
+
+    /* In-kernel native scanout client (AppleDisplay / AppleAgxWddm) */
+    KSPIN_LOCK                      NativeCbLock;
+    EX_RUNDOWN_REF                  NativeCbRundown;
+    PAPPLE_DISPEXT_HOTPLUG_CALLBACK NativeCallback;
+    PVOID                           NativeCallbackCtx;
+    volatile LONG                   NativeClientActive;
+    volatile LONG                   PendingNativeNotify; /* 0=none, 1=disconnect, 2=connect */
 } DISPEXT_CONTEXT, *PDISPEXT_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DISPEXT_CONTEXT, DispExtGetContext)
@@ -3647,12 +3677,17 @@ static VOID DispExtIomfbBringUp(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDISPEXT_H
     }
 }
 
-static NTSTATUS DispExtIomfbDoSwap(
+static NTSTATUS DispExtIomfbDoSwapIova(
     _Inout_ PDISPEXT_CONTEXT Ctx,
     _Inout_ PDISPEXT_HEAD Head,
-    _In_ uint32_t FbIndex,
+    _In_ uint64_t SurfaceIova,
+    _In_ uint32_t Width,
+    _In_ uint32_t Height,
+    _In_ uint32_t Stride,
+    _In_ BOOLEAN HdrActive,
     _In_ BOOLEAN IsProbe,
-    _In_ uint64_t DeadlineBudgetUs)
+    _In_ uint64_t DeadlineBudgetUs,
+    _Out_opt_ uint32_t *OutSwapId)
 {
     uint8_t A407In[ASI_DCPEP_SWAP_START_V13_5_INPUT_SIZE];
     uint8_t A407Out[ASI_DCPEP_SWAP_START_V13_5_OUTPUT_SIZE];
@@ -3665,11 +3700,13 @@ static NTSTATUS DispExtIomfbDoSwap(
     BOOLEAN SavedFastPoll;
     uint64_t EndUs;
     int Rc;
-    uint32_t PrevFront;
 
+    if (OutSwapId != NULL) {
+        *OutSwapId = 0u;
+    }
     if (Head == NULL || !Head->IomfbOpen || Head->IomfbA408InBuf == NULL ||
-        Head->Dcpep.channel_dirty != 0u || FbIndex >= DISPEXT_FB_COUNT ||
-        !Head->FbMapped[FbIndex]) {
+        Head->Dcpep.channel_dirty != 0u || SurfaceIova == 0u ||
+        Width == 0u || Height == 0u || Stride < Width * 4u) {
         return STATUS_INVALID_DEVICE_STATE;
     }
 
@@ -3705,13 +3742,13 @@ static NTSTATUS DispExtIomfbDoSwap(
     Cfg.surface_id = Head->IomfbSurfaceIdSeq;
     Cfg.surface_slot = DISPEXT_IOMFB_SURFACE_SLOT;
     Cfg.clear_surfaces = !Head->IomfbFirstSwapClearDone;
-    Cfg.surface_iova = Head->FbIova[FbIndex];
-    Cfg.width = Ctx->Status.ActiveWidth;
-    Cfg.height = Ctx->Status.ActiveHeight;
-    Cfg.stride = Ctx->Status.ActiveStride;
+    Cfg.surface_iova = SurfaceIova;
+    Cfg.width = Width;
+    Cfg.height = Height;
+    Cfg.stride = Stride;
     Cfg.use_timestamps = false;
     Cfg.use_backlight = false;
-    if (Ctx->HdrActive) {
+    if (HdrActive) {
         Cfg.surface_fourcc = ASI_DCPEP_FOURCC_L10R;
         Cfg.surface_xfer_func = (uint8_t)ASI_DCPEP_XFER_HDR;
         Cfg.surface_colorspace = (uint8_t)ASI_DCPEP_CS_BT2020;
@@ -3781,6 +3818,34 @@ static NTSTATUS DispExtIomfbDoSwap(
 
     Head->IomfbFirstSwapClearDone = TRUE;
     Head->IomfbConsecSwapFailures = 0u;
+    if (OutSwapId != NULL) {
+        *OutSwapId = SwapId;
+    }
+    Ctx->Status.SwapCount++;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispExtIomfbDoSwap(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _Inout_ PDISPEXT_HEAD Head,
+    _In_ uint32_t FbIndex,
+    _In_ BOOLEAN IsProbe,
+    _In_ uint64_t DeadlineBudgetUs)
+{
+    NTSTATUS St;
+    uint32_t PrevFront;
+
+    if (Head == NULL || FbIndex >= DISPEXT_FB_COUNT || !Head->FbMapped[FbIndex]) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    St = DispExtIomfbDoSwapIova(
+        Ctx, Head, Head->FbIova[FbIndex],
+        Ctx->Status.ActiveWidth, Ctx->Status.ActiveHeight, Ctx->Status.ActiveStride,
+        Ctx->HdrActive, IsProbe, DeadlineBudgetUs, NULL);
+    if (!NT_SUCCESS(St)) {
+        return St;
+    }
+    Head->ActiveNativeSlot = DISPEXT_NATIVE_SLOT_NONE;
     KeWaitForSingleObject(&Ctx->FbLock, Executive, KernelMode, FALSE, NULL);
     PrevFront = Ctx->FrontFb;
     if (PrevFront < DISPEXT_FB_COUNT) {
@@ -3789,7 +3854,6 @@ static NTSTATUS DispExtIomfbDoSwap(
     Ctx->FbSupersededUs[FbIndex] = 0ULL;
     Ctx->FrontFb = FbIndex;
     KeReleaseMutex(&Ctx->FbLock, FALSE);
-    Ctx->Status.SwapCount++;
     return STATUS_SUCCESS;
 }
 
@@ -4591,6 +4655,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         Head->LinkRateMbps = 5400u;
         Head->MaxLanes = 2u;
         Head->ActiveLanes = 2u;
+        Head->ActiveNativeSlot = DISPEXT_NATIVE_SLOT_NONE;
         Ctx->Heads[TargetSlot] = Head;
     }
 
@@ -5470,8 +5535,10 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.ActiveHeight > 0u &&
             Ctx->Status.ActiveStride >= Ctx->Status.ActiveWidth * 4u &&
             (uint64_t)Ctx->Status.ActiveStride * (uint64_t)Ctx->Status.ActiveHeight <= Ctx->Fb[0].Size) {
-            DispExtDrawTestPattern(
-                Ctx->Fb[0].CpuVa, Ctx->Status.ActiveWidth, Ctx->Status.ActiveHeight, Ctx->Status.ActiveStride, 0u);
+            RtlZeroMemory(
+                Ctx->Fb[0].CpuVa,
+                (size_t)Ctx->Status.ActiveStride * (size_t)Ctx->Status.ActiveHeight);
+            DispExtDrainWriteCombine();
         }
         (VOID)DispExtSwapBuffer(Ctx, Head, 0u);
         DispExtPumpForMs(Head, 50u);
@@ -5590,8 +5657,10 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->Status.ActiveHeight > 0u &&
         Ctx->Status.ActiveStride >= Ctx->Status.ActiveWidth * 4u &&
         (uint64_t)Ctx->Status.ActiveStride * (uint64_t)Ctx->Status.ActiveHeight <= Ctx->Fb[0].Size) {
-        DispExtDrawTestPattern(
-            Ctx->Fb[0].CpuVa, Ctx->Status.ActiveWidth, Ctx->Status.ActiveHeight, Ctx->Status.ActiveStride, 0u);
+        RtlZeroMemory(
+            Ctx->Fb[0].CpuVa,
+            (size_t)Ctx->Status.ActiveStride * (size_t)Ctx->Status.ActiveHeight);
+        DispExtDrainWriteCombine();
     }
 
     /* Pump EP callbacks triggered by SET_MODE so link/xbar settles before post-modeset swap */
@@ -5631,6 +5700,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     Ctx->Status.LastError = 0;
     Ctx->StreamStartMs = DispExtNowMs();
     DispExtInvalidatePendingAndMarkDirty(Ctx);
+    InterlockedExchange(&Ctx->PendingNativeNotify, 2);
     return STATUS_SUCCESS;
 }
 
@@ -5644,6 +5714,9 @@ static VOID DispExtFreeOolBufLocked(_Inout_ PDISPEXT_HEAD Head, _Inout_ DISPEXT_
     }
     RtlZeroMemory(Buf, sizeof(*Buf));
 }
+
+static VOID DispExtUnmapAllNativeSurfacesLocked(_Inout_ PDISPEXT_HEAD Head);
+static VOID DispExtFlushPendingNativeNotify(_Inout_ PDISPEXT_CONTEXT Ctx);
 
 static VOID DispExtRecoverCrashedHeadLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDISPEXT_HEAD Head)
 {
@@ -5701,6 +5774,8 @@ static VOID DispExtRecoverCrashedHeadLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout
     DispExtFreeOolBufLocked(Head, &Head->AvAudioTxBuf);
     DispExtFreeOolBufLocked(Head, &Head->AvAudioRxBuf);
     DispExtFreeOolBufLocked(Head, &Head->DcpepShmem);
+    DispExtUnmapAllNativeSurfacesLocked(Head);
+    InterlockedExchange(&Ctx->PendingNativeNotify, 1);
     if (Head->IomfbMappings != NULL) {
         for (i = 0u; i < DISPEXT_IOMFB_MAPPING_CAPACITY; i++) {
             if (Head->IomfbMappings[i].Used) {
@@ -5829,6 +5904,7 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_opt_ PDISPE
 
     /* Close AV audio service cleanly before dropping HPD */
     DispExtAvCloseLocked(Ctx, Head);
+    DispExtUnmapAllNativeSurfacesLocked(Head);
 
     /* Power down iBoot display pipeline cleanly before dropping HPD */
     if (Head->IbootWireV2 || Head->Iboot.service_ready) {
@@ -5880,6 +5956,7 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_opt_ PDISPE
         Ctx->ColorModeCount = 0u;
         Ctx->EdidLength = 0u;
         Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
+        InterlockedExchange(&Ctx->PendingNativeNotify, 1);
     }
 }
 
@@ -5923,6 +6000,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
     KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
     (VOID)DispExtBringupPipeline(Ctx);
     KeReleaseMutex(&Ctx->Lock, FALSE);
+    DispExtFlushPendingNativeNotify(Ctx);
 
     while (!InterlockedCompareExchange(&Ctx->Stopping, 0, 0)) {
         LARGE_INTEGER Timeout;
@@ -5985,6 +6063,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
                         DispExtTeardownLink(Ctx, Ctx->ActiveHead);
                     }
                     KeReleaseMutex(&Ctx->Lock, FALSE);
+                    DispExtFlushPendingNativeNotify(Ctx);
                 }
             } else {
                 /* Drain idle RX rings only when Lock is uncontended (don't stall presents). */
@@ -6065,9 +6144,702 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         }
 
         KeReleaseMutex(&Ctx->Lock, FALSE);
+        DispExtFlushPendingNativeNotify(Ctx);
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* -------------------------------------------------------------------------
+ * In-kernel native scanout interface (AppleDisplay / AppleAgxWddm)
+ * ------------------------------------------------------------------------- */
+
+static __forceinline PVOID DispExtEncodeNativeHandle(uint32_t Slot, uint32_t Gen)
+{
+    return (PVOID)(ULONG_PTR)(((uint64_t)Gen << 8) | (uint64_t)(Slot + 1u));
+}
+
+static BOOLEAN DispExtDecodeNativeHandle(
+    _In_ PDISPEXT_HEAD Head,
+    _In_ PVOID Handle,
+    _Out_ uint32_t *OutSlot)
+{
+    uint64_t Raw = (uint64_t)(ULONG_PTR)Handle;
+    uint32_t Slot = (uint32_t)(Raw & 0xFFu);
+    uint32_t Gen = (uint32_t)(Raw >> 8);
+    if (Head == NULL || Raw == 0u || Slot == 0u || Slot > DISPEXT_MAX_NATIVE_SURFACES) {
+        return FALSE;
+    }
+    Slot--;
+    if (!Head->NativeSurfaces[Slot].Used || Head->NativeSurfaces[Slot].Gen != Gen) {
+        return FALSE;
+    }
+    *OutSlot = Slot;
+    return TRUE;
+}
+
+static VOID DispExtUnmapAllNativeSurfacesLocked(_Inout_ PDISPEXT_HEAD Head)
+{
+    uint32_t i;
+    if (Head == NULL) {
+        return;
+    }
+    for (i = 0u; i < DISPEXT_MAX_NATIVE_SURFACES; i++) {
+        DISPEXT_NATIVE_SURFACE *S = &Head->NativeSurfaces[i];
+        if (!S->Used) {
+            continue;
+        }
+        if (S->Iova != 0u && S->MappedLength != 0u) {
+            if (Head->DispDart.Attached) {
+                (void)ntasi_dart_handoff_unmap(&Head->DispDart.Runtime, S->Iova, S->MappedLength);
+            }
+            if (S->MappedDcpDart && Head->DcpDart.Attached) {
+                (void)ntasi_dart_handoff_unmap(&Head->DcpDart.Runtime, S->Iova, S->MappedLength);
+            }
+        }
+        RtlZeroMemory(S, sizeof(*S));
+    }
+    Head->ActiveNativeSlot = DISPEXT_NATIVE_SLOT_NONE;
+    Head->NativeHeadGen++;
+}
+
+static VOID DispExtNotifyNativeHotplug(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ BOOLEAN Connected)
+{
+    PAPPLE_DISPEXT_HOTPLUG_CALLBACK Cb;
+    PVOID CbCtx;
+    KIRQL OldIrql;
+
+    if (Ctx == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    if (!ExAcquireRundownProtection(&Ctx->NativeCbRundown)) {
+        return;
+    }
+    KeAcquireSpinLock(&Ctx->NativeCbLock, &OldIrql);
+    Cb = Ctx->NativeCallback;
+    CbCtx = Ctx->NativeCallbackCtx;
+    KeReleaseSpinLock(&Ctx->NativeCbLock, OldIrql);
+    if (Cb != NULL) {
+        Cb(CbCtx, Connected);
+    }
+    ExReleaseRundownProtection(&Ctx->NativeCbRundown);
+}
+
+static VOID DispExtFlushPendingNativeNotify(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    LONG Kind = InterlockedExchange(&Ctx->PendingNativeNotify, 0);
+    if (Kind == 2) {
+        DispExtNotifyNativeHotplug(Ctx, TRUE);
+    } else if (Kind == 1) {
+        DispExtNotifyNativeHotplug(Ctx, FALSE);
+    }
+}
+
+static VOID DispExtNativeReference(_In_ PVOID Context)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+    if (Ctx != NULL && Ctx->Device != NULL) {
+        WdfObjectReference(Ctx->Device);
+    }
+}
+
+static VOID DispExtNativeDereference(_In_ PVOID Context)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+    if (Ctx != NULL && Ctx->Device != NULL) {
+        WdfObjectDereference(Ctx->Device);
+    }
+}
+
+static NTSTATUS DispExtNativeRegisterClient(
+    _In_ PVOID Context,
+    _In_opt_ PAPPLE_DISPEXT_HOTPLUG_CALLBACK Callback,
+    _In_opt_ PVOID CallbackContext,
+    _Out_opt_ BOOLEAN *OutConnected)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+    KIRQL OldIrql;
+    BOOLEAN Connected = FALSE;
+
+    if (Ctx == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Callback != NULL) {
+        KeAcquireSpinLock(&Ctx->NativeCbLock, &OldIrql);
+        Ctx->NativeCallback = Callback;
+        Ctx->NativeCallbackCtx = CallbackContext;
+        KeReleaseSpinLock(&Ctx->NativeCbLock, OldIrql);
+        InterlockedExchange(&Ctx->NativeClientActive, 1);
+        ExReInitializeRundownProtection(&Ctx->NativeCbRundown);
+        if (OutConnected != NULL) {
+            KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+            Connected = (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING &&
+                         Ctx->ActiveHead != NULL);
+            KeReleaseMutex(&Ctx->Lock, FALSE);
+            *OutConnected = Connected;
+        }
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleDisplayExt: native client registered (connected=%u)\n",
+                   Connected ? 1u : 0u);
+    } else {
+        KeAcquireSpinLock(&Ctx->NativeCbLock, &OldIrql);
+        Ctx->NativeCallback = NULL;
+        Ctx->NativeCallbackCtx = NULL;
+        KeReleaseSpinLock(&Ctx->NativeCbLock, OldIrql);
+        InterlockedExchange(&Ctx->NativeClientActive, 0);
+        ExWaitForRundownProtectionRelease(&Ctx->NativeCbRundown);
+        ExReInitializeRundownProtection(&Ctx->NativeCbRundown);
+        if (OutConnected != NULL) {
+            *OutConnected = FALSE;
+        }
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleDisplayExt: native client unregistered\n");
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispExtNativeQuerySnapshot(
+    _In_ PVOID Context,
+    _Out_ PAPPLE_DISPEXT_KERNEL_SNAPSHOT OutSnapshot)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+    LARGE_INTEGER LockTmo;
+    uint32_t i;
+
+    if (Ctx == NULL || OutSnapshot == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(OutSnapshot, sizeof(*OutSnapshot));
+    LockTmo.QuadPart = -(2000LL * 10000LL);
+    if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+        return STATUS_DEVICE_BUSY;
+    }
+    OutSnapshot->Connected = (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING &&
+                              Ctx->ActiveHead != NULL);
+    OutSnapshot->IomfbActive = (Ctx->ActiveHead != NULL && Ctx->ActiveHead->IomfbSwapActive);
+    OutSnapshot->HdrSupported = (Ctx->HdrColorIdx < Ctx->ColorModeCount);
+    OutSnapshot->HdrActive = Ctx->HdrActive;
+    OutSnapshot->ModeGeneration = Ctx->ModeGen;
+    if (OutSnapshot->Connected) {
+        uint32_t CopyEdid = Ctx->EdidLength;
+        if (CopyEdid > APPLE_DISPEXT_MAX_EDID_BYTES) {
+            CopyEdid = APPLE_DISPEXT_MAX_EDID_BYTES;
+        }
+        OutSnapshot->EdidLength = CopyEdid;
+        if (CopyEdid > 0u) {
+            RtlCopyMemory(OutSnapshot->Edid, Ctx->EdidData, CopyEdid);
+        }
+        OutSnapshot->ActiveWidth = Ctx->Status.ActiveWidth;
+        OutSnapshot->ActiveHeight = Ctx->Status.ActiveHeight;
+        if (Ctx->ActiveTimingIdx < Ctx->TimingModeCount) {
+            OutSnapshot->ActiveFpsInt = Ctx->Status.Modes[Ctx->ActiveTimingIdx].FpsInt;
+            OutSnapshot->ActiveFpsFrac = Ctx->Status.Modes[Ctx->ActiveTimingIdx].FpsFrac;
+        } else {
+            OutSnapshot->ActiveFpsInt = Ctx->Status.ActiveFps;
+            OutSnapshot->ActiveFpsFrac = 0u;
+        }
+        OutSnapshot->ActiveStride = Ctx->Status.ActiveStride;
+        OutSnapshot->ModeCount = (Ctx->TimingModeCount <= APPLE_DISPEXT_MAX_MODES)
+                                     ? Ctx->TimingModeCount
+                                     : APPLE_DISPEXT_MAX_MODES;
+        for (i = 0u; i < OutSnapshot->ModeCount; i++) {
+            OutSnapshot->Modes[i] = Ctx->Status.Modes[i];
+        }
+    }
+    KeReleaseMutex(&Ctx->Lock, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispExtApplyModeAndColorLocked(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _Inout_ PDISPEXT_HEAD Head,
+    _In_ uint32_t TimingIdx,
+    _In_ uint32_t ColorIdx,
+    _In_ BOOLEAN WantHdr)
+{
+    uint8_t Req[128];
+    size_t ReqLen;
+    int rc;
+    ULONG Polls;
+    APPLE_TYPEC_DP_STATE_REQUEST SReq;
+    APPLE_TYPEC_DP_STATE_RESPONSE SResp;
+    uint32_t W, H, Stride, y, x;
+    uint32_t Black = WantHdr ? 0xC0000000u : 0xFF000000u;
+
+    ReqLen = asi_dcp_ib_set_mode_pack(
+        Ctx->RawTimingModes[TimingIdx],
+        Ctx->RawColorModes[ColorIdx],
+        Req);
+    rc = DispExtIbootCmd(Head, ASI_DCP_IB_OP_SET_MODE, Req, ReqLen, NULL, 0u, NULL, TRUE);
+    if (rc != ASI_DCP_IBOOT_RUNTIME_OK) {
+        Ctx->Status.LastError = rc;
+        return STATUS_IO_DEVICE_ERROR;
+    }
+
+    Ctx->ActiveTimingIdx = TimingIdx;
+    Ctx->ActiveColorIdx = ColorIdx;
+    Ctx->HdrActive = WantHdr;
+    Ctx->Status.ActiveWidth = Ctx->Status.Modes[TimingIdx].Width;
+    Ctx->Status.ActiveHeight = Ctx->Status.Modes[TimingIdx].Height;
+    Ctx->Status.ActiveFps = Ctx->Status.Modes[TimingIdx].FpsInt +
+                            ((Ctx->Status.Modes[TimingIdx].FpsFrac >= 32768u) ? 1u : 0u);
+    Ctx->Status.ActiveStride = ((Ctx->Status.ActiveWidth * 4u) + 63u) & ~63u;
+    Head->IomfbFirstSwapClearDone = FALSE;
+
+    for (Polls = 0u; Polls < 12u; Polls++) {
+        DispExtPumpOnce(Head);
+        DispExtDrainAllRx(Head);
+        DispExtSleepMs(2u);
+    }
+
+    RtlZeroMemory(&SReq, sizeof(SReq));
+    RtlZeroMemory(&SResp, sizeof(SResp));
+    SReq.PortIndex = Head->PortIndex;
+    if (NT_SUCCESS(DispExtCallTypeCIoctl(
+            IOCTL_APPLE_TYPEC_DP_GET_STATE, &SReq, sizeof(SReq), &SResp, sizeof(SResp))) &&
+        SResp.DpConn != 0u && (SResp.LinkRateMbps == 0u || SResp.XbarLinkUp == 0u)) {
+        APPLE_TYPEC_DP_RATE_REQUEST RReq;
+        RtlZeroMemory(&RReq, sizeof(RReq));
+        RReq.PortIndex = Head->PortIndex;
+        RReq.LinkRateMbps = Head->LinkRateMbps ? Head->LinkRateMbps : 5400u;
+        RReq.BringXbarUp = 1u;
+        (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
+    }
+
+    W = Ctx->Status.ActiveWidth;
+    H = Ctx->Status.ActiveHeight;
+    Stride = Ctx->Status.ActiveStride;
+    if (Ctx->Fb[0].CpuVa != NULL && (uint64_t)H * (uint64_t)Stride <= Ctx->Fb[0].Size) {
+        for (y = 0u; y < H; y++) {
+            uint32_t *Row = (uint32_t *)(Ctx->Fb[0].CpuVa + (size_t)y * Stride);
+            for (x = 0u; x < W; x++) {
+                Row[x] = Black;
+            }
+        }
+        DispExtDrainWriteCombine();
+    }
+    return DispExtSwapBuffer(Ctx, Head, 0u);
+}
+
+static NTSTATUS DispExtNativeSetMode(
+    _In_ PVOID Context,
+    _In_ uint32_t Width,
+    _In_ uint32_t Height,
+    _In_ uint32_t FpsInt,
+    _In_ uint16_t FpsFrac,
+    _In_ BOOLEAN EnableHdr)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+    LARGE_INTEGER LockTmo;
+    PDISPEXT_HEAD Head;
+    uint32_t i, BestIdx = 0xFFFFFFFFu, BestDiff = 0xFFFFFFFFu;
+    BOOLEAN BestSynth = TRUE;
+    uint32_t TargetColorIdx;
+    uint32_t ReqMilli = FpsInt * 1000u + (((uint32_t)FpsFrac * 1000u + 32768u) >> 16);
+    NTSTATUS Status;
+
+    if (Ctx == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    LockTmo.QuadPart = -(5000LL * 10000LL);
+    if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+        return STATUS_DEVICE_BUSY;
+    }
+    if (Ctx->Status.State != APPLE_DISPEXT_STATE_STREAMING || Ctx->ActiveHead == NULL) {
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    Head = Ctx->ActiveHead;
+    TargetColorIdx = EnableHdr ? Ctx->HdrColorIdx : Ctx->SdrColorIdx;
+    if (TargetColorIdx >= Ctx->ColorModeCount) {
+        TargetColorIdx = Ctx->ActiveColorIdx;
+        EnableHdr = Ctx->HdrActive;
+    }
+    for (i = 0u; i < Ctx->TimingModeCount && i < APPLE_DISPEXT_MAX_MODES; i++) {
+        uint32_t mw = Ctx->Status.Modes[i].Width;
+        uint32_t mh = Ctx->Status.Modes[i].Height;
+        uint32_t mMilli = (uint32_t)Ctx->Status.Modes[i].FpsInt * 1000u +
+                          (((uint32_t)Ctx->Status.Modes[i].FpsFrac * 1000u + 32768u) >> 16);
+        uint32_t stride = ((mw * 4u) + 63u) & ~63u;
+        BOOLEAN IsSynth = ((Ctx->Status.Modes[i].Reserved[0] & APPLE_DISPEXT_TIMING_FLAG_SYNTHETIC) != 0u);
+        uint32_t diff = (mMilli >= ReqMilli) ? (mMilli - ReqMilli) : (ReqMilli - mMilli);
+        if (!Ctx->Status.Modes[i].Valid || mw != Width || mh != Height) {
+            continue;
+        }
+        if ((uint64_t)stride * (uint64_t)mh > DISPEXT_FB_SIZE) {
+            continue;
+        }
+        if (BestIdx == 0xFFFFFFFFu ||
+            (!IsSynth && BestSynth) ||
+            (IsSynth == BestSynth && diff < BestDiff)) {
+            BestSynth = IsSynth;
+            BestDiff = diff;
+            BestIdx = i;
+        }
+    }
+    if (BestIdx == 0xFFFFFFFFu) {
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (BestIdx == Ctx->ActiveTimingIdx &&
+        TargetColorIdx == Ctx->ActiveColorIdx &&
+        EnableHdr == Ctx->HdrActive) {
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        return STATUS_SUCCESS;
+    }
+    Status = DispExtApplyModeAndColorLocked(Ctx, Head, BestIdx, TargetColorIdx, EnableHdr);
+    if (NT_SUCCESS(Status)) {
+        DispExtInvalidatePendingAndMarkDirty(Ctx);
+    }
+    KeReleaseMutex(&Ctx->Lock, FALSE);
+    return Status;
+}
+
+static NTSTATUS DispExtNativeMapSurface(
+    _In_ PVOID Context,
+    _In_reads_(PageCount) const uint64_t *PhysPages16K,
+    _In_ uint32_t PageCount,
+    _In_ uint32_t Width,
+    _In_ uint32_t Height,
+    _In_ uint32_t Stride,
+    _In_ uint32_t Format,
+    _Out_ PVOID *OutHandle,
+    _Out_ uint64_t *OutIova)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+    LARGE_INTEGER LockTmo;
+    PDISPEXT_HEAD Head;
+    uint32_t Slot = DISPEXT_NATIVE_SLOT_NONE;
+    uint32_t i;
+    uint64_t MappedIova = 0u;
+    BOOLEAN MappedDcp = FALSE;
+    int MapRc;
+    uint32_t Gen;
+
+    if (OutHandle != NULL) *OutHandle = NULL;
+    if (OutIova != NULL) *OutIova = 0u;
+    if (Ctx == NULL || PhysPages16K == NULL || PageCount == 0u ||
+        Width == 0u || Height == 0u || Stride < Width * 4u ||
+        OutHandle == NULL || OutIova == NULL ||
+        (Format != APPLE_DISPEXT_FMT_BGRA8888 && Format != APPLE_DISPEXT_FMT_X2R10G10B10) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if ((uint64_t)PageCount * NTASI_DART_PAGE_SIZE < (uint64_t)Stride * (uint64_t)Height) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    LockTmo.QuadPart = -(2000LL * 10000LL);
+    if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+        return STATUS_DEVICE_BUSY;
+    }
+    if (Ctx->Status.State != APPLE_DISPEXT_STATE_STREAMING || Ctx->ActiveHead == NULL ||
+        !Ctx->ActiveHead->DispDart.Attached) {
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    Head = Ctx->ActiveHead;
+    for (i = 0u; i < DISPEXT_MAX_NATIVE_SURFACES; i++) {
+        if (!Head->NativeSurfaces[i].Used) {
+            Slot = i;
+            break;
+        }
+    }
+    if (Slot == DISPEXT_NATIVE_SLOT_NONE) {
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        return STATUS_DEVICE_BUSY;
+    }
+    if (Head->DcpDart.Attached &&
+        Head->DcpDart.Runtime.iova_base == Head->DispDart.Runtime.iova_base &&
+        Head->DcpDart.Runtime.page_count == Head->DispDart.Runtime.page_count) {
+        MapRc = ntasi_dart_handoff_find_common_range(
+            &Head->DcpDart.Runtime, &Head->DispDart.Runtime, PageCount, &MappedIova);
+        if (MapRc == NTASI_DART_HANDOFF_OK) {
+            MapRc = ntasi_dart_handoff_map_pages_at(
+                &Head->DcpDart.Runtime, MappedIova, PhysPages16K, PageCount);
+            if (MapRc == NTASI_DART_HANDOFF_OK) {
+                MapRc = ntasi_dart_handoff_map_pages_at(
+                    &Head->DispDart.Runtime, MappedIova, PhysPages16K, PageCount);
+                if (MapRc == NTASI_DART_HANDOFF_OK) {
+                    MappedDcp = TRUE;
+                } else {
+                    (void)ntasi_dart_handoff_unmap(
+                        &Head->DcpDart.Runtime, MappedIova,
+                        (uint64_t)PageCount * NTASI_DART_PAGE_SIZE);
+                }
+            }
+        }
+    } else {
+        MapRc = ntasi_dart_handoff_map_pages(
+            &Head->DispDart.Runtime, PhysPages16K, PageCount, &MappedIova);
+    }
+    if (MapRc != NTASI_DART_HANDOFF_OK) {
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (Head->DispDart.Attached) {
+        (void)AppleDisplayDartPlatformInvalidate(&Head->DispDart);
+    }
+    if (MappedDcp && Head->DcpDart.Attached) {
+        (void)AppleDisplayDartPlatformInvalidate(&Head->DcpDart);
+    }
+    Head->NativeHandleSeq++;
+    if (Head->NativeHandleSeq == 0u) {
+        Head->NativeHandleSeq = 1u;
+    }
+    Gen = (Head->NativeHeadGen << 12) ^ Head->NativeHandleSeq;
+    if (Gen == 0u) {
+        Gen = 1u;
+    }
+    Head->NativeSurfaces[Slot].Used = TRUE;
+    Head->NativeSurfaces[Slot].MappedDcpDart = MappedDcp;
+    Head->NativeSurfaces[Slot].Gen = Gen;
+    Head->NativeSurfaces[Slot].Width = Width;
+    Head->NativeSurfaces[Slot].Height = Height;
+    Head->NativeSurfaces[Slot].Stride = Stride;
+    Head->NativeSurfaces[Slot].Format = Format;
+    Head->NativeSurfaces[Slot].Iova = MappedIova;
+    Head->NativeSurfaces[Slot].MappedLength = (uint64_t)PageCount * NTASI_DART_PAGE_SIZE;
+    *OutHandle = DispExtEncodeNativeHandle(Slot, Gen);
+    *OutIova = MappedIova;
+    KeReleaseMutex(&Ctx->Lock, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispExtNativePresentSurface(
+    _In_ PVOID Context,
+    _In_ PVOID SurfaceHandle,
+    _In_ uint32_t Width,
+    _In_ uint32_t Height,
+    _In_ uint32_t Stride,
+    _In_ uint32_t Format,
+    _In_ BOOLEAN HdrActive,
+    _Out_opt_ uint64_t *OutFlipQpc,
+    _Out_opt_ uint32_t *OutSwapId)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+    LARGE_INTEGER LockTmo;
+    PDISPEXT_HEAD Head;
+    uint32_t Slot = 0u;
+    DISPEXT_NATIVE_SURFACE *Surf;
+    NTSTATUS Status;
+    uint32_t SwapId = 0u;
+
+    if (OutFlipQpc != NULL) *OutFlipQpc = 0u;
+    if (OutSwapId != NULL) *OutSwapId = 0u;
+    if (Ctx == NULL || SurfaceHandle == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    LockTmo.QuadPart = -(200LL * 10000LL);
+    if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+        return STATUS_DEVICE_BUSY;
+    }
+    if (Ctx->Status.State != APPLE_DISPEXT_STATE_STREAMING || Ctx->ActiveHead == NULL) {
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    Head = Ctx->ActiveHead;
+    if (!DispExtDecodeNativeHandle(Head, SurfaceHandle, &Slot)) {
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        return STATUS_INVALID_HANDLE;
+    }
+    Surf = &Head->NativeSurfaces[Slot];
+    if (Width == 0u) Width = Surf->Width;
+    if (Height == 0u) Height = Surf->Height;
+    if (Stride == 0u) Stride = Surf->Stride;
+    if (Format == 0u) Format = Surf->Format;
+    if ((uint64_t)Stride * (uint64_t)Height > Surf->MappedLength) {
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (Ctx->HdrColorIdx < Ctx->ColorModeCount && HdrActive != Ctx->HdrActive) {
+        uint32_t TargetColorIdx = HdrActive ? Ctx->HdrColorIdx : Ctx->SdrColorIdx;
+        if (TargetColorIdx < Ctx->ColorModeCount) {
+            (VOID)DispExtApplyModeAndColorLocked(
+                Ctx, Head, Ctx->ActiveTimingIdx, TargetColorIdx, HdrActive);
+        }
+    }
+
+    if (Head->IomfbSwapActive) {
+        Status = DispExtIomfbDoSwapIova(
+            Ctx, Head, Surf->Iova, Width, Height, Stride,
+            HdrActive && (Ctx->HdrActive || Format == APPLE_DISPEXT_FMT_X2R10G10B10),
+            FALSE, DISPEXT_NATIVE_SWAP_DEADLINE_US, &SwapId);
+        if (!NT_SUCCESS(Status)) {
+            Head->IomfbConsecSwapFailures++;
+            if (Head->IomfbConsecSwapFailures >= 3u || Head->Dcpep.channel_dirty != 0u) {
+                Head->IomfbFallbackCount++;
+                Head->IomfbSwapActive = FALSE;
+            }
+        }
+    } else {
+        uint8_t Req[256];
+        size_t ReqLen;
+        int rc;
+        ReqLen = asi_dcp_ib_set_surface_pack(
+            Surf->Iova, Stride, ASI_DCP_ADDR_PLANAR, Width, Height,
+            (Format == APPLE_DISPEXT_FMT_X2R10G10B10) ? ASI_DCP_FMT_W30R : ASI_DCP_FMT_BGRA,
+            Ctx->LayerFmt ? Ctx->LayerColorspace : 2u,
+            Ctx->LayerEotf ? Ctx->LayerEotf : ASI_DCP_EOTF_GAMMA_SDR,
+            ASI_DCP_XFRM_NONE, Req);
+        rc = DispExtIbootCmd(Head, ASI_DCP_IB_OP_SET_SURFACE, Req, ReqLen, NULL, 0u, NULL, TRUE);
+        Status = (rc == ASI_DCP_IBOOT_RUNTIME_OK) ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+        if (NT_SUCCESS(Status)) {
+            Ctx->Status.SwapCount++;
+        }
+    }
+
+    if (NT_SUCCESS(Status)) {
+        Head->ActiveNativeSlot = Slot;
+        if (OutFlipQpc != NULL) {
+            *OutFlipQpc = (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart;
+        }
+        if (OutSwapId != NULL) {
+            *OutSwapId = SwapId;
+        }
+    }
+    KeReleaseMutex(&Ctx->Lock, FALSE);
+    return Status;
+}
+
+static NTSTATUS DispExtNativeUnmapSurface(
+    _In_ PVOID Context,
+    _In_ PVOID SurfaceHandle)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+    LARGE_INTEGER LockTmo;
+    PDISPEXT_HEAD Head;
+    uint32_t Slot = 0u;
+    DISPEXT_NATIVE_SURFACE *Surf;
+
+    if (Ctx == NULL || SurfaceHandle == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    LockTmo.QuadPart = -(2000LL * 10000LL);
+    if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+        return STATUS_DEVICE_BUSY;
+    }
+    Head = Ctx->ActiveHead;
+    if (Head == NULL || !DispExtDecodeNativeHandle(Head, SurfaceHandle, &Slot)) {
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        return STATUS_SUCCESS;
+    }
+    Surf = &Head->NativeSurfaces[Slot];
+    if (Head->ActiveNativeSlot == Slot &&
+        Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING &&
+        Ctx->Fb[0].CpuVa != NULL) {
+        uint32_t W = Ctx->Status.ActiveWidth;
+        uint32_t H = Ctx->Status.ActiveHeight;
+        uint32_t Stride = Ctx->Status.ActiveStride;
+        uint32_t y, x;
+        uint32_t Black = Ctx->HdrActive ? 0xC0000000u : 0xFF000000u;
+        if ((uint64_t)H * (uint64_t)Stride <= Ctx->Fb[0].Size) {
+            for (y = 0u; y < H; y++) {
+                uint32_t *Row = (uint32_t *)(Ctx->Fb[0].CpuVa + (size_t)y * Stride);
+                for (x = 0u; x < W; x++) Row[x] = Black;
+            }
+            DispExtDrainWriteCombine();
+        }
+        (VOID)DispExtSwapBuffer(Ctx, Head, 0u);
+    }
+    if (Surf->Iova != 0u && Surf->MappedLength != 0u) {
+        if (Head->DispDart.Attached) {
+            (void)ntasi_dart_handoff_unmap(&Head->DispDart.Runtime, Surf->Iova, Surf->MappedLength);
+            (void)AppleDisplayDartPlatformInvalidate(&Head->DispDart);
+        }
+        if (Surf->MappedDcpDart && Head->DcpDart.Attached) {
+            (void)ntasi_dart_handoff_unmap(&Head->DcpDart.Runtime, Surf->Iova, Surf->MappedLength);
+            (void)AppleDisplayDartPlatformInvalidate(&Head->DcpDart);
+        }
+    }
+    RtlZeroMemory(Surf, sizeof(*Surf));
+    if (Head->ActiveNativeSlot == Slot) {
+        Head->ActiveNativeSlot = DISPEXT_NATIVE_SLOT_NONE;
+    }
+    KeReleaseMutex(&Ctx->Lock, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispExtNativeSetBlank(
+    _In_ PVOID Context,
+    _In_ BOOLEAN Blank)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+    LARGE_INTEGER LockTmo;
+    PDISPEXT_HEAD Head;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (Ctx == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    LockTmo.QuadPart = -(2000LL * 10000LL);
+    if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+        return STATUS_DEVICE_BUSY;
+    }
+    Head = Ctx->ActiveHead;
+    if (Blank && Head != NULL && Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING &&
+        Ctx->Fb[0].CpuVa != NULL) {
+        uint32_t W = Ctx->Status.ActiveWidth;
+        uint32_t H = Ctx->Status.ActiveHeight;
+        uint32_t Stride = Ctx->Status.ActiveStride;
+        uint32_t y, x;
+        uint32_t Black = Ctx->HdrActive ? 0xC0000000u : 0xFF000000u;
+        if ((uint64_t)H * (uint64_t)Stride <= Ctx->Fb[0].Size) {
+            for (y = 0u; y < H; y++) {
+                uint32_t *Row = (uint32_t *)(Ctx->Fb[0].CpuVa + (size_t)y * Stride);
+                for (x = 0u; x < W; x++) Row[x] = Black;
+            }
+            DispExtDrainWriteCombine();
+        }
+        Status = DispExtSwapBuffer(Ctx, Head, 0u);
+    }
+    KeReleaseMutex(&Ctx->Lock, FALSE);
+    return Status;
+}
+
+static VOID DispExtEvtIoInternalDeviceControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ size_t InputBufferLength,
+    _In_ ULONG IoControlCode)
+{
+    WDFDEVICE Device = WdfIoQueueGetDevice(Queue);
+    PDISPEXT_CONTEXT Ctx = DispExtGetContext(Device);
+    APPLE_DISPEXT_KERNEL_INTERFACE_V1 *OutIf = NULL;
+    NTSTATUS Status;
+
+    UNREFERENCED_PARAMETER(InputBufferLength);
+
+    if (IoControlCode != IOCTL_APPLE_DISPEXT_GET_KERNEL_INTERFACE) {
+        WdfRequestCompleteWithInformation(Request, STATUS_INVALID_DEVICE_REQUEST, 0);
+        return;
+    }
+    if (OutputBufferLength < sizeof(APPLE_DISPEXT_KERNEL_INTERFACE_V1)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_BUFFER_TOO_SMALL, 0);
+        return;
+    }
+    Status = WdfRequestRetrieveOutputBuffer(
+        Request, sizeof(APPLE_DISPEXT_KERNEL_INTERFACE_V1), (PVOID *)&OutIf, NULL);
+    if (!NT_SUCCESS(Status)) {
+        WdfRequestCompleteWithInformation(Request, Status, 0);
+        return;
+    }
+    RtlZeroMemory(OutIf, sizeof(*OutIf));
+    OutIf->Size = sizeof(*OutIf);
+    OutIf->Version = APPLE_DISPEXT_KERNEL_INTERFACE_VERSION_1;
+    OutIf->Context = Ctx;
+    OutIf->Reference = DispExtNativeReference;
+    OutIf->Dereference = DispExtNativeDereference;
+    OutIf->RegisterClient = DispExtNativeRegisterClient;
+    OutIf->QuerySnapshot = DispExtNativeQuerySnapshot;
+    OutIf->SetMode = DispExtNativeSetMode;
+    OutIf->MapSurface = DispExtNativeMapSurface;
+    OutIf->PresentSurface = DispExtNativePresentSurface;
+    OutIf->UnmapSurface = DispExtNativeUnmapSurface;
+    OutIf->SetBlank = DispExtNativeSetBlank;
+    WdfObjectReference(Device);
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(*OutIf));
 }
 
 /* -------------------------------------------------------------------------
@@ -6155,6 +6927,11 @@ static VOID DispExtEvtIoDeviceControl(
         APPLE_DISPEXT_PRESENT_REQ *ReqHdr = NULL;
         uint8_t *PixelBuf = NULL;
         size_t PixelLen = 0;
+
+        if (InterlockedCompareExchange(&Ctx->NativeClientActive, 0, 0) != 0) {
+            Status = STATUS_SUCCESS;
+            break;
+        }
 
         if (InputBufferLength < sizeof(APPLE_DISPEXT_PRESENT_REQ)) {
             Status = STATUS_BUFFER_TOO_SMALL;
@@ -7431,6 +8208,10 @@ static VOID DispExtHandlePresentFast(
         WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_POWERED_OFF, 0);
         return;
     }
+    if (InterlockedCompareExchange(&Ctx->NativeClientActive, 0, 0) != 0) {
+        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
+        return;
+    }
     if (InputBufferLength < sizeof(APPLE_DISPEXT_PRESENT_FAST_REQ)) {
         WdfRequestCompleteWithInformation(Request, STATUS_BUFFER_TOO_SMALL, 0);
         return;
@@ -7914,6 +8695,7 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
     Ctx->ActiveHead = NULL;
     Ctx->ParkedForSleep = FALSE;
     Ctx->Status.State = APPLE_DISPEXT_STATE_INIT;
+    DispExtNotifyNativeHotplug(Ctx, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -8013,6 +8795,8 @@ static NTSTATUS DispExtEvtDeviceAdd(
     KeInitializeEvent(&Ctx->SwapWakeEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Ctx->RetireEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Ctx->PollEvent, SynchronizationEvent, FALSE);
+    KeInitializeSpinLock(&Ctx->NativeCbLock);
+    ExInitializeRundownProtection(&Ctx->NativeCbRundown);
     Ctx->RetireTimer = ExAllocateTimer(DispExtRetireTimerCallback, Ctx, EX_TIMER_HIGH_RESOLUTION);
     Ctx->PollTimer = ExAllocateTimer(DispExtPollTimerCallback, Ctx, EX_TIMER_HIGH_RESOLUTION);
     Ctx->PendingFb = DISPEXT_FB_NONE;
@@ -8031,6 +8815,7 @@ static NTSTATUS DispExtEvtDeviceAdd(
     /* Non-power-managed so IddCx / clients never hang D0Exit (bugcheck 0x9F). */
     QueueConfig.PowerManaged = WdfFalse;
     QueueConfig.EvtIoDeviceControl = DispExtEvtIoDeviceControl;
+    QueueConfig.EvtIoInternalDeviceControl = DispExtEvtIoInternalDeviceControl;
     Status = WdfIoQueueCreate(Device, &QueueConfig, WDF_NO_OBJECT_ATTRIBUTES, NULL);
     return Status;
 }

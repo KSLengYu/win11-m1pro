@@ -55,7 +55,6 @@
         "AppleTypeC",
         "AppleUsb4",
         "AppleDisplayExt",
-        "AppleDisplayExtIdd",
         "AppleDpAudio",
         "AppleAne",
         "AppleIsp",
@@ -66,7 +65,8 @@
       "name": "optional",
       "optional": true,
       "drivers": [
-        "AppleMesaBio"
+        "AppleMesaBio",
+        "AppleDisplayExtIdd"
       ]
     }
   ],
@@ -88,7 +88,6 @@
     "AppleDisplay",
     "AppleAgxWddm",
     "AppleDisplayExt",
-    "AppleDisplayExtIdd",
     "AppleDpAudio",
     "AppleBcmCommon",
     "AppleBcmWifi",
@@ -212,7 +211,7 @@
     "--winsleep"
   ],
   "expected_versions": {
-    "AppleAgxWddm": "0.1.960.12",
+    "AppleAgxWddm": "0.1.960.16",
     "AppleAne": "0.2.10.0",
     "AppleIsp": "0.3.22.0",
     "AppleMcaAudio": "0.4.8.0",
@@ -227,8 +226,7 @@
     "AppleMesaBio": "0.2.0.5",
     "AppleNvram": "0.2.0.0",
     "AppleTypeC": "0.4.0.6",
-    "AppleDisplayExt": "0.1.41.0",
-    "AppleDisplayExtIdd": "0.1.29.0",
+    "AppleDisplayExt": "0.1.43.0",
     "AppleDpAudio": "0.1.3.0"
   },
   "optional_calibration_files": [

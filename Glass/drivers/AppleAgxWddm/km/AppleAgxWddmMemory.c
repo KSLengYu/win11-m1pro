@@ -8038,6 +8038,21 @@ static NTSTATUS AgxwDescribeAllocationImpl(
         &adapter->Display,
         &pDescribeAllocation->RefreshRate.Numerator,
         &pDescribeAllocation->RefreshRate.Denominator);
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    {
+        UINT ew = 0u, eh = 0u;
+        BOOLEAN eConn = FALSE, eComm = FALSE;
+        AppleDisplayLibraryGetExtActiveMode(&adapter->Display, &ew, &eh, NULL, NULL, &eConn, &eComm);
+        if (eConn && eComm && width == ew && height == eh &&
+            (width != adapter->Display.FrameBuffer.width ||
+             height != adapter->Display.FrameBuffer.height)) {
+            AppleDisplayLibraryGetExtVSyncFrequency(
+                &adapter->Display,
+                &pDescribeAllocation->RefreshRate.Numerator,
+                &pDescribeAllocation->RefreshRate.Denominator);
+        }
+    }
+#endif
     pDescribeAllocation->PrivateDriverFormatAttribute = 0u;
     pDescribeAllocation->Rotation = D3DDDI_ROTATION_IDENTITY;
     return STATUS_SUCCESS;
@@ -8304,6 +8319,9 @@ static NTSTATUS AgxwDestroyAllocationSingle(
     AgxwReapPendingDestroyAllocations(adapter);
 
     if (allocation != NULL) {
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        AgxwExtDisplayEvictAllocation(adapter, allocation);
+#endif
         AgxwMemoryLock(adapter);
 
         /* Part 8 (the coordinator's ruling on P1): the destroy never fails

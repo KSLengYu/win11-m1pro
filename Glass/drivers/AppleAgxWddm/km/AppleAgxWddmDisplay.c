@@ -1485,6 +1485,9 @@ OpenPublication:
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncMpoEnabled, 0);
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncMpo2Enabled, 0);
     AgxwDisplayStartThread(Adapter);
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    (VOID)AgxwExtDisplayStart(Adapter);
+#endif
     KeMemoryBarrier();
     (VOID)InterlockedExchange(
         &Adapter->DisplayFlipPublicationGate, 0);
@@ -1551,6 +1554,9 @@ NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     if (Adapter->DisplayVsyncTimer != NULL) {
         (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
     }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    AgxwExtDisplayQuiesce(Adapter);
+#endif
     /* Producer S1 (I1.11): the park ends with the stop; a park DPC already
      * queued reaches only the gated wake, which sees the stop. */
     AgxwDisplayCancelPark(Adapter);
@@ -1722,6 +1728,9 @@ VOID AgxwFinalizeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
             &Adapter->DisplayVsyncRundown);
     }
     AgxwDisplayStopThread(Adapter, TRUE);
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    AgxwExtDisplayFinalize(Adapter);
+#endif
     AgxwDisplayQuiesceSnapshotTelemetry(Adapter, TRUE);
 #if AGXW_FLIP_DROPS_ENABLED
     /* 178-flips: the queue cleared and the last write of the drop record,
@@ -3056,6 +3065,9 @@ NTSTATUS AgxwControlDisplayVsync(
             (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
         }
     }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    AgxwExtDisplaySyncVsyncTimer(Adapter);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -3066,7 +3078,11 @@ NTSTATUS AgxwGetScanLine(
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
 
     if (adapter == NULL || Args == NULL ||
-        Args->VidPnTargetId != APPLE_DISPLAY_VIDPN_TARGET_ID) {
+        (Args->VidPnTargetId != APPLE_DISPLAY_VIDPN_TARGET_ID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+         && Args->VidPnTargetId != APPLE_DISPLAY_EXT_VIDPN_TARGET_ID
+#endif
+        )) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -3736,8 +3752,6 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
         Adapter, STATUS_PENDING, AGXW_DISPLAY_GET_OR_MAP_STAGE_ENTRY);
     uint32_t mode_w = 0u;
     uint32_t mode_h = 0u;
-    uint32_t panel_w = Adapter->DisplayScanoutCaps.width;
-    uint32_t panel_h = Adapter->DisplayScanoutCaps.height;
     BOOLEAN mode_ok;
     BOOLEAN format_ok;
     uint32_t scanout_stride = AgxwDisplayAllocationStride(Adapter, View->Allocation);
@@ -3750,11 +3764,6 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
     }
     length = (uint64_t)scanout_stride * View->Height;
     mode_ok = (View->Width == mode_w && View->Height == mode_h);
-    if (!mode_ok && AppleDisplayLibraryScaledModesEnabled(&Adapter->Display) &&
-        panel_w != 0u && panel_h != 0u) {
-        mode_ok = asi_disp_mode_is_supported_for_panel(
-            panel_w, panel_h, View->Width, View->Height);
-    }
     format_ok = (View->Format == D3DDDIFMT_A8R8G8B8 ||
                  View->Format == D3DDDIFMT_X8R8G8B8 ||
                  View->Format == D3DDDIFMT_A8B8G8R8
@@ -6418,7 +6427,11 @@ NTSTATUS AgxwGetMultiPlaneOverlayCaps(
 
     if (adapter == NULL || Caps == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (Caps->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID)
+    if (Caps->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        && Caps->VidPnSourceId != APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID
+#endif
+       )
         return STATUS_INVALID_PARAMETER;
     (VOID)InterlockedIncrement(&adapter->MpoCapsQueryCount);
     /* One plane, and that plane IS the DWM primary.  Claiming more would
@@ -6447,7 +6460,11 @@ NTSTATUS AgxwGetPostCompositionCaps(
 
     if (adapter == NULL || Caps == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (Caps->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID)
+    if (Caps->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        && Caps->VidPnSourceId != APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID
+#endif
+       )
         return STATUS_INVALID_PARAMETER;
     Caps->MaxStretchFactor = 1.0f;
     Caps->MaxShrinkFactor = 1.0f;
@@ -6455,20 +6472,80 @@ NTSTATUS AgxwGetPostCompositionCaps(
 }
 #endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
 
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+static BOOLEAN AgxwExtMpo3PlaneSupported(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *Plane)
+{
+    UINT ew = 0u, eh = 0u;
+    BOOLEAN eHdr = FALSE, eConn = FALSE, eComm = FALSE;
+    AGXW_DISPLAY_ALLOCATION_VIEW ev;
+    BOOLEAN ok = FALSE;
+
+    if (Adapter == NULL || Plane == NULL || Plane->LayerIndex != 0u)
+        return FALSE;
+    AppleDisplayLibraryGetExtActiveMode(
+        &Adapter->Display, &ew, &eh, NULL, &eHdr, &eConn, &eComm);
+    if (!eConn || !eComm || ew == 0u || eh == 0u)
+        return FALSE;
+    if (Plane->PlaneAttributes.Flags.Value != 0u ||
+        Plane->PlaneAttributes.Rotation != D3DDDI_ROTATION_IDENTITY ||
+        Plane->PlaneAttributes.Blend.Value != 0u) {
+        return FALSE;
+    }
+    if (!(Plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
+          (eHdr && (Plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                    Plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ||
+                    Plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020)))) {
+        return FALSE;
+    }
+    if (Plane->PlaneAttributes.SrcRect.left != 0 || Plane->PlaneAttributes.SrcRect.top != 0 ||
+        Plane->PlaneAttributes.SrcRect.right != (LONG)ew || Plane->PlaneAttributes.SrcRect.bottom != (LONG)eh ||
+        Plane->PlaneAttributes.DstRect.left != 0 || Plane->PlaneAttributes.DstRect.top != 0 ||
+        Plane->PlaneAttributes.DstRect.right != (LONG)ew || Plane->PlaneAttributes.DstRect.bottom != (LONG)eh ||
+        Plane->PlaneAttributes.ClipRect.left != 0 || Plane->PlaneAttributes.ClipRect.top != 0 ||
+        Plane->PlaneAttributes.ClipRect.right != (LONG)ew || Plane->PlaneAttributes.ClipRect.bottom != (LONG)eh) {
+        return FALSE;
+    }
+    if (Plane->hAllocation == NULL ||
+        !AgxwReferenceDisplayAllocation(Adapter, Plane->hAllocation, &ev)) {
+        return FALSE;
+    }
+    ok = (ev.Width == ew && ev.Height == eh &&
+          ev.Size >= (uint64_t)ew * (uint64_t)eh * 4u &&
+          (ev.Format == D3DDDIFMT_A8R8G8B8 ||
+           ev.Format == D3DDDIFMT_X8R8G8B8 ||
+           ev.Format == D3DDDIFMT_A8B8G8R8 ||
+           (eHdr && ev.Format == D3DDDIFMT_A2R10G10B10)));
+    AgxwDereferenceDisplayAllocation(Adapter, ev.Allocation);
+    return ok;
+}
+#endif
+
 NTSTATUS AgxwCheckMultiPlaneOverlaySupport3(
     const HANDLE hAdapter,
     DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *Check)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
-    const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *plane;
+    const ULONG maxPlanes =
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        2u;
+#else
+        1u;
+#endif
+    BOOLEAN seenSource0 = FALSE;
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    BOOLEAN seenSource1 = FALSE;
+#endif
+    ULONG i;
 
     if (adapter == NULL || Check == NULL)
         return STATUS_INVALID_PARAMETER;
     Check->Supported = FALSE;
     RtlZeroMemory(&Check->ReturnInfo, sizeof(Check->ReturnInfo));
     (VOID)InterlockedIncrement(&adapter->MpoCheckCount);
-    if (Check->PlaneCount != 1u || Check->ppPlanes == NULL ||
-        Check->ppPlanes[0] == NULL) {
+    if (Check->PlaneCount == 0u || Check->PlaneCount > maxPlanes ||
+        Check->ppPlanes == NULL) {
         (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 1);
         return STATUS_SUCCESS;
     }
@@ -6479,19 +6556,49 @@ NTSTATUS AgxwCheckMultiPlaneOverlaySupport3(
         (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 2);
         return STATUS_SUCCESS;
     }
-    plane = Check->ppPlanes[0];
-    if (plane->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
-        plane->LayerIndex != 0u) {
-        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
-        return STATUS_SUCCESS;
-    }
-    if (!AgxwMpo3AttributesSupported(adapter, &plane->PlaneAttributes) ||
-        !AgxwMpoAllocationIsScanoutCompatible(
-            adapter, plane->hAllocation)) {
-        Check->ReturnInfo.FailingPlane = 0u;
-        Check->ReturnInfo.TryAgain = 0u;
-        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 6);
-        return STATUS_SUCCESS;
+    for (i = 0u; i < Check->PlaneCount; i++) {
+        const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *plane = Check->ppPlanes[i];
+
+        if (plane == NULL) {
+            Check->ReturnInfo.FailingPlane = i;
+            (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 1);
+            return STATUS_SUCCESS;
+        }
+        if (plane->VidPnSourceId == APPLE_DISPLAY_VIDPN_SOURCE_ID) {
+            if (seenSource0 || plane->LayerIndex != 0u) {
+                Check->ReturnInfo.FailingPlane = i;
+                (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
+                return STATUS_SUCCESS;
+            }
+            seenSource0 = TRUE;
+            if (!AgxwMpo3AttributesSupported(adapter, &plane->PlaneAttributes) ||
+                !AgxwMpoAllocationIsScanoutCompatible(
+                    adapter, plane->hAllocation)) {
+                Check->ReturnInfo.FailingPlane = i;
+                Check->ReturnInfo.TryAgain = 0u;
+                (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 6);
+                return STATUS_SUCCESS;
+            }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        } else if (plane->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
+            if (seenSource1 || plane->LayerIndex != 0u) {
+                Check->ReturnInfo.FailingPlane = i;
+                (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
+                return STATUS_SUCCESS;
+            }
+            seenSource1 = TRUE;
+            if (!AgxwExtMpo3PlaneSupported(adapter, plane)) {
+                Check->ReturnInfo.FailingPlane = i;
+                Check->ReturnInfo.TryAgain = 0u;
+                (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 6);
+                return STATUS_SUCCESS;
+            }
+#endif
+        } else {
+            Check->ReturnInfo.FailingPlane = i;
+            (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
+            return STATUS_SUCCESS;
+        }
     }
     Check->Supported = TRUE;
     (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 0);
@@ -6531,6 +6638,38 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
         return STATUS_INVALID_PARAMETER;
     plane = Args->ppPlanes[0];
     plane->OutputFlags.Value = 0u;
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    if (Args->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
+        if (plane->LayerIndex != 0u || plane->InputFlags.FlipImmediate) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        RtlZeroMemory(&mpo_state, sizeof(mpo_state));
+        mpo_state.Kind = AGXW_DISPLAY_MPO3;
+        mpo_state.Enabled = plane->InputFlags.Enabled ? TRUE : FALSE;
+        mpo_state.PresentId = plane->PresentId;
+        if (plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+            mpo_state.ColorSpaceTag = 1u;
+        else if (plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+            mpo_state.ColorSpaceTag = 2u;
+        else if (plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020)
+            mpo_state.ColorSpaceTag = 3u;
+        RtlZeroMemory(&legacy, sizeof(legacy));
+        legacy.VidPnSourceId = Args->VidPnSourceId;
+        if (plane->InputFlags.Enabled) {
+            if (plane->ContextCount == 0u || plane->ppContextData == NULL || plane->ppContextData[0] == NULL)
+                return STATUS_INVALID_PARAMETER;
+            context = plane->ppContextData[0];
+            if (context->hAllocation == NULL)
+                return STATUS_INVALID_PARAMETER;
+            legacy.PrimaryAddress = context->SegmentAddress;
+            legacy.hAllocation = context->hAllocation;
+            legacy.PrimarySegment = context->SegmentId;
+        }
+        legacy.Duration = Args->Duration;
+        legacy.Flags.FlipOnNextVSync = plane->InputFlags.FlipOnNextVSync;
+        return AgxwExtSetVidPnSourceAddress(adapter, &legacy, &mpo_state);
+    }
+#endif
     if (Args->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
         plane->LayerIndex != 0u ||
         (plane->InputFlags.Value & ~UINT32_C(0x0000001d)) != 0u ||
@@ -6597,7 +6736,11 @@ NTSTATUS AgxwPostMultiPlaneOverlayPresent(
     /* One panel, one plane. A present naming any other target or layer did not
      * come from the configuration CheckMultiPlaneOverlaySupport3 accepted, so
      * record it instead of silently treating it as ours. */
-    if (PostPresent->VidPnTargetId != APPLE_DISPLAY_VIDPN_TARGET_ID ||
+    if ((PostPresent->VidPnTargetId != APPLE_DISPLAY_VIDPN_TARGET_ID
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+         && PostPresent->VidPnTargetId != APPLE_DISPLAY_EXT_VIDPN_TARGET_ID
+#endif
+        ) ||
         PostPresent->LayerIndex != 0u) {
         (VOID)InterlockedIncrement(&adapter->MpoPostPresentRejectCount);
         return STATUS_INVALID_PARAMETER;
@@ -6632,9 +6775,19 @@ NTSTATUS AgxwControlModeBehavior(
     Args->Satisfied.Value = 0u;
     Args->NotSatisfied.Value = Args->Request.Value;
 #if APPLE_DISPLAY_DIRECT_SESSION
-    if (AppleDisplayDirectOwnerHdrCapable() && Args->Request.PrioritizeHDR) {
-        Args->Satisfied.PrioritizeHDR = 1u;
-        Args->NotSatisfied.PrioritizeHDR = 0u;
+    if (Args->Request.PrioritizeHDR) {
+        BOOLEAN hdrOk = AppleDisplayDirectOwnerHdrCapable();
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        if (!hdrOk) {
+            BOOLEAN eHdr = FALSE;
+            AppleDisplayLibraryGetExtActiveMode(&adapter->Display, NULL, NULL, NULL, &eHdr, NULL, NULL);
+            hdrOk = eHdr;
+        }
+#endif
+        if (hdrOk) {
+            Args->Satisfied.PrioritizeHDR = 1u;
+            Args->NotSatisfied.PrioritizeHDR = 0u;
+        }
     }
 #endif
     return STATUS_SUCCESS;
@@ -6666,6 +6819,18 @@ NTSTATUS AgxwUpdateMonitorLinkInfo(
     if (adapter == NULL || Args == NULL)
         return STATUS_INVALID_PARAMETER;
     (VOID)InterlockedIncrement(&adapter->UpdateMonitorLinkInfoCount);
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    if (Args->VideoPresentTargetId == APPLE_DISPLAY_EXT_VIDPN_TARGET_ID) {
+        BOOLEAN eHdr = FALSE;
+        AppleDisplayLibraryGetExtActiveMode(&adapter->Display, NULL, NULL, NULL, &eHdr, NULL, NULL);
+        Args->MonitorLinkInfo.Capabilities.Value = 0u;
+        if (eHdr) {
+            Args->MonitorLinkInfo.Capabilities.WideColorSpace = 1u;
+            Args->MonitorLinkInfo.Capabilities.HighColorSpace = 1u;
+        }
+        return STATUS_SUCCESS;
+    }
+#endif
     if (Args->VideoPresentTargetId != APPLE_DISPLAY_VIDPN_TARGET_ID) {
         (VOID)InterlockedIncrement(
             &adapter->UpdateMonitorLinkInfoRejectCount);
@@ -6707,21 +6872,68 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
 {
     PAGXW_DISPLAY_FLIP_SLOT slot;
     AGXW_DISPLAY_ALLOCATION_VIEW view;
+    uint32_t mode_w = 0u;
+    uint32_t mode_h = 0u;
     LONG64 generation;
 
     if (Adapter == NULL || Allocation == NULL)
         return STATUS_INVALID_PARAMETER;
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    if (InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) != 0) {
+        ULONG ei;
+        if (InterlockedCompareExchangePointer(
+                &Adapter->ExtPipe.DisplayedAllocation, NULL, NULL) == Allocation) {
+            return AgxwExtQueueFlipForBlt(Adapter, Allocation, PrimaryAddress);
+        }
+        for (ei = 0u; ei < AGXW_EXT_SURFACE_COUNT; ei++) {
+            if (Adapter->ExtPipe.Surfaces[ei].InUse &&
+                Adapter->ExtPipe.Surfaces[ei].Allocation == Allocation) {
+                return AgxwExtQueueFlipForBlt(Adapter, Allocation, PrimaryAddress);
+            }
+        }
+    }
+#endif
+    RtlZeroMemory(&view, sizeof(view));
+    if (!AgxwReferenceDisplayAllocation(Adapter, Allocation, &view)) {
+        (VOID)InterlockedIncrement(&Adapter->DisplayBltFlipRefusedCount);
+        return Adapter->G17PrimaryWriteContract ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
+    }
+    AgxwDisplayGetActiveMode(Adapter, &mode_w, &mode_h);
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    if (InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) != 0) {
+        UINT ew = 0u, eh = 0u;
+        AppleDisplayLibraryGetExtActiveMode(
+            &Adapter->Display, &ew, &eh, NULL, NULL, NULL, NULL);
+        if (ew > 0u && eh > 0u && view.Width == ew && view.Height == eh &&
+            (view.Width != mode_w || view.Height != mode_h)) {
+            AgxwDereferenceDisplayAllocation(Adapter, view.Allocation);
+            return AgxwExtQueueFlipForBlt(Adapter, Allocation, PrimaryAddress);
+        }
+    }
+#endif
+    /* Hard Source 0 geometry guard: never let a BLT allocation belonging to
+     * another display (e.g. Display 2 2560x1440) enter Source 0's flip queue. */
+    if (mode_w == 0u || mode_h == 0u ||
+        view.Width != mode_w || view.Height != mode_h) {
+        AgxwDereferenceDisplayAllocation(Adapter, view.Allocation);
+        return STATUS_SUCCESS;
+    }
     if (InterlockedCompareExchange(
             &Adapter->DisplayScanoutMode, 0, 0) !=
-        AGXW_DISPLAY_SCANOUT_DIRECT_V3)
+        AGXW_DISPLAY_SCANOUT_DIRECT_V3) {
+        AgxwDereferenceDisplayAllocation(Adapter, view.Allocation);
         return STATUS_NOT_SUPPORTED;
-    if (InterlockedCompareExchange(&Adapter->DisplayFlipPoisoned, 0, 0) != 0)
+    }
+    if (InterlockedCompareExchange(&Adapter->DisplayFlipPoisoned, 0, 0) != 0) {
+        AgxwDereferenceDisplayAllocation(Adapter, view.Allocation);
         return STATUS_DEVICE_NOT_READY;
+    }
     /* A blt-driven re-present is an optimisation of an already-successful
      * present: never fail the present because the queue is momentarily full,
      * the next blt will carry the newer frame anyway. */
     slot = AgxwDisplayReserveFlipSlot(Adapter);
     if (slot == NULL) {
+        AgxwDereferenceDisplayAllocation(Adapter, view.Allocation);
         /* Canonical ownership cannot enqueue an unreferenced allocation or
          * claim publication from a successful CPU write alone. */
         if (Adapter->G17PrimaryWriteContract) return STATUS_DEVICE_BUSY;
@@ -6743,12 +6955,6 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
             (PVOID volatile *)&Adapter->DisplayBltFlipPendingAllocation,
             Allocation);
         return STATUS_SUCCESS;
-    }
-    RtlZeroMemory(&view, sizeof(view));
-    if (!AgxwReferenceDisplayAllocation(Adapter, Allocation, &view)) {
-        AgxwDisplayReleaseFlipSlot(slot);
-        (VOID)InterlockedIncrement(&Adapter->DisplayBltFlipRefusedCount);
-        return Adapter->G17PrimaryWriteContract ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
     }
     generation = InterlockedIncrement64(&Adapter->DisplayFlipGeneration);
     if (generation <= 0) {
@@ -6786,22 +6992,52 @@ NTSTATUS AgxwCheckMultiPlaneOverlaySupport2(
     DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT2 *Check)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
-    const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE *plane;
+    const ULONG maxPlanes =
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        2u;
+#else
+        1u;
+#endif
+    BOOLEAN seenSource0 = FALSE;
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    BOOLEAN seenSource1 = FALSE;
+#endif
+    ULONG i;
 
     if (adapter == NULL || Check == NULL)
         return STATUS_INVALID_PARAMETER;
     Check->Supported = FALSE;
     RtlZeroMemory(&Check->ReturnInfo, sizeof(Check->ReturnInfo));
     (VOID)InterlockedIncrement(&adapter->MpoCheckCount);
-    if (Check->PlaneCount != 1u || Check->pPlanes == NULL) {
+    if (Check->PlaneCount == 0u || Check->PlaneCount > maxPlanes ||
+        Check->pPlanes == NULL) {
         (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 1);
         return STATUS_SUCCESS;
     }
-    plane = &Check->pPlanes[0];
-    if (plane->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
-        plane->LayerIndex != 0u) {
-        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
-        return STATUS_SUCCESS;
+    for (i = 0u; i < Check->PlaneCount; i++) {
+        const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE *plane = &Check->pPlanes[i];
+
+        if (plane->VidPnSourceId == APPLE_DISPLAY_VIDPN_SOURCE_ID) {
+            if (seenSource0 || plane->LayerIndex != 0u) {
+                Check->ReturnInfo.FailingPlane = i;
+                (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
+                return STATUS_SUCCESS;
+            }
+            seenSource0 = TRUE;
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        } else if (plane->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
+            if (seenSource1 || plane->LayerIndex != 0u) {
+                Check->ReturnInfo.FailingPlane = i;
+                (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
+                return STATUS_SUCCESS;
+            }
+            seenSource1 = TRUE;
+#endif
+        } else {
+            Check->ReturnInfo.FailingPlane = i;
+            (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
+            return STATUS_SUCCESS;
+        }
     }
     Check->Supported = TRUE;
     (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 0);
@@ -6862,10 +7098,17 @@ NTSTATUS AgxwCheckMultiPlaneOverlaySupport(
     DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT *Check)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
-    const DXGK_CHECK_MULTIPLANE_OVERLAY_SUPPORT_PLANE *plane;
-    const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES *attributes;
-    LONG mode_width;
-    LONG mode_height;
+    const ULONG maxPlanes =
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        2u;
+#else
+        1u;
+#endif
+    BOOLEAN seenSource0 = FALSE;
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    BOOLEAN seenSource1 = FALSE;
+#endif
+    ULONG i;
 
     if (adapter == NULL || Check == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -6878,58 +7121,113 @@ NTSTATUS AgxwCheckMultiPlaneOverlaySupport(
      * retirement interrupt.  The base path now carries exact plane state to
      * type-7 VSync, so refusing it here would recreate the caps/DDI
      * contradiction this implementation removes. */
-    if (Check->PlaneCount != 1u || Check->pPlanes == NULL) {
+    if (Check->PlaneCount == 0u || Check->PlaneCount > maxPlanes ||
+        Check->pPlanes == NULL) {
         (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 1);
         return STATUS_SUCCESS;
     }
-    plane = &Check->pPlanes[0];
-    if (plane->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID) {
-        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
-        return STATUS_SUCCESS;
-    }
-    if (!AgxwMpoAllocationIsScanoutCompatible(
-            adapter, plane->hAllocation)) {
-        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 6);
-        return STATUS_SUCCESS;
-    }
-    attributes = &plane->PlaneAttributes;
-    /* DCP retargets which allocation the panel reads; it does not mirror,
-     * rotate, scale, deinterlace or blend. */
-    if (attributes->Flags.Value != 0u ||
-        attributes->Rotation != D3DDDI_ROTATION_IDENTITY) {
-        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 4);
-        return STATUS_SUCCESS;
-    }
-    {
-        uint32_t active_w = 0u;
-        uint32_t active_h = 0u;
-        AgxwDisplayGetActiveMode(adapter, &active_w, &active_h);
-        mode_width = (LONG)active_w;
-        mode_height = (LONG)active_h;
-    }
-    if (mode_width == 0 || mode_height == 0 ||
-        attributes->SrcRect.left != 0 || attributes->SrcRect.top != 0 ||
-        attributes->SrcRect.right != mode_width ||
-        attributes->SrcRect.bottom != mode_height ||
-        attributes->DstRect.left != 0 || attributes->DstRect.top != 0 ||
-        attributes->DstRect.right != mode_width ||
-        attributes->DstRect.bottom != mode_height ||
-        attributes->ClipRect.left != 0 || attributes->ClipRect.top != 0 ||
-        attributes->ClipRect.right != mode_width ||
-        attributes->ClipRect.bottom != mode_height) {
-        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 5);
-        return STATUS_SUCCESS;
-    }
-    if (attributes->VideoFrameFormat !=
-            DXGK_MULTIPLANE_OVERLAY_VIDEO_FRAME_FORMAT_PROGRESSIVE ||
-        attributes->YCbCrFlags.Value != 0u ||
-        attributes->StereoFormat !=
-            DXGK_MULTIPLANE_OVERLAY_STEREO_FORMAT_MONO ||
-        attributes->StereoFlipMode !=
-            DXGK_MULTIPLANE_OVERLAY_STEREO_FLIP_NONE ||
-        attributes->Blend.Value != 0u) {
-        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 6);
-        return STATUS_SUCCESS;
+    for (i = 0u; i < Check->PlaneCount; i++) {
+        const DXGK_CHECK_MULTIPLANE_OVERLAY_SUPPORT_PLANE *plane = &Check->pPlanes[i];
+        const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES *attributes = &plane->PlaneAttributes;
+        LONG mode_width = 0;
+        LONG mode_height = 0;
+
+        if (plane->VidPnSourceId == APPLE_DISPLAY_VIDPN_SOURCE_ID) {
+            if (seenSource0) {
+                Check->ReturnInfo.FailingPlane = i;
+                (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
+                return STATUS_SUCCESS;
+            }
+            seenSource0 = TRUE;
+            if (!AgxwMpoAllocationIsScanoutCompatible(
+                    adapter, plane->hAllocation)) {
+                Check->ReturnInfo.FailingPlane = i;
+                (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 6);
+                return STATUS_SUCCESS;
+            }
+            {
+                uint32_t active_w = 0u;
+                uint32_t active_h = 0u;
+                AgxwDisplayGetActiveMode(adapter, &active_w, &active_h);
+                mode_width = (LONG)active_w;
+                mode_height = (LONG)active_h;
+            }
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        } else if (plane->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
+            UINT ew = 0u, eh = 0u;
+            BOOLEAN eHdr = FALSE, eConn = FALSE, eComm = FALSE;
+            AGXW_DISPLAY_ALLOCATION_VIEW ev;
+            BOOLEAN ok;
+
+            if (seenSource1) {
+                Check->ReturnInfo.FailingPlane = i;
+                (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
+                return STATUS_SUCCESS;
+            }
+            seenSource1 = TRUE;
+            AppleDisplayLibraryGetExtActiveMode(
+                &adapter->Display, &ew, &eh, NULL, &eHdr, &eConn, &eComm);
+            if (!eConn || !eComm || ew == 0u || eh == 0u ||
+                plane->hAllocation == NULL ||
+                !AgxwReferenceDisplayAllocation(adapter, plane->hAllocation, &ev)) {
+                Check->ReturnInfo.FailingPlane = i;
+                (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 6);
+                return STATUS_SUCCESS;
+            }
+            ok = (ev.Width == ew && ev.Height == eh &&
+                  ev.Size >= (uint64_t)ew * (uint64_t)eh * 4u &&
+                  (ev.Format == D3DDDIFMT_A8R8G8B8 ||
+                   ev.Format == D3DDDIFMT_X8R8G8B8 ||
+                   ev.Format == D3DDDIFMT_A8B8G8R8 ||
+                   (eHdr && ev.Format == D3DDDIFMT_A2R10G10B10)));
+            AgxwDereferenceDisplayAllocation(adapter, ev.Allocation);
+            if (!ok) {
+                Check->ReturnInfo.FailingPlane = i;
+                (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 6);
+                return STATUS_SUCCESS;
+            }
+            mode_width = (LONG)ew;
+            mode_height = (LONG)eh;
+#endif
+        } else {
+            Check->ReturnInfo.FailingPlane = i;
+            (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
+            return STATUS_SUCCESS;
+        }
+        /* DCP retargets which allocation the panel reads; it does not mirror,
+         * rotate, scale, deinterlace or blend. */
+        if (attributes->Flags.Value != 0u ||
+            attributes->Rotation != D3DDDI_ROTATION_IDENTITY) {
+            Check->ReturnInfo.FailingPlane = i;
+            (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 4);
+            return STATUS_SUCCESS;
+        }
+        if (mode_width == 0 || mode_height == 0 ||
+            attributes->SrcRect.left != 0 || attributes->SrcRect.top != 0 ||
+            attributes->SrcRect.right != mode_width ||
+            attributes->SrcRect.bottom != mode_height ||
+            attributes->DstRect.left != 0 || attributes->DstRect.top != 0 ||
+            attributes->DstRect.right != mode_width ||
+            attributes->DstRect.bottom != mode_height ||
+            attributes->ClipRect.left != 0 || attributes->ClipRect.top != 0 ||
+            attributes->ClipRect.right != mode_width ||
+            attributes->ClipRect.bottom != mode_height) {
+            Check->ReturnInfo.FailingPlane = i;
+            (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 5);
+            return STATUS_SUCCESS;
+        }
+        if (attributes->VideoFrameFormat !=
+                DXGK_MULTIPLANE_OVERLAY_VIDEO_FRAME_FORMAT_PROGRESSIVE ||
+            attributes->YCbCrFlags.Value != 0u ||
+            attributes->StereoFormat !=
+                DXGK_MULTIPLANE_OVERLAY_STEREO_FORMAT_MONO ||
+            attributes->StereoFlipMode !=
+                DXGK_MULTIPLANE_OVERLAY_STEREO_FLIP_NONE ||
+            attributes->Blend.Value != 0u) {
+            Check->ReturnInfo.FailingPlane = i;
+            (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 6);
+            return STATUS_SUCCESS;
+        }
     }
     Check->Supported = TRUE;
     (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 0);
@@ -6960,6 +7258,24 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay(
     mpo_state.Kind = AGXW_DISPLAY_MPO_BASE;
     mpo_state.Enabled = plane->Enabled;
     mpo_state.BaseAttributes = plane->PlaneAttributes;
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    if (Args->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
+        RtlZeroMemory(&legacy, sizeof(legacy));
+        legacy.VidPnSourceId = Args->VidPnSourceId;
+        legacy.Duration = Args->Duration;
+        legacy.Flags = Args->Flags;
+        if (plane->Enabled) {
+            if (plane->hAllocation == NULL)
+                return STATUS_INVALID_PARAMETER;
+            legacy.PrimaryAddress = plane->AllocationAddress;
+            legacy.hAllocation = plane->hAllocation;
+            legacy.PrimarySegment = plane->AllocationSegment;
+        }
+        return AgxwExtSetVidPnSourceAddress(adapter, &legacy, &mpo_state);
+    }
+#endif
+    if (Args->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID)
+        return STATUS_INVALID_PARAMETER;
     if (!plane->Enabled) {
         return AgxwDisplayQueueMpoPlaneDisable(adapter, &mpo_state);
     }
@@ -6996,9 +7312,15 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
     if (Args == NULL)
         return AgxwTraceSetAddressResult(
             adapter, STATUS_INVALID_PARAMETER, AGXW_SET_ADDRESS_NULL_ARGS);
-    if (Args->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID)
+    if (Args->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID) {
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        if (Args->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
+            return AgxwExtSetVidPnSourceAddress(adapter, Args, MpoState);
+        }
+#endif
         return AgxwTraceSetAddressResult(
             adapter, STATUS_INVALID_PARAMETER, AGXW_SET_ADDRESS_SOURCE);
+    }
 #if !AGXW_FLIP_DROPS_ENABLED
     /* a254ea6f's form: NULL refused, and before the flag test. */
     if (Args->hAllocation == NULL)

@@ -320,7 +320,15 @@ typedef struct _DISPEXT_CONTEXT {
     /* Shared triple-buffered linear BGRA scanout backing pages */
     DISPEXT_DMA_BUF Fb[DISPEXT_FB_COUNT];
     ULONGLONG FbSupersededUs[DISPEXT_FB_COUNT];
+    APPLE_DISPEXT_RECT FbDirty[DISPEXT_FB_COUNT];
     uint32_t FrontFb;
+
+    /* High-resolution backbuffer retirement timer */
+    PEX_TIMER RetireTimer;
+    KEVENT    RetireEvent;
+
+    /* Per-frame latency & dirty-rect telemetry */
+    APPLE_DISPEXT_PERF Perf;
 
     /* Background worker thread */
     PKTHREAD WorkerThread;
@@ -374,6 +382,47 @@ static __forceinline VOID DispExtDrainWriteCombine(VOID)
 #endif
 }
 
+static VOID DispExtRetireTimerCallback(
+    _In_ PEX_TIMER Timer,
+    _In_opt_ PVOID Context)
+{
+    PDISPEXT_CONTEXT Ctx = (PDISPEXT_CONTEXT)Context;
+    UNREFERENCED_PARAMETER(Timer);
+    if (Ctx != NULL) {
+        KeSetEvent(&Ctx->RetireEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static VOID DispExtMarkAllFbFullDirtyLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
+{
+    uint32_t i;
+    APPLE_DISPEXT_RECT Full;
+    Full.Left = 0u;
+    Full.Top = 0u;
+    Full.Right = Ctx->Status.ActiveWidth;
+    Full.Bottom = Ctx->Status.ActiveHeight;
+    for (i = 0u; i < DISPEXT_FB_COUNT; i++) {
+        Ctx->FbDirty[i] = Full;
+    }
+}
+
+static VOID DispExtUnionRect(
+    _Inout_ APPLE_DISPEXT_RECT *Dst,
+    _In_ const APPLE_DISPEXT_RECT *Add)
+{
+    if (Add->Right <= Add->Left || Add->Bottom <= Add->Top) {
+        return;
+    }
+    if (Dst->Right <= Dst->Left || Dst->Bottom <= Dst->Top) {
+        *Dst = *Add;
+        return;
+    }
+    if (Add->Left < Dst->Left) Dst->Left = Add->Left;
+    if (Add->Top < Dst->Top) Dst->Top = Add->Top;
+    if (Add->Right > Dst->Right) Dst->Right = Add->Right;
+    if (Add->Bottom > Dst->Bottom) Dst->Bottom = Add->Bottom;
+}
+
 /* Wait (without holding Ctx->Lock) until Fb[Back] has been off active scanout
  * for at least one full display refresh period after being superseded. Under
  * triple buffering, steady 60/120 Hz pacing incurs zero wait; only bursts that
@@ -401,7 +450,7 @@ static NTSTATUS DispExtWaitBackBufferRetiredLocked(
         FrameUs = (Ctx->Status.ActiveFps >= 24u && Ctx->Status.ActiveFps <= 240u)
                       ? (1000000ULL / (ULONGLONG)Ctx->Status.ActiveFps)
                       : 16667ULL;
-        SafeRetireUs = FrameUs + 1000ULL;
+        SafeRetireUs = FrameUs + 250ULL;
         NowUs = DispExtNowUs();
         if (NowUs >= SupersededUs && (NowUs - SupersededUs) >= SafeRetireUs) {
             *OutBack = Back;
@@ -409,16 +458,36 @@ static NTSTATUS DispExtWaitBackBufferRetiredLocked(
         }
         {
             ULONGLONG RemUs = (NowUs >= SupersededUs) ? (SafeRetireUs - (NowUs - SupersededUs)) : SafeRetireUs;
+            ULONGLONG WaitStartUs = NowUs;
+            ULONGLONG WaitEndUs;
             LARGE_INTEGER WaitInt;
             LARGE_INTEGER LockTmo;
             if (RemUs > 25000ULL) RemUs = 25000ULL;
             if (RemUs < 250ULL)   RemUs = 250ULL;
             KeReleaseMutex(&Ctx->Lock, FALSE);
             WaitInt.QuadPart = -((LONGLONG)RemUs * 10LL);
-            KeDelayExecutionThread(KernelMode, FALSE, &WaitInt);
+            if (Ctx->RetireTimer != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                KeClearEvent(&Ctx->RetireEvent);
+                if (!ExSetTimer(Ctx->RetireTimer, WaitInt.QuadPart, 0, NULL)) {
+                    (VOID)KeWaitForSingleObject(&Ctx->RetireEvent, Executive, KernelMode, FALSE, NULL);
+                    (VOID)ExCancelTimer(Ctx->RetireTimer, NULL);
+                } else {
+                    (VOID)ExCancelTimer(Ctx->RetireTimer, NULL);
+                    KeDelayExecutionThread(KernelMode, FALSE, &WaitInt);
+                }
+            } else {
+                KeDelayExecutionThread(KernelMode, FALSE, &WaitInt);
+            }
             LockTmo.QuadPart = -(5000LL * 10000LL);
             if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
                 return STATUS_DEVICE_BUSY;
+            }
+            WaitEndUs = DispExtNowUs();
+            if (WaitEndUs >= WaitStartUs) {
+                ULONGLONG WaitedUs = WaitEndUs - WaitStartUs;
+                Ctx->Perf.WaitRetireCount++;
+                Ctx->Perf.WaitRetireUsTotal += WaitedUs;
+                Ctx->Perf.LastWaitUs = (WaitedUs > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)WaitedUs;
             }
         }
     }
@@ -3772,6 +3841,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     Head->State = APPLE_DISPEXT_STATE_STREAMING;
     Ctx->Status.State = APPLE_DISPEXT_STATE_STREAMING;
     Ctx->Status.LastError = 0;
+    DispExtMarkAllFbFullDirtyLocked(Ctx);
     return STATUS_SUCCESS;
 }
 
@@ -3886,8 +3956,11 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         if (DispOff) {
             /* Zero timer wakeups during Modern Standby; wake on DisplayOn, Reconnect, or Stop. */
             TimeoutPtr = NULL;
+        } else if (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING) {
+            Timeout.QuadPart = -(50LL * 10000LL); /* 50 ms poll while streaming */
+            TimeoutPtr = &Timeout;
         } else {
-            Timeout.QuadPart = -(10LL * 10000LL); /* 10 ms poll */
+            Timeout.QuadPart = -(10LL * 10000LL); /* 10 ms poll while bringing up */
             TimeoutPtr = &Timeout;
         }
         WaitSt = KeWaitForMultipleObjects(3, Events, WaitAny, Executive, KernelMode, FALSE, TimeoutPtr, NULL);
@@ -3897,6 +3970,54 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         if (WaitSt == STATUS_WAIT_2) {
             Ctx->RetryBackoffUntilMs = 0ULL;
             HotplugTick = 25u; /* immediate hotplug re-check on DisplayOn */
+            continue;
+        }
+
+        if (WaitSt == STATUS_TIMEOUT &&
+            Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING &&
+            Ctx->ActiveHead != NULL) {
+            /* While streaming, avoid holding Ctx->Lock across AppleTypeC IOCTL. */
+            HotplugTick++;
+            if (HotplugTick >= 4u) {
+                uint32_t ActivePort;
+                APPLE_TYPEC_DP_STATE_REQUEST StateReq;
+                APPLE_TYPEC_DP_STATE_RESPONSE StateResp;
+                HotplugTick = 0;
+                KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+                ActivePort = Ctx->PortIndex;
+                KeReleaseMutex(&Ctx->Lock, FALSE);
+
+                RtlZeroMemory(&StateReq, sizeof(StateReq));
+                RtlZeroMemory(&StateResp, sizeof(StateResp));
+                StateReq.PortIndex = ActivePort;
+                if (NT_SUCCESS(DispExtCallTypeCIoctl(
+                        IOCTL_APPLE_TYPEC_DP_GET_STATE,
+                        &StateReq, sizeof(StateReq),
+                        &StateResp, sizeof(StateResp))) &&
+                    StateResp.DpConn == 0u) {
+                    KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+                    if (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING &&
+                        Ctx->ActiveHead != NULL &&
+                        Ctx->PortIndex == ActivePort) {
+                        DispExtTeardownLink(Ctx, Ctx->ActiveHead);
+                    }
+                    KeReleaseMutex(&Ctx->Lock, FALSE);
+                }
+            } else {
+                /* Drain idle RX rings only when Lock is uncontended (don't stall presents). */
+                LARGE_INTEGER ZeroTmo = { 0 };
+                if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &ZeroTmo) == STATUS_SUCCESS) {
+                    for (h = 0u; h < DISPEXT_ADT_MAX_SLOTS; h++) {
+                        if (Ctx->Heads[h] != NULL &&
+                            Ctx->Heads[h]->State >= APPLE_DISPEXT_STATE_RTKIT_UP &&
+                            Ctx->Heads[h]->State != APPLE_DISPEXT_STATE_ERROR) {
+                            DispExtPumpOnce(Ctx->Heads[h]);
+                            DispExtDrainAllRx(Ctx->Heads[h]);
+                        }
+                    }
+                    KeReleaseMutex(&Ctx->Lock, FALSE);
+                }
+            }
             continue;
         }
 
@@ -3923,23 +4044,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
                 Ctx->RetryBackoffUntilMs = DispExtNowMs() + 5000ULL;
             }
         } else if (Ctx->Status.State == APPLE_DISPEXT_STATE_STREAMING && Ctx->ActiveHead != NULL) {
-            /* While streaming, poll the active port every 50 ms for unplug */
-            HotplugTick++;
-            if (HotplugTick >= 5u) {
-                APPLE_TYPEC_DP_STATE_REQUEST StateReq;
-                APPLE_TYPEC_DP_STATE_RESPONSE StateResp;
-                HotplugTick = 0;
-                RtlZeroMemory(&StateReq, sizeof(StateReq));
-                RtlZeroMemory(&StateResp, sizeof(StateResp));
-                StateReq.PortIndex = Ctx->PortIndex;
-                if (NT_SUCCESS(DispExtCallTypeCIoctl(
-                        IOCTL_APPLE_TYPEC_DP_GET_STATE,
-                        &StateReq, sizeof(StateReq),
-                        &StateResp, sizeof(StateResp))) &&
-                    StateResp.DpConn == 0u) {
-                    DispExtTeardownLink(Ctx, Ctx->ActiveHead);
-                }
-            }
+            /* Handled lock-free above on STATUS_TIMEOUT */
         } else {
             /* While idle/unplugged, scan ALL USB-C ports so plugging into any port works */
             uint32_t ScanPeriod = (Ctx->ActiveHead != NULL) ? 10u : 25u;
@@ -4027,6 +4132,9 @@ static VOID DispExtEvtIoDeviceControl(
                 Ctx->Fb[Back].CpuVa, Ctx->Status.ActiveWidth, Ctx->Status.ActiveHeight,
                 Ctx->Status.ActiveStride, Variant);
             Status = DispExtSwapBuffer(Ctx, Ctx->ActiveHead, Back);
+            if (NT_SUCCESS(Status)) {
+                DispExtMarkAllFbFullDirtyLocked(Ctx);
+            }
         }
         KeReleaseMutex(&Ctx->Lock, FALSE);
         break;
@@ -4078,6 +4186,9 @@ static VOID DispExtEvtIoDeviceControl(
                         }
                         DispExtDrainWriteCombine();
                         Status = DispExtSwapBuffer(Ctx, Head, Back);
+                        if (NT_SUCCESS(Status)) {
+                            DispExtMarkAllFbFullDirtyLocked(Ctx);
+                        }
                     }
                 }
             }
@@ -4130,6 +4241,9 @@ static VOID DispExtEvtIoDeviceControl(
                 } else {
                     size_t SrcPitch = (size_t)SrcPitch64;
                     size_t RowBytes = (size_t)RowBytes64;
+                    ULONGLONG T0 = DispExtNowUs();
+                    ULONGLONG T1;
+                    ULONGLONG T2;
                     if (CopyW == ActiveW && CopyH == ActiveH &&
                         SrcPitch == (size_t)DstStride && RowBytes == (size_t)DstStride) {
                         RtlCopyMemory(Dst, PixelBuf, (size_t)NeededDst);
@@ -4146,7 +4260,20 @@ static VOID DispExtEvtIoDeviceControl(
                         }
                     }
                     DispExtDrainWriteCombine();
+                    T1 = DispExtNowUs();
                     Status = DispExtSwapBuffer(Ctx, Head, Back);
+                    T2 = DispExtNowUs();
+                    if (NT_SUCCESS(Status)) {
+                        DispExtMarkAllFbFullDirtyLocked(Ctx);
+                    }
+                    Ctx->Perf.TotalFrames++;
+                    Ctx->Perf.DirtyPixelsTotal += (uint64_t)ActiveW * (uint64_t)ActiveH;
+                    Ctx->Perf.CopyUsTotal += (T1 >= T0) ? (T1 - T0) : 0ULL;
+                    Ctx->Perf.SwapUsTotal += (T2 >= T1) ? (T2 - T1) : 0ULL;
+                    Ctx->Perf.LastCopyUs = (T1 >= T0 && (T1 - T0) <= 0xFFFFFFFFULL) ? (uint32_t)(T1 - T0) : 0u;
+                    Ctx->Perf.LastSwapUs = (T2 >= T1 && (T2 - T1) <= 0xFFFFFFFFULL) ? (uint32_t)(T2 - T1) : 0u;
+                    Ctx->Perf.LastDirtyPixels = ActiveW * ActiveH;
+                    Ctx->Perf.ActiveFps = Ctx->Status.ActiveFps;
                 }
             }
         }
@@ -4256,6 +4383,9 @@ static VOID DispExtEvtIoDeviceControl(
                     } else {
                         Status = DispExtSwapBuffer(Ctx, Head, Ctx->FrontFb);
                     }
+                    if (NT_SUCCESS(Status)) {
+                        DispExtMarkAllFbFullDirtyLocked(Ctx);
+                    }
                 }
             }
         }
@@ -4345,6 +4475,20 @@ static VOID DispExtEvtIoDeviceControl(
             }
         }
         KeReleaseMutex(&Ctx->Lock, FALSE);
+        break;
+    }
+
+    case IOCTL_APPLE_DISPEXT_GET_PERF: {
+        APPLE_DISPEXT_PERF *OutPerf = NULL;
+        if (OutputBufferLength < sizeof(APPLE_DISPEXT_PERF)) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(APPLE_DISPEXT_PERF), (PVOID *)&OutPerf, NULL);
+        if (!NT_SUCCESS(Status)) break;
+        RtlCopyMemory(OutPerf, &Ctx->Perf, sizeof(APPLE_DISPEXT_PERF));
+        OutPerf->ActiveFps = Ctx->Status.ActiveFps;
+        BytesReturned = sizeof(APPLE_DISPEXT_PERF);
         break;
     }
 
@@ -4731,6 +4875,257 @@ static NTSTATUS DispExtEvtDevicePrepareHardware(
     return DispExtStartWorker(Ctx);
 }
 
+static VOID DispExtHandlePresentFast(
+    _In_ PDISPEXT_CONTEXT Ctx,
+    _In_ WDFREQUEST Request,
+    _In_ size_t InputBufferLength)
+{
+    APPLE_DISPEXT_PRESENT_FAST_REQ *InReq = NULL;
+    APPLE_DISPEXT_PRESENT_FAST_REQ Req;
+    uint64_t SrcPitch64;
+    uint64_t SrcTotalBytes;
+    const uint8_t *UserSrc;
+    NTSTATUS Status;
+
+    if (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_POWERED_OFF, 0);
+        return;
+    }
+    if (InputBufferLength < sizeof(APPLE_DISPEXT_PRESENT_FAST_REQ)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_BUFFER_TOO_SMALL, 0);
+        return;
+    }
+    Status = WdfRequestRetrieveInputBuffer(
+        Request, sizeof(APPLE_DISPEXT_PRESENT_FAST_REQ), (PVOID *)&InReq, NULL);
+    if (!NT_SUCCESS(Status)) {
+        WdfRequestCompleteWithInformation(Request, Status, 0);
+        return;
+    }
+    RtlCopyMemory(&Req, InReq, sizeof(Req));
+
+    if (Req.UserPixels == 0ULL || Req.Width == 0u || Req.Height == 0u ||
+        Req.Width > 8192u || Req.Height > 8192u) {
+        WdfRequestCompleteWithInformation(Request, STATUS_INVALID_PARAMETER, 0);
+        return;
+    }
+    SrcPitch64 = Req.Pitch ? (uint64_t)Req.Pitch : ((uint64_t)Req.Width * 4ULL);
+    if (SrcPitch64 < (uint64_t)Req.Width * 4ULL || SrcPitch64 > 65536ULL) {
+        WdfRequestCompleteWithInformation(Request, STATUS_INVALID_PARAMETER, 0);
+        return;
+    }
+    SrcTotalBytes = (uint64_t)(Req.Height - 1u) * SrcPitch64 + (uint64_t)Req.Width * 4ULL;
+    if (SrcTotalBytes == 0ULL || SrcTotalBytes > (uint64_t)SIZE_MAX ||
+        (uintptr_t)Req.UserPixels > ((uintptr_t)-1) - (uintptr_t)SrcTotalBytes) {
+        WdfRequestCompleteWithInformation(Request, STATUS_INVALID_PARAMETER, 0);
+        return;
+    }
+
+    UserSrc = (const uint8_t *)(uintptr_t)Req.UserPixels;
+    if (WdfRequestGetRequestorMode(Request) == UserMode) {
+        __try {
+            ProbeForRead((PVOID)UserSrc, (SIZE_T)SrcTotalBytes, 1u);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            WdfRequestCompleteWithInformation(Request, GetExceptionCode(), 0);
+            return;
+        }
+    }
+
+    {
+        LARGE_INTEGER LockTmo;
+        LockTmo.QuadPart = -(5000LL * 10000LL);
+        if (KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, &LockTmo) != STATUS_SUCCESS) {
+            WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_BUSY, 0);
+            return;
+        }
+    }
+
+    if (Ctx->Status.State != APPLE_DISPEXT_STATE_STREAMING || Ctx->ActiveHead == NULL) {
+        KeReleaseMutex(&Ctx->Lock, FALSE);
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
+        return;
+    }
+
+    {
+        uint32_t Back = 0u;
+        Status = DispExtWaitBackBufferRetiredLocked(Ctx, &Back);
+        if (Status == STATUS_DEVICE_BUSY) {
+            WdfRequestCompleteWithInformation(Request, Status, 0);
+            return; /* Lock already released on busy timeout */
+        }
+        if (!NT_SUCCESS(Status)) {
+            KeReleaseMutex(&Ctx->Lock, FALSE);
+            WdfRequestCompleteWithInformation(Request, Status, 0);
+            return;
+        }
+
+        {
+            PDISPEXT_HEAD Head = Ctx->ActiveHead;
+            uint32_t ActiveW = Ctx->Status.ActiveWidth;
+            uint32_t ActiveH = Ctx->Status.ActiveHeight;
+            uint32_t CopyW = (Req.Width < ActiveW) ? Req.Width : ActiveW;
+            uint32_t CopyH = (Req.Height < ActiveH) ? Req.Height : ActiveH;
+            uint32_t DstStride = Ctx->Status.ActiveStride;
+            uint64_t ActiveRowBytes64 = (uint64_t)ActiveW * 4ULL;
+            uint64_t NeededDst = (uint64_t)ActiveH * (uint64_t)DstStride;
+            uint8_t *Dst = Ctx->Fb[Back].CpuVa;
+            APPLE_DISPEXT_RECT FrameBox = { 0u, 0u, 0u, 0u };
+            APPLE_DISPEXT_RECT CopyBox;
+            uint32_t i;
+
+            if (Head == NULL || Dst == NULL || !Head->FbMapped[Back] ||
+                ActiveW == 0u || ActiveH == 0u ||
+                ActiveRowBytes64 > (uint64_t)DstStride ||
+                NeededDst > (uint64_t)Ctx->Fb[Back].Size) {
+                KeReleaseMutex(&Ctx->Lock, FALSE);
+                WdfRequestCompleteWithInformation(Request, STATUS_INVALID_BUFFER_SIZE, 0);
+                return;
+            }
+
+            if ((Req.Flags & APPLE_DISPEXT_PRESENT_FAST_FULL) != 0u ||
+                Req.DirtyCount == 0u ||
+                Req.DirtyCount > APPLE_DISPEXT_MAX_DIRTY_RECTS ||
+                CopyW < ActiveW || CopyH < ActiveH) {
+                FrameBox.Left = 0u;
+                FrameBox.Top = 0u;
+                FrameBox.Right = ActiveW;
+                FrameBox.Bottom = ActiveH;
+            } else {
+                for (i = 0u; i < Req.DirtyCount; i++) {
+                    APPLE_DISPEXT_RECT R = Req.Dirty[i];
+                    if (R.Left >= ActiveW || R.Top >= ActiveH) continue;
+                    if (R.Right > ActiveW) R.Right = ActiveW;
+                    if (R.Bottom > ActiveH) R.Bottom = ActiveH;
+                    if (R.Right <= R.Left || R.Bottom <= R.Top) continue;
+                    DispExtUnionRect(&FrameBox, &R);
+                }
+            }
+
+            for (i = 0u; i < DISPEXT_FB_COUNT; i++) {
+                DispExtUnionRect(&Ctx->FbDirty[i], &FrameBox);
+            }
+
+            CopyBox = Ctx->FbDirty[Back];
+            if (CopyBox.Right > ActiveW) CopyBox.Right = ActiveW;
+            if (CopyBox.Bottom > ActiveH) CopyBox.Bottom = ActiveH;
+            if (CopyBox.Right <= CopyBox.Left || CopyBox.Bottom <= CopyBox.Top) {
+                Ctx->Perf.SkippedFrames++;
+                KeReleaseMutex(&Ctx->Lock, FALSE);
+                WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
+                return;
+            }
+
+            {
+                ULONGLONG T0 = DispExtNowUs();
+                ULONGLONG T1;
+                ULONGLONG T2;
+                uint32_t CopyPixels = 0u;
+                size_t SrcPitch = (size_t)SrcPitch64;
+                BOOLEAN CopyOk = TRUE;
+
+                if (CopyW == ActiveW && CopyH == ActiveH) {
+                    CopyBox.Left &= ~15u;
+                    CopyBox.Right = (CopyBox.Right + 15u) & ~15u;
+                    if (CopyBox.Right > ActiveW) CopyBox.Right = ActiveW;
+                    CopyPixels = (CopyBox.Right - CopyBox.Left) * (CopyBox.Bottom - CopyBox.Top);
+                } else {
+                    CopyPixels = ActiveW * ActiveH;
+                }
+
+                __try {
+                    if (CopyW == ActiveW && CopyH == ActiveH &&
+                        CopyBox.Left == 0u && CopyBox.Top == 0u &&
+                        CopyBox.Right == ActiveW && CopyBox.Bottom == ActiveH &&
+                        SrcPitch == (size_t)DstStride && (size_t)ActiveW * 4u == (size_t)DstStride) {
+                        RtlCopyMemory(Dst, UserSrc, (size_t)NeededDst);
+                    } else if (CopyW == ActiveW && CopyH == ActiveH) {
+                        size_t xOff = (size_t)CopyBox.Left * 4u;
+                        size_t xBytes = (size_t)(CopyBox.Right - CopyBox.Left) * 4u;
+                        uint32_t y;
+                        for (y = CopyBox.Top; y < CopyBox.Bottom; y++) {
+                            RtlCopyMemory(
+                                Dst + (size_t)y * DstStride + xOff,
+                                UserSrc + (size_t)y * SrcPitch + xOff,
+                                xBytes);
+                        }
+                    } else {
+                        size_t RowBytes = (size_t)CopyW * 4u;
+                        uint32_t y;
+                        for (y = 0u; y < CopyH; y++) {
+                            uint8_t *DstRow = Dst + (size_t)y * DstStride;
+                            RtlCopyMemory(DstRow, UserSrc + (size_t)y * SrcPitch, RowBytes);
+                            if (CopyW < ActiveW) {
+                                RtlZeroMemory(DstRow + RowBytes, (size_t)(ActiveW - CopyW) * 4u);
+                            }
+                        }
+                        for (y = CopyH; y < ActiveH; y++) {
+                            RtlZeroMemory(Dst + (size_t)y * DstStride, (size_t)ActiveW * 4u);
+                        }
+                    }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    Status = GetExceptionCode();
+                    CopyOk = FALSE;
+                }
+
+                if (!CopyOk) {
+                    Ctx->FbDirty[Back].Left = 0u;
+                    Ctx->FbDirty[Back].Top = 0u;
+                    Ctx->FbDirty[Back].Right = ActiveW;
+                    Ctx->FbDirty[Back].Bottom = ActiveH;
+                    KeReleaseMutex(&Ctx->Lock, FALSE);
+                    WdfRequestCompleteWithInformation(Request, Status, 0);
+                    return;
+                }
+
+                Ctx->FbDirty[Back].Left = 0u;
+                Ctx->FbDirty[Back].Top = 0u;
+                Ctx->FbDirty[Back].Right = 0u;
+                Ctx->FbDirty[Back].Bottom = 0u;
+                DispExtDrainWriteCombine();
+                T1 = DispExtNowUs();
+                Status = DispExtSwapBuffer(Ctx, Head, Back);
+                T2 = DispExtNowUs();
+
+                Ctx->Perf.TotalFrames++;
+                Ctx->Perf.FastFrames++;
+                Ctx->Perf.DirtyPixelsTotal += (uint64_t)CopyPixels;
+                Ctx->Perf.CopyUsTotal += (T1 >= T0) ? (T1 - T0) : 0ULL;
+                Ctx->Perf.SwapUsTotal += (T2 >= T1) ? (T2 - T1) : 0ULL;
+                Ctx->Perf.LastCopyUs = (T1 >= T0 && (T1 - T0) <= 0xFFFFFFFFULL) ? (uint32_t)(T1 - T0) : 0u;
+                Ctx->Perf.LastSwapUs = (T2 >= T1 && (T2 - T1) <= 0xFFFFFFFFULL) ? (uint32_t)(T2 - T1) : 0u;
+                Ctx->Perf.LastDirtyPixels = CopyPixels;
+                Ctx->Perf.ActiveFps = Ctx->Status.ActiveFps;
+            }
+        }
+    }
+
+    KeReleaseMutex(&Ctx->Lock, FALSE);
+    WdfRequestCompleteWithInformation(Request, Status, 0);
+}
+
+static VOID DispExtEvtIoInCallerContext(
+    _In_ WDFDEVICE Device,
+    _In_ WDFREQUEST Request)
+{
+    WDF_REQUEST_PARAMETERS Params;
+    NTSTATUS Status;
+
+    WDF_REQUEST_PARAMETERS_INIT(&Params);
+    WdfRequestGetParameters(Request, &Params);
+    if (Params.Type == WdfRequestTypeDeviceControl &&
+        Params.Parameters.DeviceIoControl.IoControlCode == IOCTL_APPLE_DISPEXT_PRESENT_FAST) {
+        DispExtHandlePresentFast(
+            DispExtGetContext(Device),
+            Request,
+            Params.Parameters.DeviceIoControl.InputBufferLength);
+        return;
+    }
+
+    Status = WdfDeviceEnqueueRequest(Device, Request);
+    if (!NT_SUCCESS(Status)) {
+        WdfRequestComplete(Request, Status);
+    }
+}
+
 static NTSTATUS DispExtEvtDeviceReleaseHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesTranslated)
@@ -4742,6 +5137,9 @@ static NTSTATUS DispExtEvtDeviceReleaseHardware(
     if (Ctx->DisplayStateHandle != NULL) {
         PoUnregisterPowerSettingCallback(Ctx->DisplayStateHandle);
         Ctx->DisplayStateHandle = NULL;
+    }
+    if (Ctx->RetireTimer != NULL) {
+        (VOID)ExCancelTimer(Ctx->RetireTimer, NULL);
     }
     DispExtStopWorker(Ctx);
     for (h = 0u; h < DISPEXT_ADT_MAX_SLOTS; h++) {
@@ -4776,6 +5174,10 @@ static VOID DispExtEvtDeviceCleanup(_In_ WDFOBJECT DeviceObject)
 
     if (Ctx == NULL) {
         return;
+    }
+    if (Ctx->RetireTimer != NULL) {
+        (VOID)ExDeleteTimer(Ctx->RetireTimer, TRUE, TRUE, NULL);
+        Ctx->RetireTimer = NULL;
     }
     for (h = 0u; h < DISPEXT_ADT_MAX_SLOTS; h++) {
         if (Ctx->Heads[h] != NULL) {
@@ -4823,6 +5225,7 @@ static NTSTATUS DispExtEvtDeviceAdd(
     PnpCallbacks.EvtDeviceD0Entry = DispExtEvtDeviceD0Entry;
     PnpCallbacks.EvtDeviceD0Exit = DispExtEvtDeviceD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &PnpCallbacks);
+    WdfDeviceInitSetIoInCallerContextCallback(DeviceInit, DispExtEvtIoInCallerContext);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, DISPEXT_CONTEXT);
     Attr.EvtCleanupCallback = DispExtEvtDeviceCleanup;
@@ -4843,6 +5246,8 @@ static NTSTATUS DispExtEvtDeviceAdd(
     KeInitializeEvent(&Ctx->StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Ctx->ReconnectEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Ctx->DisplayWakeEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&Ctx->RetireEvent, SynchronizationEvent, FALSE);
+    Ctx->RetireTimer = ExAllocateTimer(DispExtRetireTimerCallback, Ctx, EX_TIMER_HIGH_RESOLUTION);
 
     Ctx->PortIndex = 0u;
     Ctx->UseSetSurface = 1u;

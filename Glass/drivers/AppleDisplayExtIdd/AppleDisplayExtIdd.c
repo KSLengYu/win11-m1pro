@@ -133,6 +133,10 @@ typedef struct _IDD_MONITOR_CTX {
     UINT32               ScaleBufBytes;
     LUID                 RenderLuid;
     BOOL                 UsingHardwareGpu;
+    BOOL                 UseSystemBuffer;
+    BOOL                 FastPresentFallback;
+    UINT32               LastFrameNum;
+    BOOL                 HaveLastFrame;
 } IDD_MONITOR_CTX, *PIDD_MONITOR_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(IDD_ADAPTER_CTX, IddGetAdapterCtx)
@@ -937,13 +941,199 @@ static VOID ScaleBgraAspectFit(
     }
 }
 
+typedef HANDLE (WINAPI *PFN_AvSetMmThreadCharacteristicsW)(LPCWSTR, LPDWORD);
+typedef BOOL (WINAPI *PFN_AvRevertMmThreadCharacteristics)(HANDLE);
+
+static VOID QueryDirtyRectsForSwapChain(
+    _In_ IDDCX_SWAPCHAIN SwapChain,
+    _In_ UINT32 MetaDirtyCount,
+    _Out_writes_(APPLE_DISPEXT_MAX_DIRTY_RECTS) APPLE_DISPEXT_RECT *OutRects,
+    _Out_ UINT32 *OutCount,
+    _Out_ BOOL *OutForceFull)
+{
+    RECT RawRects[APPLE_DISPEXT_MAX_DIRTY_RECTS];
+    IDARG_IN_GETDIRTYRECTS In;
+    IDARG_OUT_GETDIRTYRECTS Out;
+    UINT32 i;
+
+    *OutCount = 0u;
+    *OutForceFull = TRUE;
+    if (MetaDirtyCount == 0u || MetaDirtyCount > APPLE_DISPEXT_MAX_DIRTY_RECTS) {
+        return;
+    }
+    memset(RawRects, 0, sizeof(RawRects));
+    memset(&In, 0, sizeof(In));
+    memset(&Out, 0, sizeof(Out));
+    In.DirtyRectInCount = MetaDirtyCount;
+    In.pDirtyRects = RawRects;
+    if (FAILED(IddCxSwapChainGetDirtyRects(SwapChain, &In, &Out)) ||
+        Out.DirtyRectOutCount == 0u || Out.DirtyRectOutCount > APPLE_DISPEXT_MAX_DIRTY_RECTS) {
+        return;
+    }
+    for (i = 0u; i < Out.DirtyRectOutCount; i++) {
+        INT32 l = RawRects[i].left;
+        INT32 t = RawRects[i].top;
+        INT32 r = RawRects[i].right;
+        INT32 b = RawRects[i].bottom;
+        if (l < 0) l = 0;
+        if (t < 0) t = 0;
+        if (r <= l || b <= t) continue;
+        OutRects[*OutCount].Left   = (UINT32)l;
+        OutRects[*OutCount].Top    = (UINT32)t;
+        OutRects[*OutCount].Right  = (UINT32)r;
+        OutRects[*OutCount].Bottom = (UINT32)b;
+        (*OutCount)++;
+    }
+    if (*OutCount > 0u) {
+        *OutForceFull = FALSE;
+    }
+}
+
+static VOID PresentFrameFastOrLegacy(
+    _Inout_ PIDD_MONITOR_CTX MCtx,
+    _In_ const VOID *Pixels,
+    _In_ UINT32 SrcW,
+    _In_ UINT32 SrcH,
+    _In_ UINT32 SrcPitch,
+    _In_reads_opt_(DirtyCount) const APPLE_DISPEXT_RECT *DirtyRects,
+    _In_ UINT32 DirtyCount,
+    _In_ BOOL ForceFull)
+{
+    UINT32 DstW;
+    UINT32 DstH;
+    DWORD br = 0;
+
+    if (Pixels == NULL || SrcW == 0u || SrcH == 0u || SrcPitch < SrcW * 4u) {
+        return;
+    }
+    if (MCtx->DispExtHandle == INVALID_HANDLE_VALUE) {
+        MCtx->DispExtHandle = CreateFileA(
+            APPLE_DISPEXT_WIN32_DEVICE_NAME,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            NULL, OPEN_EXISTING, 0, NULL);
+        if (MCtx->DispExtHandle == INVALID_HANDLE_VALUE) {
+            return;
+        }
+    }
+
+    DstW = (UINT32)InterlockedCompareExchange(
+        (volatile LONG *)&MCtx->AdapterCtx->ActiveWidth, 0, 0);
+    DstH = (UINT32)InterlockedCompareExchange(
+        (volatile LONG *)&MCtx->AdapterCtx->ActiveHeight, 0, 0);
+
+    if (SrcW == DstW && SrcH == DstH) {
+        if (!MCtx->FastPresentFallback) {
+            APPLE_DISPEXT_PRESENT_FAST_REQ Fast;
+            memset(&Fast, 0, sizeof(Fast));
+            Fast.UserPixels = (uint64_t)(uintptr_t)Pixels;
+            Fast.Width      = SrcW;
+            Fast.Height     = SrcH;
+            Fast.Pitch      = SrcPitch;
+            Fast.Flags      = ForceFull ? APPLE_DISPEXT_PRESENT_FAST_FULL : 0u;
+            if (!ForceFull && DirtyRects != NULL && DirtyCount > 0u &&
+                DirtyCount <= APPLE_DISPEXT_MAX_DIRTY_RECTS) {
+                Fast.DirtyCount = DirtyCount;
+                memcpy(Fast.Dirty, DirtyRects, sizeof(APPLE_DISPEXT_RECT) * DirtyCount);
+            }
+            if (DeviceIoControl(
+                    MCtx->DispExtHandle,
+                    IOCTL_APPLE_DISPEXT_PRESENT_FAST,
+                    &Fast, sizeof(Fast),
+                    NULL, 0, &br, NULL)) {
+                return;
+            }
+            if (GetLastError() == ERROR_INVALID_FUNCTION) {
+                MCtx->FastPresentFallback = TRUE;
+            } else {
+                return;
+            }
+        }
+        {
+            APPLE_DISPEXT_PRESENT_REQ Req;
+            Req.Width  = SrcW;
+            Req.Height = SrcH;
+            Req.Pitch  = SrcPitch;
+            Req.Flags  = 0;
+            DeviceIoControl(
+                MCtx->DispExtHandle,
+                IOCTL_APPLE_DISPEXT_PRESENT_FRAME,
+                &Req, sizeof(Req),
+                (LPVOID)Pixels, SrcPitch * SrcH,
+                &br, NULL);
+        }
+    } else if (DstW >= 640u && DstH >= 480u) {
+        UINT32 Needed = DstW * DstH * 4u;
+        if (MCtx->ScaleBuf == NULL || MCtx->ScaleBufBytes < Needed) {
+            if (MCtx->ScaleBuf != NULL) {
+                HeapFree(GetProcessHeap(), 0, MCtx->ScaleBuf);
+            }
+            MCtx->ScaleBuf = (UINT8 *)HeapAlloc(GetProcessHeap(), 0, Needed);
+            MCtx->ScaleBufBytes = (MCtx->ScaleBuf != NULL) ? Needed : 0u;
+        }
+        if (MCtx->ScaleBuf != NULL) {
+            ScaleBgraAspectFit(
+                (const UINT8 *)Pixels, SrcW, SrcH, SrcPitch,
+                MCtx->ScaleBuf, DstW, DstH);
+            if (!MCtx->FastPresentFallback) {
+                APPLE_DISPEXT_PRESENT_FAST_REQ Fast;
+                memset(&Fast, 0, sizeof(Fast));
+                Fast.UserPixels = (uint64_t)(uintptr_t)MCtx->ScaleBuf;
+                Fast.Width      = DstW;
+                Fast.Height     = DstH;
+                Fast.Pitch      = DstW * 4u;
+                Fast.Flags      = APPLE_DISPEXT_PRESENT_FAST_FULL;
+                if (DeviceIoControl(
+                        MCtx->DispExtHandle,
+                        IOCTL_APPLE_DISPEXT_PRESENT_FAST,
+                        &Fast, sizeof(Fast),
+                        NULL, 0, &br, NULL)) {
+                    return;
+                }
+                if (GetLastError() == ERROR_INVALID_FUNCTION) {
+                    MCtx->FastPresentFallback = TRUE;
+                } else {
+                    return;
+                }
+            }
+            {
+                APPLE_DISPEXT_PRESENT_REQ Req;
+                Req.Width  = DstW;
+                Req.Height = DstH;
+                Req.Pitch  = DstW * 4u;
+                Req.Flags  = 0;
+                DeviceIoControl(
+                    MCtx->DispExtHandle,
+                    IOCTL_APPLE_DISPEXT_PRESENT_FRAME,
+                    &Req, sizeof(Req),
+                    MCtx->ScaleBuf, Needed,
+                    &br, NULL);
+            }
+        }
+    }
+}
+
 static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
 {
     PIDD_MONITOR_CTX MCtx = (PIDD_MONITOR_CTX)Param;
     HANDLE WaitHandles[2] = { MCtx->StopEvent, MCtx->AvailableEvent };
     UINT32 ConsecMapFail = 0u;
+    HMODULE hAvrt = NULL;
+    HANDLE MmcssHandle = NULL;
+    PFN_AvRevertMmThreadCharacteristics pAvRevert = NULL;
 
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    hAvrt = LoadLibraryA("avrt.dll");
+    if (hAvrt != NULL) {
+        PFN_AvSetMmThreadCharacteristicsW pAvSet =
+            (PFN_AvSetMmThreadCharacteristicsW)(void *)GetProcAddress(hAvrt, "AvSetMmThreadCharacteristicsW");
+        pAvRevert =
+            (PFN_AvRevertMmThreadCharacteristics)(void *)GetProcAddress(hAvrt, "AvRevertMmThreadCharacteristics");
+        if (pAvSet != NULL) {
+            DWORD TaskIdx = 0u;
+            MmcssHandle = pAvSet(L"Distribution", &TaskIdx);
+        }
+    }
 
     MCtx->DispExtHandle = CreateFileA(
         APPLE_DISPEXT_WIN32_DEVICE_NAME,
@@ -962,149 +1152,197 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
         }
 
         for (;;) {
-            IDARG_OUT_RELEASEANDACQUIREBUFFER AcqOut;
-            memset(&AcqOut, 0, sizeof(AcqOut));
-            HRESULT hr = IddCxSwapChainReleaseAndAcquireBuffer(MCtx->SwapChain, &AcqOut);
-            if (hr == E_PENDING) {
-                break;
-            }
-            if (FAILED(hr)) {
-                IddTraceHex("SwapThread: Acquire FAILED=", (UINT32)hr);
-                break;
-            }
-            static UINT32 sLoggedFrames = 0;
-            if (sLoggedFrames < 3) {
-                sLoggedFrames++;
-                IddTraceHex("SwapThread: Frame #", sLoggedFrames);
-            }
+            if (MCtx->UseSystemBuffer) {
+                IDDCX_METADATA Meta;
+                IDDCX_SYSTEM_BUFFER_INFO BufInfo;
+                IDARG_OUT_RELEASEANDACQUIRESYSTEMBUFFER SysOut;
+                APPLE_DISPEXT_RECT DirtyRects[APPLE_DISPEXT_MAX_DIRTY_RECTS];
+                UINT32 DirtyCount = 0u;
+                BOOL ForceFull = TRUE;
+                HRESULT hr;
 
-            if (AcqOut.MetaData.pSurface != NULL && MCtx->D3dDevice != NULL && MCtx->D3dCtx != NULL) {
-                ID3D11Texture2D *SrcTex = NULL;
-                if (SUCCEEDED(IDXGIResource_QueryInterface(AcqOut.MetaData.pSurface, &IID_ID3D11Texture2D, (void **)&SrcTex))) {
-                    D3D11_TEXTURE2D_DESC Desc;
-                    ID3D11Texture2D_GetDesc(SrcTex, &Desc);
+                memset(&Meta, 0, sizeof(Meta));
+                memset(&BufInfo, 0, sizeof(BufInfo));
+                Meta.Size = sizeof(Meta);
+                BufInfo.Size = sizeof(BufInfo);
+                SysOut.pMetaData = &Meta;
+                SysOut.pBufferInfo = &BufInfo;
 
-                    if (MCtx->StagingTex == NULL ||
-                        MCtx->StagingW != Desc.Width ||
-                        MCtx->StagingH != Desc.Height ||
-                        MCtx->StagingFmt != Desc.Format) {
-                        if (MCtx->StagingTex != NULL) {
-                            ID3D11Texture2D_Release(MCtx->StagingTex);
-                            MCtx->StagingTex = NULL;
-                        }
-                        D3D11_TEXTURE2D_DESC SDesc = Desc;
-                        SDesc.Usage = D3D11_USAGE_STAGING;
-                        SDesc.BindFlags = 0;
-                        SDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                        SDesc.MiscFlags = 0;
-                        SDesc.MipLevels = 1;
-                        SDesc.ArraySize = 1;
-                        if (SUCCEEDED(ID3D11Device_CreateTexture2D(MCtx->D3dDevice, &SDesc, NULL, &MCtx->StagingTex))) {
-                            MCtx->StagingW = Desc.Width;
-                            MCtx->StagingH = Desc.Height;
-                            MCtx->StagingFmt = Desc.Format;
-                        }
-                    }
+                hr = IddCxSwapChainReleaseAndAcquireSystemBuffer(MCtx->SwapChain, &SysOut);
+                if (hr == E_PENDING) {
+                    break;
+                }
+                if (FAILED(hr)) {
+                    IddTraceHex("SwapThread: AcquireSys FAILED=", (UINT32)hr);
+                    break;
+                }
 
-                    /* Complete CopyResource -> Map(D3D11_MAP_READ) BEFORE releasing
-                     * SrcTex and signaling IddCxSwapChainFinishedProcessingFrame so
-                     * DWM cannot overwrite SrcTex mid-copy during rapid animations. */
-                    {
-                        D3D11_MAPPED_SUBRESOURCE Mapped;
-                        BOOL MappedOk = FALSE;
-                        if (MCtx->StagingTex != NULL) {
-                            ID3D11DeviceContext_CopyResource(
-                                MCtx->D3dCtx,
-                                (ID3D11Resource *)MCtx->StagingTex,
-                                (ID3D11Resource *)SrcTex);
-                            MappedOk = SUCCEEDED(ID3D11DeviceContext_Map(
-                                MCtx->D3dCtx,
-                                (ID3D11Resource *)MCtx->StagingTex,
-                                0, D3D11_MAP_READ, 0, &Mapped));
-                        }
-                        ID3D11Texture2D_Release(SrcTex);
-                        IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
-
-                        if (!MappedOk) {
-                            ConsecMapFail++;
-                            if (MCtx->UsingHardwareGpu && ConsecMapFail == 3u) {
-                                LUID WarpLuid;
-                                if (FindWarpAdapterLuid(&WarpLuid)) {
-                                    IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
-                                    memset(&SetRender, 0, sizeof(SetRender));
-                                    SetRender.PreferredRenderAdapter = WarpLuid;
-                                    InterlockedExchange(&g_ForceWarpFallback, 1);
-                                    IddCxAdapterSetRenderAdapter(MCtx->AdapterCtx->Adapter, &SetRender);
-                                }
-                            }
-                        } else {
-                            ConsecMapFail = 0u;
-                            if (MCtx->DispExtHandle == INVALID_HANDLE_VALUE) {
-                                MCtx->DispExtHandle = CreateFileA(
-                                    APPLE_DISPEXT_WIN32_DEVICE_NAME,
-                                    GENERIC_READ | GENERIC_WRITE,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                    NULL, OPEN_EXISTING, 0, NULL);
-                            }
-                            if (MCtx->DispExtHandle != INVALID_HANDLE_VALUE) {
-                                UINT32 DstW = (UINT32)InterlockedCompareExchange(
-                                    (volatile LONG *)&MCtx->AdapterCtx->ActiveWidth, 0, 0);
-                                UINT32 DstH = (UINT32)InterlockedCompareExchange(
-                                    (volatile LONG *)&MCtx->AdapterCtx->ActiveHeight, 0, 0);
-                                APPLE_DISPEXT_PRESENT_REQ Req;
-                                DWORD br = 0;
-
-                                if (Desc.Width == DstW && Desc.Height == DstH) {
-                                    Req.Width  = Desc.Width;
-                                    Req.Height = Desc.Height;
-                                    Req.Pitch  = Mapped.RowPitch;
-                                    Req.Flags  = 0;
-                                    DeviceIoControl(
-                                        MCtx->DispExtHandle,
-                                        IOCTL_APPLE_DISPEXT_PRESENT_FRAME,
-                                        &Req, sizeof(Req),
-                                        Mapped.pData, Mapped.RowPitch * Desc.Height,
-                                        &br, NULL);
-                                } else if (DstW >= 640u && DstH >= 480u) {
-                                    UINT32 Needed = DstW * DstH * 4u;
-                                    if (MCtx->ScaleBuf == NULL || MCtx->ScaleBufBytes < Needed) {
-                                        if (MCtx->ScaleBuf != NULL) {
-                                            HeapFree(GetProcessHeap(), 0, MCtx->ScaleBuf);
-                                        }
-                                        MCtx->ScaleBuf = (UINT8 *)HeapAlloc(GetProcessHeap(), 0, Needed);
-                                        MCtx->ScaleBufBytes = (MCtx->ScaleBuf != NULL) ? Needed : 0u;
-                                    }
-                                    if (MCtx->ScaleBuf != NULL) {
-                                        ScaleBgraAspectFit(
-                                            (const UINT8 *)Mapped.pData, Desc.Width, Desc.Height, Mapped.RowPitch,
-                                            MCtx->ScaleBuf, DstW, DstH);
-                                        Req.Width  = DstW;
-                                        Req.Height = DstH;
-                                        Req.Pitch  = DstW * 4u;
-                                        Req.Flags  = 0;
-                                        DeviceIoControl(
-                                            MCtx->DispExtHandle,
-                                            IOCTL_APPLE_DISPEXT_PRESENT_FRAME,
-                                            &Req, sizeof(Req),
-                                            MCtx->ScaleBuf, Needed,
-                                            &br, NULL);
-                                    }
-                                }
-                            }
-                            ID3D11DeviceContext_Unmap(MCtx->D3dCtx, (ID3D11Resource *)MCtx->StagingTex, 0);
-                        }
-                    }
+                if (MCtx->HaveLastFrame &&
+                    Meta.PresentationFrameNumber == MCtx->LastFrameNum &&
+                    Meta.DirtyRectCount == 0u &&
+                    Meta.MoveRegionCount == 0u) {
+                    IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
                     continue;
                 }
+
+                QueryDirtyRectsForSwapChain(
+                    MCtx->SwapChain, Meta.DirtyRectCount, DirtyRects, &DirtyCount, &ForceFull);
+
+                /* Buffer remains locked until the next ReleaseAndAcquireSystemBuffer call,
+                 * so notify DWM immediately to pipeline frame N+1 while we copy frame N. */
+                IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+
+                if (BufInfo.pBuffer != NULL && BufInfo.Width > 0u && BufInfo.Height > 0u) {
+                    PresentFrameFastOrLegacy(
+                        MCtx, BufInfo.pBuffer, BufInfo.Width, BufInfo.Height, BufInfo.Pitch,
+                        DirtyRects, DirtyCount, ForceFull || !MCtx->HaveLastFrame);
+                    MCtx->HaveLastFrame = TRUE;
+                    MCtx->LastFrameNum = Meta.PresentationFrameNumber;
+                }
+                continue;
             }
 
-            IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+            {
+                IDARG_OUT_RELEASEANDACQUIREBUFFER AcqOut;
+                APPLE_DISPEXT_RECT DirtyRects[APPLE_DISPEXT_MAX_DIRTY_RECTS];
+                UINT32 DirtyCount = 0u;
+                BOOL ForceFull = TRUE;
+                HRESULT hr;
+
+                memset(&AcqOut, 0, sizeof(AcqOut));
+                hr = IddCxSwapChainReleaseAndAcquireBuffer(MCtx->SwapChain, &AcqOut);
+                if (hr == E_PENDING) {
+                    break;
+                }
+                if (FAILED(hr)) {
+                    IddTraceHex("SwapThread: Acquire FAILED=", (UINT32)hr);
+                    break;
+                }
+
+                if (MCtx->HaveLastFrame &&
+                    AcqOut.MetaData.PresentationFrameNumber == MCtx->LastFrameNum &&
+                    AcqOut.MetaData.DirtyRectCount == 0u &&
+                    AcqOut.MetaData.MoveRegionCount == 0u) {
+                    IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+                    continue;
+                }
+
+                QueryDirtyRectsForSwapChain(
+                    MCtx->SwapChain, AcqOut.MetaData.DirtyRectCount, DirtyRects, &DirtyCount, &ForceFull);
+
+                if (AcqOut.MetaData.pSurface != NULL && MCtx->D3dDevice != NULL && MCtx->D3dCtx != NULL) {
+                    ID3D11Texture2D *SrcTex = NULL;
+                    if (SUCCEEDED(IDXGIResource_QueryInterface(AcqOut.MetaData.pSurface, &IID_ID3D11Texture2D, (void **)&SrcTex))) {
+                        D3D11_TEXTURE2D_DESC Desc;
+                        BOOL StagingRecreated = FALSE;
+                        ID3D11Texture2D_GetDesc(SrcTex, &Desc);
+
+                        if (MCtx->StagingTex == NULL ||
+                            MCtx->StagingW != Desc.Width ||
+                            MCtx->StagingH != Desc.Height ||
+                            MCtx->StagingFmt != Desc.Format) {
+                            if (MCtx->StagingTex != NULL) {
+                                ID3D11Texture2D_Release(MCtx->StagingTex);
+                                MCtx->StagingTex = NULL;
+                            }
+                            D3D11_TEXTURE2D_DESC SDesc = Desc;
+                            SDesc.Usage = D3D11_USAGE_STAGING;
+                            SDesc.BindFlags = 0;
+                            SDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                            SDesc.MiscFlags = 0;
+                            SDesc.MipLevels = 1;
+                            SDesc.ArraySize = 1;
+                            if (SUCCEEDED(ID3D11Device_CreateTexture2D(MCtx->D3dDevice, &SDesc, NULL, &MCtx->StagingTex))) {
+                                MCtx->StagingW = Desc.Width;
+                                MCtx->StagingH = Desc.Height;
+                                MCtx->StagingFmt = Desc.Format;
+                                StagingRecreated = TRUE;
+                            }
+                        }
+
+                        {
+                            D3D11_MAPPED_SUBRESOURCE Mapped;
+                            BOOL MappedOk = FALSE;
+                            if (MCtx->StagingTex != NULL) {
+                                BOOL UsedSubrect = FALSE;
+                                if (!StagingRecreated && !ForceFull && DirtyCount > 0u && MCtx->HaveLastFrame) {
+                                    UINT32 l = Desc.Width, t = Desc.Height, r = 0u, b = 0u, k;
+                                    for (k = 0u; k < DirtyCount; k++) {
+                                        if (DirtyRects[k].Left < l) l = DirtyRects[k].Left;
+                                        if (DirtyRects[k].Top < t) t = DirtyRects[k].Top;
+                                        if (DirtyRects[k].Right > r) r = DirtyRects[k].Right;
+                                        if (DirtyRects[k].Bottom > b) b = DirtyRects[k].Bottom;
+                                    }
+                                    if (r > Desc.Width) r = Desc.Width;
+                                    if (b > Desc.Height) b = Desc.Height;
+                                    if (r > l && b > t &&
+                                        (UINT64)(r - l) * (UINT64)(b - t) * 2ULL <
+                                            (UINT64)Desc.Width * (UINT64)Desc.Height) {
+                                        D3D11_BOX SrcBox;
+                                        SrcBox.left = l; SrcBox.top = t; SrcBox.front = 0u;
+                                        SrcBox.right = r; SrcBox.bottom = b; SrcBox.back = 1u;
+                                        ID3D11DeviceContext_CopySubresourceRegion(
+                                            MCtx->D3dCtx,
+                                            (ID3D11Resource *)MCtx->StagingTex, 0, l, t, 0,
+                                            (ID3D11Resource *)SrcTex, 0, &SrcBox);
+                                        UsedSubrect = TRUE;
+                                    }
+                                }
+                                if (!UsedSubrect) {
+                                    ID3D11DeviceContext_CopyResource(
+                                        MCtx->D3dCtx,
+                                        (ID3D11Resource *)MCtx->StagingTex,
+                                        (ID3D11Resource *)SrcTex);
+                                }
+                                MappedOk = SUCCEEDED(ID3D11DeviceContext_Map(
+                                    MCtx->D3dCtx,
+                                    (ID3D11Resource *)MCtx->StagingTex,
+                                    0, D3D11_MAP_READ, 0, &Mapped));
+                            }
+                            ID3D11Texture2D_Release(SrcTex);
+                            IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+
+                            if (!MappedOk) {
+                                ConsecMapFail++;
+                                if (MCtx->UsingHardwareGpu && ConsecMapFail == 3u) {
+                                    LUID WarpLuid;
+                                    if (FindWarpAdapterLuid(&WarpLuid)) {
+                                        IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
+                                        memset(&SetRender, 0, sizeof(SetRender));
+                                        SetRender.PreferredRenderAdapter = WarpLuid;
+                                        InterlockedExchange(&g_ForceWarpFallback, 1);
+                                        IddCxAdapterSetRenderAdapter(MCtx->AdapterCtx->Adapter, &SetRender);
+                                    }
+                                }
+                            } else {
+                                ConsecMapFail = 0u;
+                                PresentFrameFastOrLegacy(
+                                    MCtx, Mapped.pData, Desc.Width, Desc.Height, Mapped.RowPitch,
+                                    DirtyRects, DirtyCount,
+                                    ForceFull || StagingRecreated || !MCtx->HaveLastFrame);
+                                MCtx->HaveLastFrame = TRUE;
+                                MCtx->LastFrameNum = AcqOut.MetaData.PresentationFrameNumber;
+                                ID3D11DeviceContext_Unmap(MCtx->D3dCtx, (ID3D11Resource *)MCtx->StagingTex, 0);
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+            }
         }
     }
 
     if (MCtx->DispExtHandle != INVALID_HANDLE_VALUE) {
         CloseHandle(MCtx->DispExtHandle);
         MCtx->DispExtHandle = INVALID_HANDLE_VALUE;
+    }
+    if (MmcssHandle != NULL && pAvRevert != NULL) {
+        pAvRevert(MmcssHandle);
+    }
+    if (hAvrt != NULL) {
+        FreeLibrary(hAvrt);
     }
     return 0;
 }
@@ -1641,6 +1879,17 @@ static NTSTATUS IddEvtMonitorAssignSwapChain(
 
     MCtx->SwapChain = pInArgs->hSwapChain;
     MCtx->AvailableEvent = pInArgs->hNextSurfaceAvailable;
+    MCtx->UseSystemBuffer = FALSE;
+    MCtx->FastPresentFallback = FALSE;
+    MCtx->HaveLastFrame = FALSE;
+    MCtx->LastFrameNum = 0u;
+    {
+        BOOL InSysMem = FALSE;
+        if (SUCCEEDED(IddCxSwapChainInSystemMemory(pInArgs->hSwapChain, &InSysMem)) && InSysMem) {
+            MCtx->UseSystemBuffer = TRUE;
+        }
+    }
+    IddTraceHex("AssignSwapChain: UseSysBuf=", MCtx->UseSystemBuffer ? 1u : 0u);
     MCtx->StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     MCtx->ThreadHandle = CreateThread(NULL, 0, SwapChainThreadProc, MCtx, 0, NULL);
     IddTraceHex("AssignSwapChain: Thread=", (UINT64)MCtx->ThreadHandle);
@@ -1726,6 +1975,7 @@ static NTSTATUS IddEvtDeviceD0Entry(
 
     memset(&Caps, 0, sizeof(Caps));
     Caps.Size = sizeof(Caps);
+    Caps.Flags = IDDCX_ADAPTER_FLAGS_PREFER_PRECISE_PRESENT_REGIONS;
     Caps.MaxMonitorsSupported = 1;
     Caps.EndPointDiagnostics.Size = sizeof(Caps.EndPointDiagnostics);
     Caps.EndPointDiagnostics.GammaSupport = IDDCX_FEATURE_IMPLEMENTATION_NONE;

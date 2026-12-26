@@ -159,6 +159,37 @@ static int DoEdid(void)
     return 0;
 }
 
+static int DoPerf(void)
+{
+    HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("ERR: CreateFile(%s) failed: %lu\n", APPLE_DISPEXT_WIN32_DEVICE_NAME, GetLastError());
+        return 1;
+    }
+    APPLE_DISPEXT_PERF p;
+    DWORD br = 0;
+    memset(&p, 0, sizeof(p));
+    if (!DeviceIoControl(h, IOCTL_APPLE_DISPEXT_GET_PERF, NULL, 0, &p, sizeof(p), &br, NULL)) {
+        printf("ERR: IOCTL_GET_PERF failed: %lu\n", GetLastError());
+        CloseHandle(h);
+        return 1;
+    }
+    CloseHandle(h);
+
+    uint32_t avgCopy = p.TotalFrames ? (uint32_t)(p.CopyUsTotal / p.TotalFrames) : 0u;
+    uint32_t avgSwap = p.TotalFrames ? (uint32_t)(p.SwapUsTotal / p.TotalFrames) : 0u;
+    uint32_t avgWait = p.WaitRetireCount ? (uint32_t)(p.WaitRetireUsTotal / p.WaitRetireCount) : 0u;
+    uint32_t avgPx = p.TotalFrames ? (uint32_t)(p.DirtyPixelsTotal / p.TotalFrames) : 0u;
+    printf("DispExtPerf: ActiveFps=%u Total=%u Fast=%u Skipped=%u WaitCnt=%u\n",
+           p.ActiveFps, (uint32_t)p.TotalFrames, (uint32_t)p.FastFrames,
+           (uint32_t)p.SkippedFrames, (uint32_t)p.WaitRetireCount);
+    printf("  WaitUs: avg=%u last=%u | CopyUs: avg=%u last=%u | SwapUs: avg=%u last=%u\n",
+           avgWait, p.LastWaitUs, avgCopy, p.LastCopyUs, avgSwap, p.LastSwapUs);
+    printf("  DirtyPx: avg=%u last=%u\n", avgPx, p.LastDirtyPixels);
+    return 0;
+}
+
 static int DoPattern(uint32_t variant)
 {
     HANDLE h = CreateFileA(APPLE_DISPEXT_WIN32_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
@@ -374,13 +405,16 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "edid") == 0) {
         return DoEdid();
     }
+    if (strcmp(argv[1], "perf") == 0) {
+        return DoPerf();
+    }
     if (strcmp(argv[1], "typec") == 0) {
         return DoTypeC();
     }
     if (strcmp(argv[1], "install-root") == 0 && argc >= 4) {
         return DoInstallRoot(argv[2], argv[3]);
     }
-    printf("Usage: dispext_ctl.exe [status | edid | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
+    printf("Usage: dispext_ctl.exe [status | perf | edid | pattern [0..7] | reconnect | typec | install-root <hwid> <inf>]\n");
     return 1;
 }
 

@@ -129,3 +129,45 @@ typedef struct _APPLE_DISPEXT_EDID {
 
 #define IOCTL_APPLE_DISPEXT_GET_EDID \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define APPLE_DISPEXT_MAX_DIRTY_RECTS     16u
+#define APPLE_DISPEXT_PRESENT_FAST_FULL   1u
+
+typedef struct _APPLE_DISPEXT_RECT {
+    uint32_t Left;
+    uint32_t Top;
+    uint32_t Right;
+    uint32_t Bottom;
+} APPLE_DISPEXT_RECT;
+
+typedef struct _APPLE_DISPEXT_PRESENT_FAST_REQ {
+    uint64_t UserPixels;
+    uint32_t Width;
+    uint32_t Height;
+    uint32_t Pitch;
+    uint32_t Flags;
+    uint32_t DirtyCount;
+    APPLE_DISPEXT_RECT Dirty[APPLE_DISPEXT_MAX_DIRTY_RECTS];
+} APPLE_DISPEXT_PRESENT_FAST_REQ;
+
+typedef struct _APPLE_DISPEXT_PERF {
+    uint64_t TotalFrames;
+    uint64_t FastFrames;
+    uint64_t SkippedFrames;
+    uint64_t DirtyPixelsTotal;
+    uint64_t WaitRetireCount;
+    uint64_t WaitRetireUsTotal;
+    uint64_t CopyUsTotal;
+    uint64_t SwapUsTotal;
+    uint32_t LastWaitUs;
+    uint32_t LastCopyUs;
+    uint32_t LastSwapUs;
+    uint32_t LastDirtyPixels;
+    uint32_t ActiveFps;
+    uint32_t Reserved;
+} APPLE_DISPEXT_PERF;
+
+#define IOCTL_APPLE_DISPEXT_PRESENT_FAST \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_DISPEXT_GET_PERF \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80A, METHOD_BUFFERED, FILE_ANY_ACCESS)

@@ -234,6 +234,13 @@
         "{A5E81420-4832-4634-8001-4155524F5241}",
         "{A5E81420-4845-5643-8002-4155524F5241}"
       ]
+    },
+    {
+      "name": "AuroraVideoDecMft.dll",
+      "path": "C:\\Program Files\\Aurora\\AuroraVideoDecMft.dll",
+      "clsids": [
+        "{A5D81420-4832-4634-8001-4155524F5241}"
+      ]
     }
   ],
   "optional_tools": [
@@ -256,6 +263,9 @@
     "mft-encode-test.exe",
     "mft-camera-mp4-test.exe",
     "AuroraVideoEncMft.dll",
+    "AuroraVideoDecMft.dll",
+    "avd-h264-dec.exe",
+    "mft-decode-test.exe",
     "obs-aurora-ave.dll"
   ]
 }

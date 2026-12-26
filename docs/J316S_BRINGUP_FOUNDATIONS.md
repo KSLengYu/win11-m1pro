@@ -17,7 +17,7 @@
 | 左侧 USB-C / USB4 | 已加载，未测 USB4 设备 | `AppleTypeC` **0.4.0.6**（`oem61.inf`）+ `AppleUsb4` **1.1.4.4**（`oem58.inf`） |
 | 外接 DP 显示器（`dcpext`） | 在研，未出画面 | `AppleDisplayExt` **0.1.30.0**（`oem68.inf`）+ `AppleDisplayExtIdd` **0.1.25.0**（`oem65.inf`），外屏仅亮背光无图像 |
 | 摄像头（`AppleIsp`） | 已实测 | **0.3.22.0**（`oem88.inf`，`ROOT\CAMERA\0000`），`calib=1` 全范围 BT.709 `MF RGB32`/`NV12` 与多轮 `isp-capture` 通过 |
-| 视频硬解（`AppleAvd`） | 已实测 | `avd-fw-v3-t0`（`65536` B，MIT），`hw=0x30001`，`caps=0x7`，`vp_pool=[0xf,0xf0,0x100,0x0]`；H.264 128x128 NV12 8+4 次及 reset 后逐字节零误差（`151..155 us`，`dart_err=0x0`） |
+| 视频硬解（`AppleAvd`） | 已实测 | `avd-fw-v3-t0`（`65536` B，MIT），`hw=0x30001`，`caps=0x7`，`vp_pool=[0xf,0xf0,0x100,0x0]`；**tools/aurora-avd-mft/**（`GPL-2.0-only`）提供完整 H.264 硬解与 `AuroraVideoDecMft.dll`（已注册，`MFTEnumEx` 硬件枚举命中 `[0]`），6 路码流（含 `AppleAve` 720p/1080p 与 VideoToolbox I+P+B/CAVLC 多 slice）均 `max_err=0`、`dart_err=0x0` |
 | 视频硬编（`AppleAve`） | 已实测 | `6070.11.1`（`22G74`，masked CRC `0x460c7a7c`），`dart,t6000` SID 0 与 T8020 DAPF；`ave-test.exe` 7/7 共 360 帧零报错（WDDM Node 2），`AuroraVideoEncMft.dll` H.264/HEVC 720p 各 30/30 帧，VideoToolbox `4x60/60` 软解通过（Y PSNR `38.62..43.81 dB`）；`mft-camera-mp4-test.exe` 实拍封装 H.264 (`919942` B) / HEVC (`556938` B) `.mp4` 均 `ave_delta=61`、`dart_err=0x0` 并经 `AVFoundation` 核验可播 |
 | ANE 神经引擎（`H13`） | 已实测 | **0.2.10.0**（`oem81.inf`，`ROOT\COMPUTEACCELERATOR\0000`），`h13-add2` 与 `h13-conv1x1` 均 `7/7`、`oracle_mismatch=0` |
 | NVRAM / 切回 macOS | 已实测 | `AppleNvram` **0.2.0.0**（`oem86.inf`）+ `aurora-bless.exe`，单次重启直接进 `macOS 26.6.2`（`25G83`） |
@@ -76,4 +76,4 @@
 - `AppleCpuFreqPep` 已原生响应 Windows 11 最佳能效 overlay（`EPM=1` -> `Active=1`）和 `GUID_MAX_POWER_SAVINGS` 电源计划；交流电源下仅改 `GUID_ENERGY_SAVER_POLICY=1` 仍保持 `EPM=2`、`Active=0`。
 - `AppleCpuFreqPep` 注册表 `LowPowerPkgMw` 仅在 LPM/EPM 状态切换时刷新（本次切换前 `4700 mW`、最佳能效 `4404 mW`、恢复平衡 `4483 mW`），稳态 8 线程负载下不会持续更新；`LowPowerTargetMw` 保持 `0`（T6000 ADT 无 `pkg-lpm-power-target`，可按需设 `LowPowerTargetMwOverride`）。
 - `j316s-install.py` 已接入 stdin PowerShell 通道（避开 `cmd.exe` 8191 字符限制）并同步检查 `AppleAvd`/`AppleAve` 内核服务与 `AuroraVideoEncMft.dll` COM 注册（`audit-windows --ssh mbp-win` 耗时 `7.0 s`，`15` 驱动 + `2` 内核服务 + `1` MFT 全过）。
-- `AppleAvd` 目前仅通过 `avd-test.exe` H.264 128x128 NV12 实测，未接 Media Foundation / D3D12 Video Decode 上层接口。
+- `AppleAvd` 已通过 **tools/aurora-avd-mft/** 接入完整 H.264 硬解与 `AuroraVideoDecMft.dll`（`IMFSourceReader` 仍因非 WHQL 签名将系统软解排在前面，`avd_delta=0`）；HEVC/VP9/AV1 解码 MFT 尚未实现。

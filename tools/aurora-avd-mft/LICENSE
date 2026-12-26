@@ -1,0 +1,26 @@
+aurora-avd-mft licensing
+
+This directory (tools/aurora-avd-mft/) is licensed under the GNU General Public
+License, version 2 only (GPL-2.0-only).
+
+It is intentionally kept separate from the MIT-licensed Glass/ directory.
+Portions of the H.264 bitstream parser, slice-header parser, and Apple AVD Rev4
+instruction-stream packer are derived from aurora-silicon/linux
+drivers/media/platform/apple/avd/ (GPL-2.0).
+
+Headers included from Glass/drivers/AppleAvd/ (AppleAvdIoctl.h, AvdWddmUtil.h)
+remain MIT-licensed in their original location.
+
+Inherited m1n1 code remains MIT licensed. Its original notice and full terms
+are preserved in LICENSES/MIT.txt. Third-party components keep their own
+licences and notices in 3rdparty_licenses and their source directories.
+
+A file containing inherited MIT code and Aurora contributions is marked
+MIT AND GPL-2.0-only: MIT applies to the inherited portions and GPL-2.0-only
+to the Aurora portions. This does not offer the Aurora portions under MIT.
+Authorship and change boundaries remain recorded in the full Git history.
+
+See LICENSES/GPL-2.0-only.txt for the full GPLv2 text and docs/licensing.md
+for provenance and contribution policy. Historical copies retain the terms
+under which they were originally distributed. Logo and font terms remain
+separate from the source-code licences.

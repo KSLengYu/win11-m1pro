@@ -123,7 +123,7 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertIn("obs-aurora-ave.dll", self.manifest["optional_tools"])
         self.assertIn("AppleAvd", self.manifest["non_pnp_kernel_services"])
         self.assertIn("AppleAve", self.manifest["non_pnp_kernel_services"])
-        self.assertEqual([m["name"] for m in self.manifest["mft_dlls"]], ["AuroraVideoEncMft.dll"])
+        self.assertEqual([m["name"] for m in self.manifest["mft_dlls"]], ["AuroraVideoEncMft.dll", "AuroraVideoDecMft.dll"])
         mic_reg = next(r for r in self.manifest["registry_settings"] if r["name"] == "MicGainShift")
         self.assertTrue(mic_reg.get("optional"))
         self.assertIn("AppleSdHost", self.manifest["offline_pnp_drivers"])
@@ -177,6 +177,7 @@ class J316sInstallerTests(unittest.TestCase):
             },
             "mft_dlls": {
                 "AuroraVideoEncMft.dll": {"exists": True, "registered": False},
+                "AuroraVideoDecMft.dll": {"exists": True, "registered": True},
             },
             "mesa_state_exists": True,
         }

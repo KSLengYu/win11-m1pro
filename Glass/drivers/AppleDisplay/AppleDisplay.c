@@ -377,6 +377,11 @@ NTSTATUS AppleDisplayReplayCursorLocked(
     return STATUS_SUCCESS;
 }
 
+/* File-scope runtime state (kept out of APPLE_DISPLAY_DEVICE to preserve the
+ * pinned crash-dump ABI layout inside AGXW_ADAPTER). */
+static BOOLEAN g_AppleDisplayDualRefreshSupported = FALSE;
+static uint32_t g_AppleDisplayBootRefreshHz = 0u;
+
 
 
 
@@ -1911,6 +1916,8 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     Device->ActiveVsyncPeriod100ns = 0;
     Device->ActiveDcpTimingFps16_16 = 0;
     Device->ActiveFixed120Enabled = FALSE;
+    g_AppleDisplayDualRefreshSupported = FALSE;
+    g_AppleDisplayBootRefreshHz = 0u;
     Device->D589CompletionProven = FALSE;
     (VOID)InterlockedExchange(&Device->RefreshResumeSuccessCount, 0);
     (VOID)InterlockedExchange(&Device->RefreshResumeRateMismatchCount, 0);
@@ -2763,6 +2770,18 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
 #endif
     Device->ActiveFixed120Enabled =
         RefreshHz == ASI_DISP_J414S_REFRESH_HZ;
+    g_AppleDisplayBootRefreshHz = RefreshHz;
+    g_AppleDisplayDualRefreshSupported =
+        (BOOLEAN)(TakeoverActive &&
+                  Device->DcpPlatform.Rtkit.IomfbClientOpen &&
+                  Fixed120Enabled &&
+                  RefreshHz == ASI_DISP_J414S_REFRESH_HZ &&
+                  AppleDisplayRtkitPlatformSupportsRefresh(
+                      &Device->DcpPlatform.Rtkit,
+                      ASI_DISP_J414S_FALLBACK_REFRESH_HZ) &&
+                  AppleDisplayRtkitPlatformSupportsRefresh(
+                      &Device->DcpPlatform.Rtkit,
+                      ASI_DISP_J414S_REFRESH_HZ));
     AppleDisplayWriteDiagValue(Device, L"AgxDiagDcpClientMode",
                                (ULONG)Device->DcpPlatform.Rtkit.DcpClientMode,
                                FALSE);
@@ -3029,6 +3048,8 @@ static NTSTATUS AppleDisplayStopDevice(_In_ const PVOID MiniportDeviceContext)
         Device->Started = FALSE;
         Device->PostDisplayOwned = FALSE;
         Device->InheritedFallbackActive = FALSE;
+        g_AppleDisplayDualRefreshSupported = FALSE;
+        g_AppleDisplayBootRefreshHz = 0u;
     }
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     if (!NT_SUCCESS(Status)) {
@@ -4624,9 +4645,38 @@ static ULONG AppleDisplayGcdUlong(ULONG A, ULONG B)
     return A;
 }
 
-static VOID AppleDisplayFillSignalInfo(const PAPPLE_DISPLAY_DEVICE Device,
-                                       D3DKMDT_VIDEO_SIGNAL_INFO *Signal)
+static BOOLEAN AppleDisplayTimingForRefresh(
+    const PAPPLE_DISPLAY_DEVICE Device, uint32_t RefreshHz,
+    struct asi_disp_timing *OutTiming)
 {
+    uint32_t W;
+    uint32_t H;
+    int Rc;
+
+    if (Device == NULL || OutTiming == NULL || RefreshHz == 0u) {
+        return FALSE;
+    }
+    if (RefreshHz == Device->ActiveRefreshHz &&
+        Device->NativeTiming.hactive != 0u) {
+        *OutTiming = Device->NativeTiming;
+        return TRUE;
+    }
+    W = Device->FrameBuffer.width;
+    H = Device->FrameBuffer.height;
+    if (asi_disp_fb_is_j516c_native(W, H, Device->FrameBuffer.stride) ||
+        (W == ASI_DISP_J516C_WIDTH && H == ASI_DISP_J516C_HEIGHT)) {
+        Rc = asi_disp_timing_j516c_fixed(RefreshHz, OutTiming);
+    } else {
+        Rc = asi_disp_timing_j414s_fixed(RefreshHz, OutTiming);
+    }
+    return (Rc == ASI_DISP_OK) ? TRUE : FALSE;
+}
+
+static VOID AppleDisplayFillSignalInfoForRefresh(
+    const PAPPLE_DISPLAY_DEVICE Device, uint32_t RefreshHz,
+    D3DKMDT_VIDEO_SIGNAL_INFO *Signal)
+{
+    struct asi_disp_timing LocalTiming;
     const struct asi_disp_timing *T = &Device->NativeTiming;
     ULONGLONG pixelRate;
     ULONG htotal;
@@ -4636,6 +4686,13 @@ static VOID AppleDisplayFillSignalInfo(const PAPPLE_DISPLAY_DEVICE Device,
     ULONG vsyncNumerator;
     ULONG vsyncDenominator;
     ULONG divisor;
+
+    if (RefreshHz == 0u) {
+        RefreshHz = Device->ActiveRefreshHz;
+    }
+    if (AppleDisplayTimingForRefresh(Device, RefreshHz, &LocalTiming)) {
+        T = &LocalTiming;
+    }
 
     /* Publish the fixed DCP raster as the sole driver-origin target signal.
      * DMM pairs
@@ -4655,9 +4712,9 @@ static VOID AppleDisplayFillSignalInfo(const PAPPLE_DISPLAY_DEVICE Device,
     /* Preserve the proven 60 Hz fallback byte-for-byte with monitor.sys's EDID
      * mode on J414s/J813. The 120 Hz ProMotion mode (and J516c XDR) publishes
      * an exact integer raster whose ratio reduces cleanly to 120/1 (or 60/1). */
-    pixelRate = (Device->ActiveRefreshHz == ASI_DISP_J414S_REFRESH_HZ ||
+    pixelRate = (RefreshHz == ASI_DISP_J414S_REFRESH_HZ ||
                  g_AppleDisplayHdrEdidValid)
-                    ? (ULONGLONG)htotal * vtotal * Device->ActiveRefreshHz
+                    ? (ULONGLONG)htotal * vtotal * RefreshHz
                     : (ULONGLONG)T->pclk_10khz * 10000ull;
     hsyncNumerator = (ULONG)pixelRate;
     hsyncDenominator = htotal;
@@ -4681,6 +4738,13 @@ static VOID AppleDisplayFillSignalInfo(const PAPPLE_DISPLAY_DEVICE Device,
     Signal->HSyncFreq.Denominator = hsyncDenominator;
     Signal->PixelRate = pixelRate;
     Signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+}
+
+static VOID AppleDisplayFillSignalInfo(const PAPPLE_DISPLAY_DEVICE Device,
+                                       D3DKMDT_VIDEO_SIGNAL_INFO *Signal)
+{
+    AppleDisplayFillSignalInfoForRefresh(
+        Device, Device->ActiveRefreshHz, Signal);
 }
 
 #if APPLE_DISPLAY_DIRECT_SESSION
@@ -5146,12 +5210,16 @@ static VOID AppleDisplayFillNotSpecifiedSignalInfo(
     Signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
-static BOOLEAN AppleDisplayTargetModeMatches(
+static BOOLEAN AppleDisplayTargetModeMatchesEx(
     const PAPPLE_DISPLAY_DEVICE Device,
-    const D3DKMDT_VIDPN_TARGET_MODE *Mode)
+    const D3DKMDT_VIDPN_TARGET_MODE *Mode,
+    _Out_opt_ uint32_t *OutRefreshHz)
 {
     D3DKMDT_VIDEO_SIGNAL_INFO Expected;
 
+    if (OutRefreshHz != NULL) {
+        *OutRefreshHz = 0u;
+    }
     if (Mode == NULL) {
         return FALSE;
     }
@@ -5164,10 +5232,38 @@ static BOOLEAN AppleDisplayTargetModeMatches(
      * driver-origin signal when the set is genuinely empty. */
     AppleDisplayFillDmmSignalInfo(Device, &Expected);
     if (AppleDisplaySignalInfosEqual(&Mode->VideoSignalInfo, &Expected)) {
+        if (OutRefreshHz != NULL) {
+            *OutRefreshHz = Device->ActiveRefreshHz;
+        }
         return TRUE;
     }
+    if (g_AppleDisplayDualRefreshSupported) {
+        uint32_t AltHz = (Device->ActiveRefreshHz == ASI_DISP_J414S_REFRESH_HZ)
+                             ? ASI_DISP_J414S_FALLBACK_REFRESH_HZ
+                             : ASI_DISP_J414S_REFRESH_HZ;
+        AppleDisplayFillSignalInfoForRefresh(Device, AltHz, &Expected);
+        if (AppleDisplaySignalInfosEqual(&Mode->VideoSignalInfo, &Expected)) {
+            if (OutRefreshHz != NULL) {
+                *OutRefreshHz = AltHz;
+            }
+            return TRUE;
+        }
+    }
     AppleDisplayFillNotSpecifiedSignalInfo(Device, &Expected);
-    return AppleDisplaySignalInfosEqual(&Mode->VideoSignalInfo, &Expected);
+    if (AppleDisplaySignalInfosEqual(&Mode->VideoSignalInfo, &Expected)) {
+        if (OutRefreshHz != NULL) {
+            *OutRefreshHz = Device->ActiveRefreshHz;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN AppleDisplayTargetModeMatches(
+    const PAPPLE_DISPLAY_DEVICE Device,
+    const D3DKMDT_VIDPN_TARGET_MODE *Mode)
+{
+    return AppleDisplayTargetModeMatchesEx(Device, Mode, NULL);
 }
 
 static VOID AppleDisplayPackSourceModeFields(
@@ -6197,28 +6293,38 @@ static NTSTATUS AppleDisplayAddSourceModesForScaling(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AppleDisplayAddSingleTargetMode(
+static NTSTATUS AppleDisplayAddOneTargetModeForRefresh(
     PAPPLE_DISPLAY_DEVICE Device,
     const DXGK_VIDPNTARGETMODESET_INTERFACE *ModeSetInterface,
-    D3DKMDT_HVIDPNTARGETMODESET hModeSet)
+    D3DKMDT_HVIDPNTARGETMODESET hModeSet,
+    uint32_t RefreshHz,
+    BOOLEAN Preferred,
+    _Out_opt_ NTSTATUS *RawAddStatus)
 {
     D3DKMDT_VIDPN_TARGET_MODE *Mode;
     NTSTATUS Status;
 
-    /* Full WDDM2 rejects the BasicDisplay/KMDOD NOTSPECIFIED target shape
-     * with STATUS_GRAPHICS_INVALID_FREQUENCY even when it is the only mode in
-     * the set.  Publish exactly one explicit mode carrying the proven
-     * UTM/Vc4 synthetic signal (see AppleDisplayFillSignalInfo);
-     * RecommendMonitorModes adds the identical signal, so the
-     * (target, monitor) pair DMM pins always exists.  The EDID keeps the
-     * monitor identity and is deliberately not the source of this
-     * signal. */
+    if (RawAddStatus != NULL) {
+        *RawAddStatus = STATUS_UNSUCCESSFUL;
+    }
     Status = ModeSetInterface->pfnCreateNewModeInfo(hModeSet, &Mode);
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
-    AppleDisplayFillDmmSignalInfo(Device, &Mode->VideoSignalInfo);
-    Mode->Preference = D3DKMDT_MP_PREFERRED;
+    if (RefreshHz == 0u) {
+        AppleDisplayFillDmmSignalInfo(Device, &Mode->VideoSignalInfo);
+    } else {
+        AppleDisplayFillSignalInfoForRefresh(
+            Device, RefreshHz, &Mode->VideoSignalInfo);
+    }
+    if (Preferred) {
+        Mode->Preference = D3DKMDT_MP_PREFERRED;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wbitfield-constant-conversion"
+        Mode->Preference = D3DKMDT_MP_NOTPREFERRED;
+#pragma clang diagnostic pop
+    }
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
     Mode->WireFormatAndPreference.Rgb = 0x2u | (g_AppleDisplayHdrEdidValid ? 0x4u : 0x0u);
     Mode->WireFormatAndPreference.YCbCr444 = 0u;
@@ -6227,13 +6333,49 @@ static NTSTATUS AppleDisplayAddSingleTargetMode(
     Mode->WireFormatAndPreference.Intensity = 0u;
 #endif
     Status = ModeSetInterface->pfnAddMode(hModeSet, Mode);
+    if (RawAddStatus != NULL) {
+        *RawAddStatus = Status;
+    }
     if (!NT_SUCCESS(Status)) {
         (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);
+    }
+    return Status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET
+               ? STATUS_SUCCESS
+               : Status;
+}
+
+static NTSTATUS AppleDisplayAddSingleTargetMode(
+    PAPPLE_DISPLAY_DEVICE Device,
+    const DXGK_VIDPNTARGETMODESET_INTERFACE *ModeSetInterface,
+    D3DKMDT_HVIDPNTARGETMODESET hModeSet)
+{
+    NTSTATUS Status;
+    NTSTATUS RawStatus = STATUS_UNSUCCESSFUL;
+
+    /* Full WDDM2 rejects the BasicDisplay/KMDOD NOTSPECIFIED target shape
+     * with STATUS_GRAPHICS_INVALID_FREQUENCY even when it is the only mode in
+     * the set.  Publish the explicit driver-origin signal(s); RecommendMonitorModes
+     * supplies the matching 120 Hz driver mode while monitor.sys owns the 60 Hz
+     * EDID DTD. */
+    if (g_AppleDisplayDualRefreshSupported) {
+        /* Preferred 120 Hz MUST be added first so AcquireFirstModeInfo in
+         * RecommendFunctionalVidPn pins 120 Hz on boot. */
+        Status = AppleDisplayAddOneTargetModeForRefresh(
+            Device, ModeSetInterface, hModeSet,
+            ASI_DISP_J414S_REFRESH_HZ, TRUE, &RawStatus);
+        if (NT_SUCCESS(Status)) {
+            (VOID)AppleDisplayAddOneTargetModeForRefresh(
+                Device, ModeSetInterface, hModeSet,
+                ASI_DISP_J414S_FALLBACK_REFRESH_HZ, FALSE, NULL);
+        }
+    } else {
+        Status = AppleDisplayAddOneTargetModeForRefresh(
+            Device, ModeSetInterface, hModeSet, 0u, TRUE, &RawStatus);
     }
     /* Raw pfnAddMode status, before the ALREADY_IN_MODESET normalization
      * on return. */
     AppleDisplayWriteDiagValue(Device, L"AgxDiagTargetAddStatus",
-                               (ULONG)Status, FALSE);
+                               (ULONG)RawStatus, FALSE);
 
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
         ExAcquireFastMutex(&Device->DcpRuntimeLock);
@@ -6244,20 +6386,18 @@ static NTSTATUS AppleDisplayAddSingleTargetMode(
             Device->RuntimeTelemetry.target_native_add_status =
                 (int32_t)STATUS_NOT_SUPPORTED;
             Device->RuntimeTelemetry.target_fallback_add_status =
-                (int32_t)Status;
+                (int32_t)RawStatus;
         } else
 #endif
         {
         Device->RuntimeTelemetry.target_native_add_status =
-            (int32_t)Status;
+            (int32_t)RawStatus;
         Device->RuntimeTelemetry.target_fallback_add_status =
             (int32_t)STATUS_NOT_SUPPORTED;
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
     }
-    return Status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET
-               ? STATUS_SUCCESS
-               : Status;
+    return Status;
 }
 
 /* An unpinned set is a constraint supplied by DMM, not an empty request.  DMM
@@ -7169,6 +7309,7 @@ static NTSTATUS AppleDisplayCommitVidPnCore(
     UINT CommittedSrcW = Device->FrameBuffer.width;
     UINT CommittedSrcH = Device->FrameBuffer.height;
     enum asi_disp_scaling CommittedScaling = ASI_DISP_SCALING_IDENTITY;
+    uint32_t CommittedRefreshHz = Device->ActiveRefreshHz;
 
     if (PinnedSourceMode == NULL ||
         !AppleDisplaySourceModeMatches(Device, PinnedSourceMode)) {
@@ -7191,7 +7332,8 @@ static NTSTATUS AppleDisplayCommitVidPnCore(
         goto ReleaseTargetModeSet;
     }
     if (PinnedTargetMode == NULL ||
-        !AppleDisplayTargetModeMatches(Device, PinnedTargetMode)) {
+        !AppleDisplayTargetModeMatchesEx(
+            Device, PinnedTargetMode, &CommittedRefreshHz)) {
         Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
         goto ReleasePinnedTargetMode;
     }
@@ -7266,6 +7408,13 @@ ReleaseSourceModeSet:
     }
     if (NT_SUCCESS(Status)) {
         BOOLEAN DidWakePanel = FALSE;
+        BOOLEAN RateChanged = FALSE;
+        uint32_t NewRefreshHz = 0u;
+        uint32_t NewRefreshMilliHz = 0u;
+        uint32_t NewPeriod100ns = 0u;
+        uint32_t NewDcpFps = 0u;
+        BOOLEAN NewFixed120 = FALSE;
+
         ExAcquireFastMutex(&Device->DcpRuntimeLock);
         /* The pinned modes and path validated above: dxgkrnl will now treat
          * source0/target0 as a LIVE committed path, so the cofunc rotation
@@ -7283,32 +7432,79 @@ ReleaseSourceModeSet:
         if (!Device->Started || Device->FrameBuffer.base == NULL) {
             Status = STATUS_DEVICE_NOT_READY;
         } else {
-            Device->CommittedSourceId = APPLE_DISPLAY_VIDPN_SOURCE_ID;
-            InterlockedExchange(&Device->CurrentRotation, (LONG)Rotation);
-            (VOID)InterlockedExchange(&g_AppleDisplayActiveSourceWidth,
-                                      (LONG)CommittedSrcW);
-            (VOID)InterlockedExchange(&g_AppleDisplayActiveSourceHeight,
-                                      (LONG)CommittedSrcH);
-            (VOID)InterlockedExchange(&g_AppleDisplayActiveScaling,
-                                      (LONG)CommittedScaling);
-            AppleDisplayRtkitPlatformSetActiveScaling(
-                (uint8_t)CommittedScaling);
-            Device->Committed = TRUE;
-            Device->HasEverCommitted = TRUE;
-            /* The first frame (and every new orientation below) must rebuild
-             * the complete physical image; move/dirty deltas describe the
-             * old orientation and are not sufficient by themselves. */
-            Device->FullscreenPresentPending = TRUE;
-#if APPLE_DISPLAY_DIRECT_SESSION
-            if (Device->BlankedForTopologyRelease &&
-                AppleDisplayDirectOwnerActive()) {
-                Device->BlankedForTopologyRelease = FALSE;
-                (VOID)AppleDisplayDirectOwnerSetPanelPower(TRUE);
-                DidWakePanel = TRUE;
+            if (g_AppleDisplayDualRefreshSupported &&
+                CommittedRefreshHz != 0u &&
+                CommittedRefreshHz != Device->ActiveRefreshHz) {
+                NTSTATUS RateStatus = AppleDisplayRtkitPlatformSetRefreshRate(
+                    &Device->DcpPlatform.Rtkit,
+                    CommittedRefreshHz == ASI_DISP_J414S_REFRESH_HZ);
+                if (!NT_SUCCESS(RateStatus)) {
+                    Status = RateStatus;
+                } else {
+                    struct asi_disp_timing NewTiming;
+                    uint32_t Period = 0u;
+                    if (AppleDisplayTimingForRefresh(
+                            Device, CommittedRefreshHz, &NewTiming) &&
+                        asi_disp_fixed_refresh_period_100ns(
+                            CommittedRefreshHz, &Period) == ASI_DISP_OK) {
+                        Device->NativeTiming = NewTiming;
+                        Device->ActiveVsyncPeriod100ns = Period;
+                    }
+                    Device->ActiveRefreshHz = CommittedRefreshHz;
+                    Device->ActiveRefreshMilliHz = CommittedRefreshHz * 1000u;
+                    Device->ActiveFixed120Enabled =
+                        (CommittedRefreshHz == ASI_DISP_J414S_REFRESH_HZ);
+                    Device->ActiveDcpTimingFps16_16 =
+                        Device->DcpPlatform.Rtkit.SelectedTimingFps16_16;
+                    NewRefreshHz = Device->ActiveRefreshHz;
+                    NewRefreshMilliHz = Device->ActiveRefreshMilliHz;
+                    NewPeriod100ns = Device->ActiveVsyncPeriod100ns;
+                    NewDcpFps = Device->ActiveDcpTimingFps16_16;
+                    NewFixed120 = Device->ActiveFixed120Enabled;
+                    RateChanged = TRUE;
+                }
             }
+            if (NT_SUCCESS(Status)) {
+                Device->CommittedSourceId = APPLE_DISPLAY_VIDPN_SOURCE_ID;
+                InterlockedExchange(&Device->CurrentRotation, (LONG)Rotation);
+                (VOID)InterlockedExchange(&g_AppleDisplayActiveSourceWidth,
+                                          (LONG)CommittedSrcW);
+                (VOID)InterlockedExchange(&g_AppleDisplayActiveSourceHeight,
+                                          (LONG)CommittedSrcH);
+                (VOID)InterlockedExchange(&g_AppleDisplayActiveScaling,
+                                          (LONG)CommittedScaling);
+                AppleDisplayRtkitPlatformSetActiveScaling(
+                    (uint8_t)CommittedScaling);
+                Device->Committed = TRUE;
+                Device->HasEverCommitted = TRUE;
+                /* The first frame (and every new orientation below) must rebuild
+                 * the complete physical image; move/dirty deltas describe the
+                 * old orientation and are not sufficient by themselves. */
+                Device->FullscreenPresentPending = TRUE;
+#if APPLE_DISPLAY_DIRECT_SESSION
+                if (Device->BlankedForTopologyRelease &&
+                    AppleDisplayDirectOwnerActive()) {
+                    Device->BlankedForTopologyRelease = FALSE;
+                    (VOID)AppleDisplayDirectOwnerSetPanelPower(TRUE);
+                    DidWakePanel = TRUE;
+                }
 #endif
+            }
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        if (NT_SUCCESS(Status) && RateChanged) {
+            AppleDisplayWriteDiagValue(
+                Device, L"AgxDiagRefreshHz", NewRefreshHz, FALSE);
+            AppleDisplayWriteDiagValue(
+                Device, L"AgxDiagRefreshMilliHz", NewRefreshMilliHz, FALSE);
+            AppleDisplayWriteDiagValue(
+                Device, L"AgxDiagVsyncPeriod100ns", NewPeriod100ns, FALSE);
+            AppleDisplayWriteDiagValue(
+                Device, L"AgxDiagFixed120Enabled",
+                NewFixed120 ? 1u : 0u, FALSE);
+            AppleDisplayWriteDiagValue(
+                Device, L"AgxDiagDcpTimingFps", NewDcpFps, TRUE);
+        }
 #if APPLE_DISPLAY_DIRECT_SESSION
         if (NT_SUCCESS(Status) && AppleDisplayDirectOwnerActive()) {
             AppleDisplayDirectOwnerSetActiveSourceMode(
@@ -7475,7 +7671,7 @@ static NTSTATUS AppleDisplayRecommendMonitorModesInner(
      * the canonical EDID candidate as the single 60-Hz mode.  The opt-in
      * 120-Hz timing is not present in the EDID and still requires the driver
      * mode below. */
-    if (!Device->ActiveFixed120Enabled) {
+    if (!Device->ActiveFixed120Enabled && !g_AppleDisplayDualRefreshSupported) {
         AppleDisplayWriteDiagValue(Device, L"AgxDiagMonitorAddSkipped", 1u,
                                    FALSE);
         AppleDisplayDiagCensusMonitorModes(
@@ -7489,7 +7685,8 @@ static NTSTATUS AppleDisplayRecommendMonitorModesInner(
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
-    AppleDisplayFillSignalInfo(Device, &Mode->VideoSignalInfo);
+    AppleDisplayFillSignalInfoForRefresh(
+        Device, ASI_DISP_J414S_REFRESH_HZ, &Mode->VideoSignalInfo);
     Mode->Origin = D3DKMDT_MCO_DRIVER;
     /* This is the fixed DCP/WDDM raster. At 60 Hz monitor.sys may already own
      * the byte-identical EDID mode; at 120 Hz this driver-origin entry is the

@@ -791,6 +791,47 @@ static void test_argument_guards(void)
     check(asi_disp_swap_expire(NULL, 0, 1) == 0, "expire null tracker");
 }
 
+static void test_set_frame_period(void)
+{
+    struct asi_disp_swap_tracker t;
+    uint64_t next = 0;
+
+    check(asi_disp_swap_set_frame_period(NULL, ASI_DISP_SWAP_FRAME_NS_60HZ) ==
+              ASI_DISP_SWAP_ERR_ARGUMENT,
+          "set_frame_period null tracker");
+    check(asi_disp_swap_tracker_init(&t, ASI_DISP_SWAP_FRAME_NS_120HZ) ==
+              ASI_DISP_SWAP_OK,
+          "init 120Hz tracker");
+    check(asi_disp_swap_set_frame_period(&t, 0) == ASI_DISP_SWAP_ERR_ARGUMENT,
+          "set_frame_period zero period");
+    check(asi_disp_swap_surface_track(&t, 0xBEEF) == ASI_DISP_SWAP_OK,
+          "track active surface");
+    check(asi_disp_swap_submitted(&t, 1, 0xBEEF, 1000000) == ASI_DISP_SWAP_OK,
+          "submit swap");
+    check(asi_disp_swap_completed(&t, 1, 9000000, NULL) == ASI_DISP_SWAP_OK,
+          "complete swap locks phase");
+    check(asi_disp_swap_phase_state(&t, 9500000, &next) ==
+              ASI_DISP_SWAP_PHASE_LOCKED,
+          "phase locked before rate switch");
+
+    check(asi_disp_swap_set_frame_period(&t, ASI_DISP_SWAP_FRAME_NS_60HZ) ==
+              ASI_DISP_SWAP_OK,
+          "switch to 60Hz");
+    check(t.frame_period_ns == ASI_DISP_SWAP_FRAME_NS_60HZ,
+          "period updated to 60Hz");
+    check(t.phase_valid == 0, "phase reset on 60Hz switch");
+    check(t.active_surface_token == 0xBEEF, "active surface preserved");
+    check(!asi_disp_swap_surface_retired(&t, 0xBEEF),
+          "tracked active surface remains intact");
+
+    check(asi_disp_swap_set_frame_period(&t, ASI_DISP_SWAP_FRAME_NS_120HZ) ==
+              ASI_DISP_SWAP_OK,
+          "switch back to 120Hz");
+    check(t.frame_period_ns == ASI_DISP_SWAP_FRAME_NS_120HZ,
+          "period restored to 120Hz");
+    check(t.phase_valid == 0, "phase reset on 120Hz switch");
+}
+
 int main(void)
 {
     test_flip_estimate();
@@ -812,6 +853,7 @@ int main(void)
     test_submit_advice();
     test_capability_pairing();
     test_argument_guards();
+    test_set_frame_period();
 
     printf("apple-display-swap: exact retirement, tombstones and phase policy passed\n");
     return 0;

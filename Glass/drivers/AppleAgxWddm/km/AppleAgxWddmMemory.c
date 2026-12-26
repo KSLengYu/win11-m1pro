@@ -668,10 +668,12 @@ static NTSTATUS AgxwLeafTransactionValidateOldBindingLocked(
 
     /* Phase2 is skipped only for exact unchanged REPLAY. Any real binding
      * mutation must preserve the canonical bytes and generation named by DCP. */
-    if (Adapter->G17PrimaryWriteContract && allocation != NULL &&
+    if (allocation != NULL &&
         !AgxwStandardPrimary(allocation) &&
-        (InterlockedCompareExchange(&allocation->DisplayReferenceCount, 0, 0) != 0 ||
-         (record != NULL && InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0))) {
+        (((Adapter->G17PrimaryWriteContract || Plan->WasBound) &&
+          InterlockedCompareExchange(&allocation->DisplayReferenceCount, 0, 0) != 0) ||
+         (record != NULL &&
+          InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0))) {
         (VOID)InterlockedExchange(
             &Adapter->PagingFailureDetail,
             AGXW_PAGING_DETAIL_SHADOW_DISPLAY_ACTIVE);
@@ -7922,6 +7924,7 @@ NTSTATUS AgxwCreateAllocation(HANDLE hAdapter,
                 adapter, pCreateAllocation, &diagnostic, status,
                 AGXW_ATOMIC_ALLOCATION_TRACE_RETRY);
         }
+        AgxwDisplayWaitRetiredDestroyReap(adapter);
         AgxwReapPendingDestroyAllocations(adapter);
         status = atomic_request
                      ? AgxwCreateAtomicScanoutPair(
@@ -8247,8 +8250,8 @@ VOID AgxwReapPendingDestroyAllocations(PAGXW_ADAPTER Adapter)
             if (NT_SUCCESS(AgxwRetireAllocationBackingLocked(
                     Adapter, candidate))) {
                 victim = candidate;
+                break;
             }
-            break;
         }
         if (victim != NULL) {
             (VOID)InterlockedDecrement(
@@ -8384,8 +8387,8 @@ static NTSTATUS AgxwDestroyAllocationSingle(
             allocation->Resource = NULL;
             AgxwMemoryUnlock(adapter);
             if (request_display_reap) {
-                (VOID)InterlockedExchange(
-                    &adapter->DisplayRetirementReapRequested, 1);
+                (VOID)InterlockedIncrement(
+                    &adapter->DisplayRetirementReapRequested);
                 AgxwQueueDisplayFlipWorker(adapter);
             }
             if (pDestroyAllocation->Flags.DestroyResource) {
@@ -8419,8 +8422,8 @@ static NTSTATUS AgxwDestroyAllocationSingle(
         AgxwMemoryUnlock(adapter);
 
         if (request_display_reap) {
-            (VOID)InterlockedExchange(
-                &adapter->DisplayRetirementReapRequested, 1);
+            (VOID)InterlockedIncrement(
+                &adapter->DisplayRetirementReapRequested);
             AgxwQueueDisplayFlipWorker(adapter);
         }
 

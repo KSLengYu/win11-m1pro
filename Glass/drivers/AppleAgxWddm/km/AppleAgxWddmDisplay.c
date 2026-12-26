@@ -2746,6 +2746,33 @@ static VOID AgxwDisplayVsyncArmFromNow(_Inout_ PAGXW_ADAPTER Adapter,
     KeReleaseSpinLock(&g_AgxwVsyncScheduleLock, oldIrql);
 }
 
+VOID AgxwDisplaySyncActiveRefreshRate(_Inout_ PAGXW_ADAPTER Adapter)
+{
+    uint32_t period100ns;
+    uint32_t milliHz;
+
+    if (Adapter == NULL) {
+        return;
+    }
+    period100ns = Adapter->Display.ActiveVsyncPeriod100ns;
+    milliHz = Adapter->Display.ActiveRefreshMilliHz;
+    if (period100ns == 0u || milliHz == 0u) {
+        return;
+    }
+    if (InterlockedCompareExchange(&Adapter->DisplayVsyncPeriod100ns, 0, 0) !=
+        (LONG)period100ns) {
+        (VOID)InterlockedExchange(&Adapter->DisplayVsyncPeriod100ns,
+                                  (LONG)period100ns);
+        (VOID)InterlockedExchange(&Adapter->DisplayVsyncRefreshMilliHz,
+                                  (LONG)milliHz);
+        if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) !=
+                0 &&
+            Adapter->DisplayVsyncTimer != NULL) {
+            AgxwDisplayVsyncArmFromNow(Adapter, (LONG)period100ns);
+        }
+    }
+}
+
 /* Timer callback: advance the schedule from a due point that has passed, or
  * re-arm a due point that is still owed (a newer re-phase, or an early
  * expiry) unchanged (agxw_vsync_callback_next_due, V7/V9). */
@@ -4846,6 +4873,8 @@ static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
                     &Adapter->DisplayBltFlipPendingAddress, 0);
             }
         }
+        (VOID)InterlockedIncrement(
+            &Adapter->DisplayScanoutRetirementCount);
         AgxwDisplayReleaseSurfacePages(Adapter, surface);
     }
     /* For allocation-targeted revocation, also drain any queued READY flip
@@ -4941,9 +4970,16 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
         /* If a deferred aperture removal was waiting on the present we just
          * drained, finish unmapping it now so paging wakes immediately. */
         AgxwDisplayServiceApertureRemoval(adapter);
-        (VOID)InterlockedExchange(
-            &adapter->DisplayRetirementReapRequested, 0);
-        AgxwDisplayReapDestroyedRetiredSurfaces(adapter);
+        {
+            LONG reapSeq = InterlockedCompareExchange(
+                &adapter->DisplayRetirementReapRequested, 0, 0);
+
+            AgxwDisplayReapDestroyedRetiredSurfaces(adapter);
+            if (reapSeq != 0) {
+                (VOID)InterlockedCompareExchange(
+                    &adapter->DisplayRetirementReapRequested, 0, reapSeq);
+            }
+        }
         if (InterlockedCompareExchange(
                 &adapter->DisplayFlipPoisoned, 0, 0) != 0) {
             breakReason = InterlockedCompareExchange(
@@ -5973,6 +6009,39 @@ VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter)
         }
         ExQueueWorkItem(&Adapter->DisplayFlipWorkItem,
                         CriticalWorkQueue);
+    }
+}
+
+VOID AgxwDisplayWaitRetiredDestroyReap(_Inout_ PAGXW_ADAPTER Adapter)
+{
+    LARGE_INTEGER delay;
+    ULONG attempt;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Adapter->DisplayStarted || Adapter->Stopping) {
+        return;
+    }
+    if (InterlockedCompareExchange(
+            &Adapter->DestroyAllocationPendingCount, 0, 0) == 0 ||
+        InterlockedCompareExchange(
+            &Adapter->DisplayScanoutMode, 0, 0) !=
+            AGXW_DISPLAY_SCANOUT_DIRECT_V3 ||
+        InterlockedCompareExchange(
+            &Adapter->DisplayFlipPoisoned, 0, 0) != 0) {
+        return;
+    }
+    (VOID)InterlockedIncrement(&Adapter->DisplayRetirementReapRequested);
+    AgxwQueueDisplayFlipWorker(Adapter);
+    delay.QuadPart = -10000ll;
+    for (attempt = 0u; attempt < 50u; attempt++) {
+        if (InterlockedCompareExchange(
+                &Adapter->DisplayRetirementReapRequested, 0, 0) == 0 ||
+            InterlockedCompareExchange(
+                &Adapter->DisplayFlipPoisoned, 0, 0) != 0 ||
+            Adapter->Stopping) {
+            break;
+        }
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
 }
 

@@ -6688,6 +6688,8 @@ NTSTATUS AgxwBeginDisplayPowerWakeTransition(
 NTSTATUS AgxwEndDisplayPowerWakeTransition(
     _Inout_ PAGXW_ADAPTER Adapter, BOOLEAN PromoteNewest);
 VOID AgxwDisplayVsyncScheduleInit(VOID);
+VOID AgxwDisplaySyncActiveRefreshRate(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayWaitRetiredDestroyReap(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwControlDisplayVsyncForSource(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ DXGK_INTERRUPT_TYPE InterruptType,

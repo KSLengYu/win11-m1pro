@@ -407,6 +407,14 @@ enum asi_disp_swap_phase asi_disp_swap_phase_state(
  */
 void asi_disp_swap_phase_reset(struct asi_disp_swap_tracker *tracker);
 
+/*
+ * Update the nominal frame period on an active tracker (e.g. runtime
+ * 120 Hz <-> 60 Hz modeset) and reset phase tracking without disturbing
+ * in-flight swaps or tracked surfaces.
+ */
+int asi_disp_swap_set_frame_period(struct asi_disp_swap_tracker *tracker,
+                                   uint64_t frame_period_ns);
+
 /* ---- Capability pairing ----
  *
  * Double buffering needs BOTH halves, and neither alone is any use:

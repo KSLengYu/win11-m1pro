@@ -639,3 +639,8 @@ VOID AppleDisplayDirectV3RecordPresentEventEnqueue(VOID);
 VOID AppleDisplayDirectV3RecordPresentEventDrop(
     enum apple_display_present_event_drop_reason Reason);
 VOID AppleDisplayRtkitPlatformSetActiveScaling(_In_ uint8_t ScalingMode);
+BOOLEAN AppleDisplayRtkitPlatformSupportsRefresh(
+    _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, _In_ uint32_t RefreshHz);
+NTSTATUS AppleDisplayRtkitPlatformSetRefreshRate(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ BOOLEAN Fixed120Requested);

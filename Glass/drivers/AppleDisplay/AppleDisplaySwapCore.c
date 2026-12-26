@@ -388,6 +388,16 @@ void asi_disp_swap_phase_reset(struct asi_disp_swap_tracker *tracker)
     tracker->last_completion_ns = 0;
 }
 
+int asi_disp_swap_set_frame_period(struct asi_disp_swap_tracker *tracker,
+                                   uint64_t frame_period_ns)
+{
+    if (tracker == NULL || frame_period_ns == 0u)
+        return ASI_DISP_SWAP_ERR_ARGUMENT;
+    tracker->frame_period_ns = frame_period_ns;
+    asi_disp_swap_phase_reset(tracker);
+    return ASI_DISP_SWAP_OK;
+}
+
 int asi_disp_swap_completed_event(struct asi_disp_swap_tracker *tracker,
                                   uint32_t swap_id, uint64_t callback_ns,
                                   struct asi_disp_swap_event *event)

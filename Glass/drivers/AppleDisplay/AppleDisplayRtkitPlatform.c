@@ -1693,6 +1693,11 @@ static NTSTATUS AppleDisplayIomfbSetNativeMode(
         return ModeContext->A412Status;
     }
 
+    BOOLEAN SavedSelected = ModeContext->Selected;
+    struct asi_dcp_iomfb_timing_mode SavedSelectedMode =
+        ModeContext->SelectedMode;
+    uint32_t SavedFps16_16 = Platform->SelectedTimingFps16_16;
+
     ModeContext->Selected = TRUE;
     ModeContext->SelectedMode = Selected;
     Platform->SelectedTimingFps16_16 = Selected.precise_sync_rate;
@@ -1702,6 +1707,9 @@ static NTSTATUS AppleDisplayIomfbSetNativeMode(
      * modeset returns. */
     Status = AppleDisplayTransactionDrainPendingCommand(Platform);
     if (!NT_SUCCESS(Status)) {
+        ModeContext->Selected = SavedSelected;
+        ModeContext->SelectedMode = SavedSelectedMode;
+        Platform->SelectedTimingFps16_16 = SavedFps16_16;
         ModeContext->A412Status = Status;
         return Status;
     }
@@ -1744,10 +1752,53 @@ static NTSTATUS AppleDisplayIomfbSetNativeMode(
                    FirmwareResult, ModeContext->A412ElapsedMs);
         return STATUS_SUCCESS;
     }
+    ModeContext->Selected = SavedSelected;
+    ModeContext->SelectedMode = SavedSelectedMode;
+    Platform->SelectedTimingFps16_16 = SavedFps16_16;
     ModeContext->A412Status = Platform->Dcpep.channel_dirty != 0u
                                   ? STATUS_IO_TIMEOUT
                                   : STATUS_DEVICE_PROTOCOL_ERROR;
     return ModeContext->A412Status;
+}
+
+BOOLEAN AppleDisplayRtkitPlatformSupportsRefresh(
+    _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, _In_ uint32_t RefreshHz)
+{
+    APPLE_DISPLAY_IOMFB_MODE_CONTEXT *ModeContext;
+    struct asi_dcp_iomfb_timing_mode Selected;
+
+    if (Platform == NULL || !Platform->IomfbClientOpen)
+        return FALSE;
+    ModeContext = AppleDisplayIomfbModeFor(Platform);
+    if (ModeContext == NULL || !ModeContext->CatalogReceived)
+        return FALSE;
+    RtlZeroMemory(&Selected, sizeof(Selected));
+    return asi_disp_iomfb_mode_select(
+               &ModeContext->Catalog,
+               RefreshHz == ASI_DISP_J414S_REFRESH_HZ,
+               Platform->SurfaceWidth, Platform->SurfaceHeight,
+               &Selected) == ASI_DISP_IOMFB_MODE_OK
+               ? TRUE
+               : FALSE;
+}
+
+NTSTATUS AppleDisplayRtkitPlatformSetRefreshRate(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ BOOLEAN Fixed120Requested)
+{
+    NTSTATUS Status;
+
+    if (Platform == NULL || !Platform->IomfbClientOpen)
+        return STATUS_INVALID_DEVICE_STATE;
+    Status = AppleDisplayIomfbSetNativeMode(Platform, Fixed120Requested);
+    if (NT_SUCCESS(Status)) {
+        Platform->Fixed120Enabled = Fixed120Requested;
+        (VOID)asi_disp_swap_set_frame_period(
+            &Platform->Swap,
+            Fixed120Requested ? ASI_DISP_SWAP_FRAME_NS_120HZ
+                              : ASI_DISP_SWAP_FRAME_NS_60HZ);
+    }
+    return Status;
 }
 
 static NTSTATUS AppleDisplayIomfbClientTeardown(

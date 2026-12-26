@@ -4061,6 +4061,9 @@ static NTSTATUS AgxwCommitVidPn(
         }
     }
     status = AppleDisplayLibraryCommitVidPn(&adapter->Display, Args);
+    if (NT_SUCCESS(status)) {
+        AgxwDisplaySyncActiveRefreshRate(adapter);
+    }
     if (displayPowerTransition) {
         BOOLEAN nowPowered = AppleDisplayLibraryIsPanelPowered(&adapter->Display);
         (VOID)AgxwEndDisplayPowerWakeTransition(
@@ -4146,6 +4149,9 @@ static NTSTATUS AgxwSetTimingsFromVidPn(
         }
     }
     status = AppleDisplayLibrarySetTimingsFromVidPn(&adapter->Display, Args);
+    if (NT_SUCCESS(status)) {
+        AgxwDisplaySyncActiveRefreshRate(adapter);
+    }
     if (displayPowerTransition) {
         BOOLEAN nowPowered = AppleDisplayLibraryIsPanelPowered(&adapter->Display);
         (VOID)AgxwEndDisplayPowerWakeTransition(

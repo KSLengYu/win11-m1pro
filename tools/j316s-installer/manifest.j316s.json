@@ -213,7 +213,7 @@
     "--winsleep"
   ],
   "expected_versions": {
-    "AppleAgxWddm": "0.1.960.20",
+    "AppleAgxWddm": "0.1.960.22",
     "AppleAne": "0.2.10.1",
     "AppleIsp": "0.3.22.1",
     "AppleMcaAudio": "0.4.8.0",

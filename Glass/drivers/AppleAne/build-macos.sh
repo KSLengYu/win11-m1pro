@@ -13,6 +13,7 @@ certs=${CERTS_ROOT:-$wdk/tools/certificates}
 compiler=${CLANG_CL:-/opt/homebrew/opt/llvm/bin/clang-cl}
 linker=${LINKER:-$(command -v lld-link || echo /opt/homebrew/opt/lld/bin/lld-link)}
 readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
+dlltool=${LLVM_DLLTOOL:-/opt/homebrew/opt/llvm/bin/llvm-dlltool}
 out=${OUT_DIR:-$project_dir/build/apple-ane}
 shim=$out/wdk-clang-include
 wdk_include=$wdk/Include/10.0.26100.0
@@ -95,14 +96,18 @@ for needle in ("\\Device\\DxgKrnl", "\\Registry\\Machine\\System\\CurrentControl
 PY
 
 rm -f "$out/AppleAne.sys"
-osslsigncode sign \
-    -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" \
-    -pass "" \
-    -ac "$certs/OEM_Intermediate_Cert_2017.cer" \
-    -h sha256 \
-    -n "Aurora AppleAne MCDM NPU Driver" \
-    -in "$out/AppleAne.unsigned.sys" \
-    -out "$out/AppleAne.sys"
+if [[ "${SKIP_SIGN:-0}" != "1" ]] && [[ -f "$certs/OEM_Test_Cert_2017.pfx" ]] && command -v osslsigncode >/dev/null 2>&1; then
+    osslsigncode sign \
+        -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" \
+        -pass "" \
+        -ac "$certs/OEM_Intermediate_Cert_2017.cer" \
+        -h sha256 \
+        -n "Aurora AppleAne MCDM NPU Driver" \
+        -in "$out/AppleAne.unsigned.sys" \
+        -out "$out/AppleAne.sys"
+else
+    cp "$out/AppleAne.unsigned.sys" "$out/AppleAne.sys"
+fi
 
 sed 's/\$ARCH\$/arm64/g' "$driver/AppleAne.inx" > "$out/AppleAne.inf"
 
@@ -138,7 +143,7 @@ QueryPerformanceCounter
 Sleep
 ExitProcess
 DEF
-/opt/homebrew/opt/llvm/bin/llvm-dlltool -m arm64 -d "$out/kernel32.def" -l "$out/kernel32.lib"
+"$dlltool" -m arm64 -d "$out/kernel32.def" -l "$out/kernel32.lib"
 
 "$linker" /machine:arm64 /subsystem:console /osversion:10.0 /nodefaultlib \
     /entry:mainCRTStartup /timestamp:0 /dynamicbase /nxcompat \

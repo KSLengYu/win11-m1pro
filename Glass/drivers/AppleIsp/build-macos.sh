@@ -108,7 +108,7 @@ done
     "$wdk_lib/bufferoverflowfastfailk.lib"
 
 certs=${CERTS_ROOT:-$wdk/tools/certificates}
-if [[ -f "$certs/OEM_Test_Cert_2017.pfx" ]]; then
+if [[ "${SKIP_SIGN:-0}" != "1" ]] && [[ -f "$certs/OEM_Test_Cert_2017.pfx" ]] && command -v osslsigncode >/dev/null 2>&1; then
     rm -f "$out/AppleIsp.sys"
     osslsigncode sign \
         -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" \

@@ -79,7 +79,7 @@ Provider = %ProviderName%
 ; 0.7.9.0: allow direct F<n>Md=1 writes when firmware boots in SYSTEM mode (3)
 ;   without an Ftst key (observed live on J316s/T6000: F0Md/F1Md=3, flags=0xD0,
 ;   Ftst absent).
-DriverVer = 12/24/2026,0.7.9.0
+DriverVer = 12/26/2026,0.7.9.1
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

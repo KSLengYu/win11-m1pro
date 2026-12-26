@@ -12,7 +12,7 @@
  *                               image base name; no latch, never dwm's latch.
  *                               dwm.exe still requires AgxwFirstDrawUmd.
  *   AgxwFirstDrawAllowList      REG_SZ semicolon-separated ASCII image base
- *                               names (e.g. "WUDFHost.exe;obs64.exe"); no
+ *                               names (e.g. "obs64.exe"); no
  *                               latch, never dwm.exe.
  *
  * All admissions then run one shared tail, tritonFdEnvApply(): the process

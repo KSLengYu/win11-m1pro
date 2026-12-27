@@ -5520,11 +5520,12 @@ static NTSTATUS AppleDisplayValidatePathForSource(
                 Path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNINITIALIZED ||
                 (AllowUnpinned && Path->ContentTransformation.Scaling ==
                                       D3DKMDT_VPPS_UNPINNED);
-    /* Identity only, matching the RotationSupport the cofunctional
-     * enumeration advertises.  Accepting Rotate90/270 here while never
-     * publishing a transposed source mode told DMM rotated VidPNs were
-     * supported when no mode set could ever realize them. */
+    /* DWM pre-rotates content for internal target (Offset0). Accept all
+     * four cardinal rotations; external target keeps its own validator. */
     RotationOk = Path->ContentTransformation.Rotation == D3DKMDT_VPPR_IDENTITY ||
+                 Path->ContentTransformation.Rotation == D3DKMDT_VPPR_ROTATE90 ||
+                 Path->ContentTransformation.Rotation == D3DKMDT_VPPR_ROTATE180 ||
+                 Path->ContentTransformation.Rotation == D3DKMDT_VPPR_ROTATE270 ||
                  Path->ContentTransformation.Rotation == D3DKMDT_VPPR_NOTSPECIFIED ||
                  Path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNINITIALIZED ||
                  (AllowUnpinned && Path->ContentTransformation.Rotation ==
@@ -5607,6 +5608,14 @@ static NTSTATUS AppleDisplayPinnedModesMatch(
             AppleDisplaySourceModeMatchesForScaling(
                 Device, SourceMode, PathScaling) ? 1u : 2u,
             FALSE);
+        if (SourceMode->Type == D3DKMDT_RMT_GRAPHICS) {
+            AppleDisplayWriteDiagValue(
+                Device, L"AgxDiagDesiredSrcW",
+                (ULONG)SourceMode->Format.Graphics.PrimSurfSize.cx, FALSE);
+            AppleDisplayWriteDiagValue(
+                Device, L"AgxDiagDesiredSrcH",
+                (ULONG)SourceMode->Format.Graphics.PrimSurfSize.cy, FALSE);
+        }
     }
     if (NT_SUCCESS(Status) && SourceMode != NULL &&
         !AppleDisplaySourceModeMatchesForScaling(
@@ -5997,6 +6006,9 @@ static NTSTATUS AppleDisplayRecommendFunctionalVidPn(
      * contract.  This initializes a newly created non-live path; it is not the
      * forbidden live-path pfnUpdatePathSupportInfo mutation. */
     Path->ContentTransformation.RotationSupport.Identity = 1;
+    Path->ContentTransformation.RotationSupport.Rotate90 = 1;
+    Path->ContentTransformation.RotationSupport.Rotate180 = 1;
+    Path->ContentTransformation.RotationSupport.Rotate270 = 1;
     Path->ContentTransformation.RotationSupport.Offset0 = 1;
     Path->VidPnTargetColorBasis = D3DKMDT_CB_SCRGB;
     Path->VidPnTargetColorCoeffDynamicRanges.FirstChannel = 8;
@@ -7097,6 +7109,9 @@ TargetModeSetDone:
                     &ModifiedPath.ContentTransformation.RotationSupport,
                     sizeof(ModifiedPath.ContentTransformation.RotationSupport));
                 ModifiedPath.ContentTransformation.RotationSupport.Identity = 1;
+                ModifiedPath.ContentTransformation.RotationSupport.Rotate90 = 1;
+                ModifiedPath.ContentTransformation.RotationSupport.Rotate180 = 1;
+                ModifiedPath.ContentTransformation.RotationSupport.Rotate270 = 1;
                 ModifiedPath.ContentTransformation.RotationSupport.Offset0 = 1;
                 Diagnostics->LastRotationSupportAfter =
                     AppleDisplayRotationSupportMask(
@@ -7107,15 +7122,18 @@ TargetModeSetDone:
                 }
             }
             /* Publish only an actual support change. When PathEverLive is TRUE,
-             * never mutate RotationSupport (guarding DMM's live Offset0 rule),
-             * while still updating realizable ScalingSupport on unpinned
-             * candidate VidPNs so Display Settings and fullscreen apps can
-             * select scaled modes. */
-            if ((!Device->PathEverLive &&
-                 (ScalingSupportChanged || RotationSupportChanged)) ||
-                (ScaledEnabled && ScalingSupportChanged &&
-                 !RotationSupportChanged &&
-                 ModifiedPath.ContentTransformation.RotationSupport.Offset0 != 0)) {
+             * dxgkrnl's live-path SetRotationSupport guard only faults when
+             * Offset0 is cleared (or non-Offset0 bits are set). Publishing the
+             * widened 0x1F (Identity|Rotate90|Rotate180|Rotate270|Offset0) and
+             * realizable ScalingSupport on unpinned candidate VidPNs keeps
+             * Offset0 set and bits 5..7 clear, so post-boot Display Settings
+             * and SetDisplayConfig can select rotated and scaled modes. */
+            if ((ScalingSupportChanged || RotationSupportChanged) &&
+                (!Device->PathEverLive ||
+                 (ModifiedPath.ContentTransformation.RotationSupport.Offset0 != 0 &&
+                  ModifiedPath.ContentTransformation.RotationSupport.Offset90 == 0 &&
+                  ModifiedPath.ContentTransformation.RotationSupport.Offset180 == 0 &&
+                  ModifiedPath.ContentTransformation.RotationSupport.Offset270 == 0))) {
                 *FailStep = APPLE_DISPLAY_ENUM_STEP_PATH_UPDATE;
                 Diagnostics->PathUpdates++;
                 Status = TopologyInterface->pfnUpdatePathSupportInfo(
@@ -7492,6 +7510,20 @@ ReleaseSourceModeSet:
             }
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        if (NT_SUCCESS(Status)) {
+            AppleDisplayWriteDiagValue(
+                Device, L"AgxDiagLastRotation", (ULONG)Rotation, FALSE);
+            AppleDisplayWriteDiagValue(
+                Device, L"AgxDiagLastRotSrcW", (ULONG)CommittedSrcW, FALSE);
+            AppleDisplayWriteDiagValue(
+                Device, L"AgxDiagLastRotSrcH", (ULONG)CommittedSrcH, FALSE);
+        }
+        if (NT_SUCCESS(Status) && Rotation != D3DKMDT_VPPR_IDENTITY) {
+            DXGKARG_SETPOINTERPOSITION HidePos;
+            RtlZeroMemory(&HidePos, sizeof(HidePos));
+            HidePos.VidPnSourceId = APPLE_DISPLAY_VIDPN_SOURCE_ID;
+            (VOID)AppleDisplaySetPointerPosition(hAdapter, &HidePos);
+        }
         if (NT_SUCCESS(Status) && RateChanged) {
             AppleDisplayWriteDiagValue(
                 Device, L"AgxDiagRefreshHz", NewRefreshHz, FALSE);
@@ -7590,6 +7622,18 @@ static NTSTATUS AppleDisplayUpdateActiveVidPnPresentPathInner(
     AppleDisplayRtkitPlatformSetActiveScaling((uint8_t)UpdatedScaling);
     Device->FullscreenPresentPending = TRUE;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    AppleDisplayWriteDiagValue(
+        Device, L"AgxDiagLastRotation",
+        (ULONG)InterlockedCompareExchange(&Device->CurrentRotation, 0, 0),
+        FALSE);
+    if (Path->ContentTransformation.Rotation != D3DKMDT_VPPR_IDENTITY &&
+        Path->ContentTransformation.Rotation != D3DKMDT_VPPR_NOTSPECIFIED &&
+        Path->ContentTransformation.Rotation != D3DKMDT_VPPR_UNINITIALIZED) {
+        DXGKARG_SETPOINTERPOSITION HidePos;
+        RtlZeroMemory(&HidePos, sizeof(HidePos));
+        HidePos.VidPnSourceId = APPLE_DISPLAY_VIDPN_SOURCE_ID;
+        (VOID)AppleDisplaySetPointerPosition(hAdapter, &HidePos);
+    }
 #if APPLE_DISPLAY_DIRECT_SESSION
     if (AppleDisplayDirectOwnerActive()) {
         AppleDisplayDirectOwnerSetActiveSourceMode(

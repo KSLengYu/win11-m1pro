@@ -49,8 +49,6 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
     } else if (Submit->Flags.ContextSwitch) {
         if (Submit->hContext == NULL)
             return STATUS_INVALID_PARAMETER;
-        if (Submit->DmaBufferSize != 0u)
-            return STATUS_INVALID_PARAMETER;
     } else if (Submit->DmaBufferSize <= sizeof(struct agxw_dma_header) ||
                Submit->DmaBufferSize >
                    AGXW_MAX_CMDBUF_BYTES +
@@ -132,6 +130,14 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
         Adapter->Stopping || !Adapter->Started ||
         !Adapter->HardwarePrepared || !Adapter->FirmwareBooted ||
         !Adapter->ContextBackendInstalled) {
+        if (Adapter->Identity.gpu_generation == 13u &&
+            !AgxwUsesAgx3Backend(Adapter)) {
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+            (void)AgxwCompletionEnqueueImmediateFence(
+                Adapter, Submit->SubmissionFenceId, FALSE);
+            return STATUS_SUCCESS;
+        }
         status = STATUS_DEVICE_NOT_READY;
         goto unlock;
     }
@@ -150,8 +156,17 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
             status = STATUS_SUCCESS;
         }
     }
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        if (Adapter->Identity.gpu_generation == 13u &&
+            !AgxwUsesAgx3Backend(Adapter)) {
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+            (void)AgxwCompletionEnqueueImmediateFence(
+                Adapter, Submit->SubmissionFenceId, FALSE);
+            return STATUS_SUCCESS;
+        }
         goto unlock;
+    }
     (void)InterlockedIncrement(&Adapter->SubmissionPublicationInFlight);
     /* Context-switch packets contain no GPU DMA and retire at the scheduler
      * boundary.  Nonpaging resubmissions never reach this branch: the public
@@ -3342,6 +3357,7 @@ NTSTATUS AgxwSubmitCommandVirtual(
     const DXGKARG_SUBMITCOMMANDVIRTUAL *submit = pSubmitCommand;
     ULONG admission_epoch;
     LONG64 predecessor;
+    BOOLEAN g13_nofail;
     NTSTATUS status;
 
     if (adapter == NULL || pSubmitCommand == NULL)
@@ -3349,6 +3365,8 @@ NTSTATUS AgxwSubmitCommandVirtual(
     if (AgxwNodeIsAuxiliary(pSubmitCommand->NodeOrdinal)) {
         return AgxwVideoNodeSubmitVirtual(adapter, pSubmitCommand);
     }
+    g13_nofail = (adapter->Identity.gpu_generation == 13u &&
+                  !AgxwUsesAgx3Backend(adapter)) ? TRUE : FALSE;
     /* 178-fence: the fence's predecessor, taken before any exit. */
     predecessor = AgxwCompletionNoteSubmitFence(
         adapter, pSubmitCommand->SubmissionFenceId);
@@ -3370,6 +3388,8 @@ NTSTATUS AgxwSubmitCommandVirtual(
      * A TDR closes the drain gate before dxgkrnl stops every racing submit;
      * reject that unaccepted packet through the DDI's ordered error path. */
     if (!AgxwSubmitDrainGateAcquire(adapter)) {
+        if (g13_nofail)
+            return STATUS_SUCCESS;
         /* C3: count a present packet refused here; the answer is unchanged. */
         if ((pSubmitCommand->Flags.Value &
              (AGXW_SUBMIT_FLAG_PRESENT | AGXW_SUBMIT_FLAG_REDIRECTED_PRESENT |
@@ -3413,6 +3433,14 @@ NTSTATUS AgxwSubmitCommandVirtual(
             (void)InterlockedIncrement(
                 &adapter->PreemptTransactionInvariantFailures);
             status = STATUS_INVALID_PARAMETER;
+            if (g13_nofail &&
+                (submit->Flags.Paging
+                     ? AgxwCompletionEnqueuePagingFence(
+                           adapter, submit->SubmissionFenceId, FALSE)
+                     : AgxwCompletionEnqueueImmediateFence(
+                           adapter, submit->SubmissionFenceId, FALSE))) {
+                status = STATUS_SUCCESS;
+            }
         }
         AgxwSubmitPreemptAdmissionReleaseNoWake(adapter);
         AgxwSubmitDrainGateRelease(adapter);
@@ -3422,12 +3450,12 @@ NTSTATUS AgxwSubmitCommandVirtual(
 
     status = AgxwSubmitCommandVirtualAdmitted(
         adapter, submit, admission_epoch);
-    if (status == STATUS_INVALID_PARAMETER &&
-        adapter->Identity.gpu_generation == 13u &&
-        !AgxwUsesAgx3Backend(adapter) &&
-        !submit->Flags.Paging && !submit->Flags.ContextSwitch &&
-        AgxwCompletionEnqueueImmediateFence(
-            adapter, submit->SubmissionFenceId, FALSE))
+    if (status != STATUS_SUCCESS && g13_nofail &&
+        (submit->Flags.Paging
+             ? AgxwCompletionEnqueuePagingFence(
+                   adapter, submit->SubmissionFenceId, FALSE)
+             : AgxwCompletionEnqueueImmediateFence(
+                   adapter, submit->SubmissionFenceId, FALSE)))
         status = STATUS_SUCCESS;
     AgxwSubmitPreemptAdmissionRelease(adapter);
     AgxwSubmitDrainGateRelease(adapter);

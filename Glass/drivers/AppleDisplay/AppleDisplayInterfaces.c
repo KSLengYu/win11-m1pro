@@ -1749,6 +1749,11 @@ NTSTATUS AppleDisplaySetPointerPosition(
 #endif
         return STATUS_INVALID_PARAMETER;
     }
+    if (InterlockedCompareExchange(&Device->CurrentRotation, 0, 0) !=
+            (LONG)D3DKMDT_VPPR_IDENTITY &&
+        pSetPointerPosition->Flags.Visible != 0u) {
+        return STATUS_UNSUCCESSFUL;
+    }
 #if !APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     return pSetPointerPosition->Flags.Visible ? STATUS_UNSUCCESSFUL
                                               : STATUS_SUCCESS;
@@ -2074,6 +2079,10 @@ NTSTATUS AppleDisplaySetPointerShape(
         }
 #endif
         return STATUS_INVALID_PARAMETER;
+    }
+    if (InterlockedCompareExchange(&Device->CurrentRotation, 0, 0) !=
+        (LONG)D3DKMDT_VPPR_IDENTITY) {
+        return STATUS_NOT_SUPPORTED;
     }
 #if !APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
     return STATUS_NOT_IMPLEMENTED;

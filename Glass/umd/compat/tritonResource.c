@@ -699,6 +699,22 @@ tritonIsDirectScanoutCandidate(const D3D11DDIARG_CREATERESOURCE *args,
     if (args == NULL || args->pPrimaryDesc == NULL)
         return FALSE;
     primary = args->pPrimaryDesc;
+    BOOL rot_90_270 =
+        primary->ModeDesc.Rotation == DXGI_DDI_MODE_ROTATION_ROTATE90 ||
+        primary->ModeDesc.Rotation == DXGI_DDI_MODE_ROTATION_ROTATE270;
+    /* DXGI_DDI_PRIMARY_NONPREROTATED (dxgiddi.h) means the application (DWM)
+     * rotates its own viewport/projection so the primary stays raw IDENTITY
+     * linear scanout even for non-IDENTITY display modes. */
+    BOOL rot_ok =
+        primary->ModeDesc.Rotation == DXGI_DDI_MODE_ROTATION_UNSPECIFIED ||
+        primary->ModeDesc.Rotation == DXGI_DDI_MODE_ROTATION_IDENTITY ||
+        ((primary->Flags & DXGI_DDI_PRIMARY_NONPREROTATED) != 0u &&
+         (rot_90_270 ||
+          primary->ModeDesc.Rotation == DXGI_DDI_MODE_ROTATION_ROTATE180));
+    BOOL dims_ok =
+        (width == primary->ModeDesc.Width && height == primary->ModeDesc.Height) ||
+        (rot_90_270 &&
+         width == primary->ModeDesc.Height && height == primary->ModeDesc.Width);
     if (
         (args->BindFlags & (D3D10_DDI_BIND_PRESENT |
                             D3D10_DDI_BIND_RENDER_TARGET)) !=
@@ -708,14 +724,12 @@ tritonIsDirectScanoutCandidate(const D3D11DDIARG_CREATERESOURCE *args,
         args->ArraySize != 1u || args->SampleDesc.Count != 1u ||
         args->SampleDesc.Quality != 0u || usage != D3D11_USAGE_DEFAULT ||
         width == 0u || height == 0u ||
-        width != primary->ModeDesc.Width ||
-        height != primary->ModeDesc.Height ||
+        !dims_ok ||
         args->Format != primary->ModeDesc.Format ||
         primary->VidPnSourceId == D3DDDI_ID_UNINITIALIZED ||
         (primary->Flags & ~(DXGI_DDI_PRIMARY_OPTIONAL |
                             DXGI_DDI_PRIMARY_NONPREROTATED)) != 0u ||
-        (primary->ModeDesc.Rotation != DXGI_DDI_MODE_ROTATION_UNSPECIFIED &&
-         primary->ModeDesc.Rotation != DXGI_DDI_MODE_ROTATION_IDENTITY) ||
+        !rot_ok ||
         primary->ModeDesc.Scaling > DXGI_DDI_MODE_SCALING_CENTERED ||
         primary->ModeDesc.ScanlineOrdering >
             DXGI_DDI_MODE_SCANLINE_ORDER_PROGRESSIVE)
@@ -1943,10 +1957,18 @@ tritonCreateResourceNow(D3D10DDI_HDEVICE hDevice,
             pD, pArgs, hRTResource, r, usage, cpu, bind, misc);
         if (pArgs->pPrimaryDesc != NULL)
             tritonFdLog("primary create: %ux%u fmt=%u bind=0x%x misc=0x%x "
+                        "pFlags=0x%x mode=%ux%u mFmt=%u rot=%u scal=%u "
                         "hr=0x%08lx allocation=%u direct=%u",
                         (unsigned)r->Width, (unsigned)r->Height,
                         (unsigned)pArgs->Format, (unsigned)pArgs->BindFlags,
-                        (unsigned)pArgs->MiscFlags, (unsigned long)hr,
+                        (unsigned)pArgs->MiscFlags,
+                        (unsigned)pArgs->pPrimaryDesc->Flags,
+                        (unsigned)pArgs->pPrimaryDesc->ModeDesc.Width,
+                        (unsigned)pArgs->pPrimaryDesc->ModeDesc.Height,
+                        (unsigned)pArgs->pPrimaryDesc->ModeDesc.Format,
+                        (unsigned)pArgs->pPrimaryDesc->ModeDesc.Rotation,
+                        (unsigned)pArgs->pPrimaryDesc->ModeDesc.Scaling,
+                        (unsigned long)hr,
                         (unsigned)r->hKMAllocation,
                         r->IsLinearScanout ? 1u : 0u);
         if (hr == E_NOTIMPL) {

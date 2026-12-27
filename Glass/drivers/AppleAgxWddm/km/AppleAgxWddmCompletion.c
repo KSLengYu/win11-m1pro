@@ -6255,8 +6255,10 @@ NTSTATUS AgxwVideoNodeSubmitVirtual(
         return STATUS_INVALID_PARAMETER;
     if (Submit->EngineOrdinal != 0u)
         return STATUS_INVALID_PARAMETER;
+    BOOLEAN g13_nofail = (Adapter->Identity.gpu_generation == 13u &&
+                          !AgxwUsesAgx3Backend(Adapter)) ? TRUE : FALSE;
     if (!AgxwSubmitDrainGateAcquire(Adapter))
-        return STATUS_INVALID_PARAMETER;
+        return g13_nofail ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 
     schedulerControl =
         (Submit->Flags.Paging || Submit->Flags.ContextSwitch) ? TRUE : FALSE;
@@ -6272,7 +6274,7 @@ NTSTATUS AgxwVideoNodeSubmitVirtual(
         Submit->hContext, schedulerControl,
         Submit->pDmaBufferPrivateData, privateSize);
     AgxwSubmitDrainGateRelease(Adapter);
-    return ok ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    return (ok || g13_nofail) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
 _Use_decl_annotations_

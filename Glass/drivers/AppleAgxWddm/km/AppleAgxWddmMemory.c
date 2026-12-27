@@ -7995,6 +7995,8 @@ static NTSTATUS AgxwDescribeAllocationImpl(
     UINT height;
     UINT refresh_hz;
     D3DDDIFORMAT format;
+    BOOLEAN is_primary;
+    BOOLEAN is_ext = FALSE;
 
     if (adapter == NULL || pDescribeAllocation == NULL ||
         pDescribeAllocation->hAllocation == NULL ||
@@ -8012,6 +8014,7 @@ static NTSTATUS AgxwDescribeAllocationImpl(
     width = allocation->Width;
     height = allocation->Height;
     format = allocation->Format;
+    is_primary = allocation->Plan.primary ? TRUE : FALSE;
     refresh_hz = adapter->Display.ActiveRefreshHz;
     AgxwMemoryUnlock(adapter);
 
@@ -8049,6 +8052,7 @@ static NTSTATUS AgxwDescribeAllocationImpl(
         if (eConn && eComm && width == ew && height == eh &&
             (width != adapter->Display.FrameBuffer.width ||
              height != adapter->Display.FrameBuffer.height)) {
+            is_ext = TRUE;
             AppleDisplayLibraryGetExtVSyncFrequency(
                 &adapter->Display,
                 &pDescribeAllocation->RefreshRate.Numerator,
@@ -8058,6 +8062,24 @@ static NTSTATUS AgxwDescribeAllocationImpl(
 #endif
     pDescribeAllocation->PrivateDriverFormatAttribute = 0u;
     pDescribeAllocation->Rotation = D3DDDI_ROTATION_IDENTITY;
+    if (is_primary && !is_ext) {
+        LONG cur_rot = InterlockedCompareExchange(
+            &adapter->Display.CurrentRotation, 0, 0);
+        switch ((D3DKMDT_VIDPN_PRESENT_PATH_ROTATION)cur_rot) {
+        case D3DKMDT_VPPR_ROTATE90:
+            pDescribeAllocation->Rotation = D3DDDI_ROTATION_90;
+            break;
+        case D3DKMDT_VPPR_ROTATE180:
+            pDescribeAllocation->Rotation = D3DDDI_ROTATION_180;
+            break;
+        case D3DKMDT_VPPR_ROTATE270:
+            pDescribeAllocation->Rotation = D3DDDI_ROTATION_270;
+            break;
+        default:
+            pDescribeAllocation->Rotation = D3DDDI_ROTATION_IDENTITY;
+            break;
+        }
+    }
     return STATUS_SUCCESS;
 }
 

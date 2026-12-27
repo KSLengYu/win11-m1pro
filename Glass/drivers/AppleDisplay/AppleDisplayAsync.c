@@ -1540,6 +1540,8 @@ static VOID AppleDisplayRingWorker(_In_ PVOID Context)
 {
     PAPPLE_DISPLAY_DEVICE Device = (PAPPLE_DISPLAY_DEVICE)Context;
     BOOLEAN NeedRecovery = FALSE;
+    BOOLEAN PublishBrightness = FALSE;
+    struct apple_display_runtime_telemetry_v1 BrightnessSnapshot;
     int FailedCoreStatus = ASI_DCP_DCPEP_RUNTIME_OK;
     ULONG FailReason = 0u;
     uint32_t budget;
@@ -1600,6 +1602,16 @@ static VOID AppleDisplayRingWorker(_In_ PVOID Context)
                 FailReason = APPLE_DISPLAY_RUNTIME_FAIL_PRESENTS_CLOSED;
                 NeedRecovery = TRUE;
             }
+            if (!NeedRecovery &&
+                Device->BrightnessUpdatePending &&
+                !Device->DcpPlatform.Rtkit.BrightnessUpdatePending) {
+                AppleDisplayBrightnessRecordAcceptedLocked(Device);
+                Device->RuntimeTelemetry.sampled |=
+                    APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS;
+                AppleDisplayRuntimeTelemetrySnapshotLocked(
+                    Device, &BrightnessSnapshot);
+                PublishBrightness = TRUE;
+            }
             if (!NeedRecovery) {
                 AppleDisplayArmDcpepWatchdogLocked(Device, budget == 64u);
                 if (budget == 64u &&
@@ -1615,6 +1627,10 @@ static VOID AppleDisplayRingWorker(_In_ PVOID Context)
         }
     }
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    if (PublishBrightness) {
+        AppleDisplayPublishRuntimeTelemetry(
+            Device, &BrightnessSnapshot, FALSE);
+    }
     if (NeedRecovery)
         AppleDisplayRecoverRuntimeEpoch(Device, FailedCoreStatus, FailReason);
     AppleDisplayDrainPresentCallbacks(Device);

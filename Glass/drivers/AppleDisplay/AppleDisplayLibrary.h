@@ -128,6 +128,8 @@ NTSTATUS AppleDisplayLibraryExtSetBlank(
 NTSTATUS AppleDisplayLibrarySetTimingsFromVidPn(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _Inout_ DXGKARG_SETTIMINGSFROMVIDPN *Args);
+#endif
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_HPD
 NTSTATUS AppleDisplayLibraryDisplayDetectControl(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _In_ const DXGKARG_DISPLAYDETECTCONTROL *Args);

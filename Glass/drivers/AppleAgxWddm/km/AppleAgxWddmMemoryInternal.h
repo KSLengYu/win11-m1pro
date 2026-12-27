@@ -522,6 +522,8 @@ PAGXW_ALLOCATION_FALLBACK_RECORD AgxwMemoryFallbackAtLocked(
     AGXW_ALLOCATION *Allocation, SIZE_T PageIndex);
 ULONG AgxwMemoryShadowLookupBucket(
     const AGXW_ADAPTER *Adapter, uint64_t PhysicalAddress);
+BOOLEAN AgxwPrimaryDisplayReadyLocked(PAGXW_ADAPTER Adapter,
+                                     PAGXW_ALLOCATION Allocation);
 NTSTATUS AgxwMemoryDirectBackingReadyLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation);
 VOID AgxwStandardSnapshotCopyRange(

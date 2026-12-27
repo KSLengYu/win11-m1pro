@@ -1661,7 +1661,7 @@ static VOID AppleDisplayChildConnectTimerDpc(
         return;
     }
 
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_HPD
     /* Under WDDM 2.2+ connector changes flow through DxgkCbIndicateConnectorChange;
      * do not mix deprecated DxgkCbIndicateChildStatus on Target 0. */
     (VOID)ChildStatus;
@@ -3344,7 +3344,7 @@ static NTSTATUS AppleDisplayExtAddOneSourceMode(
     Mode->Format.Graphics.PrimSurfSize.cx = (LONG)W;
     Mode->Format.Graphics.PrimSurfSize.cy = (LONG)H;
     Mode->Format.Graphics.VisibleRegionSize = Mode->Format.Graphics.PrimSurfSize;
-    Mode->Format.Graphics.Stride = W * 4u;
+    Mode->Format.Graphics.Stride = W * ((Fmt == D3DDDIFMT_A16B16G16R16F) ? 8u : 4u);
     Mode->Format.Graphics.PixelFormat = Fmt;
     Mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
     Mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
@@ -3410,7 +3410,10 @@ static NTSTATUS AppleDisplayExtAddSourceModes(
             St = AppleDisplayExtAddOneSourceMode(ModeSetInterface, hModeSet, Unique[i].W, Unique[i].H, D3DDDIFMT_X8R8G8B8);
         }
         if (NT_SUCCESS(St) && HdrSupported) {
-            St = AppleDisplayExtAddOneSourceMode(ModeSetInterface, hModeSet, Unique[i].W, Unique[i].H, D3DDDIFMT_A2R10G10B10);
+            St = AppleDisplayExtAddOneSourceMode(ModeSetInterface, hModeSet, Unique[i].W, Unique[i].H, D3DDDIFMT_A2B10G10R10);
+            if (NT_SUCCESS(St)) {
+                (VOID)AppleDisplayExtAddOneSourceMode(ModeSetInterface, hModeSet, Unique[i].W, Unique[i].H, D3DDDIFMT_A2R10G10B10);
+            }
         }
         if (NT_SUCCESS(St)) {
             (VOID)AppleDisplayExtAddOneSourceMode(ModeSetInterface, hModeSet, Unique[i].W, Unique[i].H, D3DDDIFMT_A8B8G8R8);
@@ -3562,15 +3565,20 @@ static BOOLEAN AppleDisplayExtSourceModeMatches(
     if (W == 0u || H == 0u ||
         Mode->Format.Graphics.VisibleRegionSize.cx != W ||
         Mode->Format.Graphics.VisibleRegionSize.cy != H ||
-        (Mode->Format.Graphics.Stride != 0u && Mode->Format.Graphics.Stride < W * 4u)) {
+        (Mode->Format.Graphics.Stride != 0u &&
+         Mode->Format.Graphics.Stride <
+             W * ((Fmt == D3DDDIFMT_A16B16G16R16F) ? 8u : 4u))) {
         return FALSE;
     }
     if (Fmt != D3DDDIFMT_A8R8G8B8 && Fmt != D3DDDIFMT_X8R8G8B8 &&
-        Fmt != D3DDDIFMT_A8B8G8R8 && Fmt != D3DDDIFMT_A2R10G10B10) {
+        Fmt != D3DDDIFMT_A8B8G8R8 && Fmt != D3DDDIFMT_A2R10G10B10 &&
+        Fmt != D3DDDIFMT_A2B10G10R10 && Fmt != D3DDDIFMT_A16B16G16R16F) {
         return FALSE;
     }
     ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
-    if (Fmt == D3DDDIFMT_A2R10G10B10 && !AppleDisplayExtGet(Device)->HdrSupported) {
+    if ((Fmt == D3DDDIFMT_A2R10G10B10 || Fmt == D3DDDIFMT_A2B10G10R10 ||
+         Fmt == D3DDDIFMT_A16B16G16R16F) &&
+        !AppleDisplayExtGet(Device)->HdrSupported) {
         ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
         return FALSE;
     }
@@ -3889,9 +3897,14 @@ static NTSTATUS AppleDisplayExtHandleCommit(
             ExtHdrSup = AppleDisplayExtGet(Device)->HdrSupported;
             ExReleaseFastMutex(&AppleDisplayExtGet(Device)->Lock);
             if (HasWireHdrOverride) {
-                WantHdr = (WireWantHdr || Fmt == D3DDDIFMT_A2R10G10B10) && ExtHdrSup;
+                WantHdr = (WireWantHdr ||
+                           Fmt == D3DDDIFMT_A2R10G10B10 ||
+                           Fmt == D3DDDIFMT_A2B10G10R10 ||
+                           Fmt == D3DDDIFMT_A16B16G16R16F) && ExtHdrSup;
             } else {
-                WantHdr = (Fmt == D3DDDIFMT_A2R10G10B10) && ExtHdrSup;
+                WantHdr = (Fmt == D3DDDIFMT_A2R10G10B10 ||
+                           Fmt == D3DDDIFMT_A2B10G10R10 ||
+                           Fmt == D3DDDIFMT_A16B16G16R16F) && ExtHdrSup;
             }
         }
         (VOID)SrcIf->pfnReleaseModeInfo(hSrc, PinnedSrc);
@@ -3952,11 +3965,38 @@ static NTSTATUS AppleDisplayExtHandleCommit(
 }
 
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
+#ifndef __cplusplus
+/* d3dkmddi.h gates these enumerators behind __cplusplus. Match its values verbatim. */
+#ifndef LinkConfigurationSucceeded
+#define ADISP_CONN_STATUS_LINK_SUCCEEDED 14u
+#else
+#define ADISP_CONN_STATUS_LINK_SUCCEEDED LinkConfigurationSucceeded
+#endif
+#ifndef DXGK_GLITCH_CAUSE_NONE
+#define ADISP_GLITCH_CAUSE_NONE      255u
+#define ADISP_GLITCH_EFFECT_SEAMLESS 255u
+#define ADISP_GLITCH_DURATION_NONE   255u
+#else
+#define ADISP_GLITCH_CAUSE_NONE      DXGK_GLITCH_CAUSE_NONE
+#define ADISP_GLITCH_EFFECT_SEAMLESS DXGK_GLITCH_EFFECT_SEAMLESS
+#define ADISP_GLITCH_DURATION_NONE   DXGK_GLITCH_DURATION_NONE
+#endif
+#else
+#define ADISP_CONN_STATUS_LINK_SUCCEEDED LinkConfigurationSucceeded
+#define ADISP_GLITCH_CAUSE_NONE      DXGK_GLITCH_CAUSE_NONE
+#define ADISP_GLITCH_EFFECT_SEAMLESS DXGK_GLITCH_EFFECT_SEAMLESS
+#define ADISP_GLITCH_DURATION_NONE   DXGK_GLITCH_DURATION_NONE
+#endif
+
+static volatile LONG g_AppleDisplayW27SetTimingsCalls = 0;
+static volatile LONG64 g_AppleDisplayW27LinkSeq = 0;
+#endif
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_HPD
 #ifndef STATUS_ALREADY_COMPLETE
 #define STATUS_ALREADY_COMPLETE ((NTSTATUS)0x000000FFL)
 #endif
 #ifndef __cplusplus
-/* d3dkmddi.h gates these enumerators behind __cplusplus. Match its values verbatim. */
 #ifndef ConnectionStatusUninitialized
 #define ADISP_CONN_STATUS_UNINITIALIZED 0u
 #define ADISP_CONN_STATUS_DISCONNECTED  8u
@@ -3977,15 +4017,6 @@ static NTSTATUS AppleDisplayExtHandleCommit(
 #define ADISP_DDCT_ENABLEHPD  DXGK_DDCT_ENABLEHPD
 #define ADISP_DDCT_DISABLEHPD DXGK_DDCT_DISABLEHPD
 #endif
-#ifndef DXGK_GLITCH_CAUSE_NONE
-#define ADISP_GLITCH_CAUSE_NONE      255u
-#define ADISP_GLITCH_EFFECT_SEAMLESS 255u
-#define ADISP_GLITCH_DURATION_NONE   255u
-#else
-#define ADISP_GLITCH_CAUSE_NONE      DXGK_GLITCH_CAUSE_NONE
-#define ADISP_GLITCH_EFFECT_SEAMLESS DXGK_GLITCH_EFFECT_SEAMLESS
-#define ADISP_GLITCH_DURATION_NONE   DXGK_GLITCH_DURATION_NONE
-#endif
 #else
 #define ADISP_CONN_STATUS_UNINITIALIZED ConnectionStatusUninitialized
 #define ADISP_CONN_STATUS_DISCONNECTED  MonitorStatusDisconnected
@@ -3994,14 +4025,10 @@ static NTSTATUS AppleDisplayExtHandleCommit(
 #define ADISP_DDCT_POLLALL    DXGK_DDCT_POLLALL
 #define ADISP_DDCT_ENABLEHPD  DXGK_DDCT_ENABLEHPD
 #define ADISP_DDCT_DISABLEHPD DXGK_DDCT_DISABLEHPD
-#define ADISP_GLITCH_CAUSE_NONE      DXGK_GLITCH_CAUSE_NONE
-#define ADISP_GLITCH_EFFECT_SEAMLESS DXGK_GLITCH_EFFECT_SEAMLESS
-#define ADISP_GLITCH_DURATION_NONE   DXGK_GLITCH_DURATION_NONE
 #endif
 
 static volatile LONG g_AppleDisplayW27DetectCalls = 0;
 static volatile LONG g_AppleDisplayW27QueryConnCalls = 0;
-static volatile LONG g_AppleDisplayW27SetTimingsCalls = 0;
 
 static VOID AppleDisplayEnqueueConnChange(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
@@ -4051,7 +4078,7 @@ static VOID AppleDisplayExtIndicateChildStatus(_In_ PAPPLE_DISPLAY_DEVICE Device
     if (Device == NULL) {
         return;
     }
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_HPD
     if (Device->DxgkInterface.Size >=
             RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DxgkCbIndicateConnectorChange) &&
         Device->DxgkInterface.DxgkCbIndicateConnectorChange != NULL &&
@@ -4290,7 +4317,7 @@ static VOID AppleDisplayExtInitStorage(_Inout_ PAPPLE_DISPLAY_DEVICE Device)
         ExInitializeFastMutex(&g_AppleDisplayExtState.Lock);
         ExInitializeRundownProtection(&g_AppleDisplayExtState.HotplugRundown);
         InterlockedExchange(&g_AppleDisplayExtState.HotplugRundownDone, 0);
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_HPD
         ExInitializeFastMutex(&g_AppleDisplayExtState.ConnChangeLock);
         g_AppleDisplayExtState.NextConnChangeId = 0ull;
         g_AppleDisplayExtState.HpdEnabled = TRUE;
@@ -8903,7 +8930,7 @@ NTSTATUS AppleDisplayLibraryExtSetBlank(
     return St;
 }
 
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_HPD
 NTSTATUS AppleDisplayLibraryDisplayDetectControl(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _In_ const DXGKARG_DISPLAYDETECTCONTROL *Args)
@@ -9047,7 +9074,9 @@ NTSTATUS AppleDisplayLibraryQueryConnectionChange(
     }
     return STATUS_ALREADY_COMPLETE;
 }
+#endif /* APPLE_DISPLAY_USE_WDDM22_HPD */
 
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
 NTSTATUS AppleDisplayLibrarySetTimingsFromVidPn(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _Inout_ DXGKARG_SETTIMINGSFROMVIDPN *Args)
@@ -9055,17 +9084,14 @@ NTSTATUS AppleDisplayLibrarySetTimingsFromVidPn(
     DXGKARG_COMMITVIDPN CommitArgs;
     BOOLEAN HasWireHdrOverride = FALSE;
     BOOLEAN WireWantHdr = FALSE;
-    BOOLEAN ExtActive = TRUE;
-    BOOLEAN HasExtInfo = FALSE;
-    BOOLEAN HasIntInfo = FALSE;
-    BOOLEAN IntActive = TRUE;
+    ULONG IntInputFlags = 0u;
+    ULONG ExtInputFlags = 0u;
     ULONG Tgt0WireFmt = 0u;
     ULONG Tgt1WireFmt = 0u;
-    ULONG Tgt0ConnId = 0u;
+    ULONG Tgt1ColorSpace = 0u;
     LONG SetCalls;
     UINT i;
     NTSTATUS Status;
-    PAPPLE_DISPLAY_EXT_STATE Ext;
 
     if (Device == NULL || Args == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -9073,7 +9099,6 @@ NTSTATUS AppleDisplayLibrarySetTimingsFromVidPn(
     if (Args->PathCount > 0u && Args->pSetTimingPathInfo == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    Ext = AppleDisplayExtGet(Device);
     if (Args->hFunctionalVidPn == 0) {
         if (Args->PathCount != 0u) {
             return STATUS_INVALID_PARAMETER;
@@ -9086,25 +9111,20 @@ NTSTATUS AppleDisplayLibrarySetTimingsFromVidPn(
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         (VOID)AppleDisplayLibraryExtSetBlank(Device, TRUE);
-        ExAcquireFastMutex(&Ext->ConnChangeLock);
         if (Args->pResultsFlags != NULL) {
             Args->pResultsFlags->Value = 0u;
-            Args->pResultsFlags->ConnectionStatusChanges =
-                (Ext->ConnQueueCount > 0u) ? 1u : 0u;
         }
-        ExReleaseFastMutex(&Ext->ConnChangeLock);
         return STATUS_SUCCESS;
     }
     for (i = 0u; i < Args->PathCount; i++) {
         const DXGK_SET_TIMING_PATH_INFO *Info = &Args->pSetTimingPathInfo[i];
         if (Info->VidPnTargetId == APPLE_DISPLAY_VIDPN_TARGET_ID) {
-            HasIntInfo = TRUE;
-            IntActive = (Info->Input.Active != 0u);
+            IntInputFlags = Info->InputFlags;
             Tgt0WireFmt = Info->SelectedWireFormat.Value;
         } else if (Info->VidPnTargetId == APPLE_DISPLAY_EXT_VIDPN_TARGET_ID) {
-            HasExtInfo = TRUE;
-            ExtActive = (Info->Input.Active != 0u);
+            ExtInputFlags = Info->InputFlags;
             Tgt1WireFmt = Info->SelectedWireFormat.Value;
+            Tgt1ColorSpace = (ULONG)Info->OutputWireColorSpace;
             HasWireHdrOverride = TRUE;
             WireWantHdr =
                 (Info->OutputWireColorSpace == D3DDDI_OUTPUT_WIRE_COLOR_SPACE_G2084_P2020 ||
@@ -9118,36 +9138,42 @@ NTSTATUS AppleDisplayLibrarySetTimingsFromVidPn(
     CommitArgs.AffectedVidPnSourceId = D3DDDI_ID_ALL;
     Status = AppleDisplayCommitVidPnCore(
         (HANDLE)Device, &CommitArgs, HasWireHdrOverride, WireWantHdr);
-    if (NT_SUCCESS(Status) && HasIntInfo && !IntActive) {
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        struct apple_display_runtime_telemetry_v1 Snapshot;
+
         ExAcquireFastMutex(&Device->DcpRuntimeLock);
-        if (Device->Started && Device->FrameBuffer.base != NULL) {
-            (VOID)AppleDisplaySetSourceVisibilityLocked(Device, FALSE);
+        Device->RuntimeTelemetry.commit_calls++;
+        if (!NT_SUCCESS(Status)) {
+            Device->RuntimeTelemetry.commit_failures++;
         }
+        Device->RuntimeTelemetry.last_commit_status = (int32_t)Status;
+        Device->RuntimeTelemetry.sampled |=
+            APPLE_DISPLAY_RUNTIME_SAMPLED_COMMIT;
+        AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        AppleDisplayPublishRuntimeTelemetry(Device, &Snapshot, TRUE);
     }
-    if (NT_SUCCESS(Status) && HasExtInfo && !ExtActive) {
-        (VOID)AppleDisplayLibraryExtSetBlank(Device, TRUE);
-    }
-    ExAcquireFastMutex(&Ext->ConnChangeLock);
     if (Args->pResultsFlags != NULL) {
         Args->pResultsFlags->Value = 0u;
-        Args->pResultsFlags->ConnectionStatusChanges =
-            (Ext->ConnQueueCount > 0u) ? 1u : 0u;
     }
     if (NT_SUCCESS(Status)) {
         for (i = 0u; i < Args->PathCount; i++) {
             DXGK_SET_TIMING_PATH_INFO *Info = &Args->pSetTimingPathInfo[i];
-            Info->OutputFlags = 0u;
-            if (Info->VidPnTargetId < APPLE_DISPLAY_CHILD_COUNT) {
-                Info->TargetState = Ext->LastReportedState[Info->VidPnTargetId];
+            ULONGLONG Seq = (ULONGLONG)InterlockedIncrement64(&g_AppleDisplayW27LinkSeq);
+            if (Seq == 0ull) {
+                Seq = 1ull;
             }
+            Info->OutputFlags = 0u;
+            RtlZeroMemory(&Info->TargetState, sizeof(Info->TargetState));
+            Info->TargetState.ConnectionChangeId = Seq;
+            Info->TargetState.TargetId = Info->VidPnTargetId;
+            Info->TargetState.ConnectionStatus = ADISP_CONN_STATUS_LINK_SUCCEEDED;
+            Info->DiagnosticInfo = 0u;
             Info->GlitchCause = ADISP_GLITCH_CAUSE_NONE;
             Info->GlitchEffect = ADISP_GLITCH_EFFECT_SEAMLESS;
             Info->GlitchDuration = ADISP_GLITCH_DURATION_NONE;
         }
     }
-    Tgt0ConnId = (ULONG)Ext->LastReportedState[0].ConnectionChangeId;
-    ExReleaseFastMutex(&Ext->ConnChangeLock);
     SetCalls = InterlockedIncrement(&g_AppleDisplayW27SetTimingsCalls);
     if (SetCalls <= 16 && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         AppleDisplayWriteDiagValue(Device, L"AgxDiagW27SetTimingsCalls", (ULONG)SetCalls, FALSE);
@@ -9155,7 +9181,9 @@ NTSTATUS AppleDisplayLibrarySetTimingsFromVidPn(
         AppleDisplayWriteDiagValue(Device, L"AgxDiagW27SetTimingsPathCnt", Args->PathCount, FALSE);
         AppleDisplayWriteDiagValue(Device, L"AgxDiagW27Target0WireFmt", Tgt0WireFmt, FALSE);
         AppleDisplayWriteDiagValue(Device, L"AgxDiagW27Target1WireFmt", Tgt1WireFmt, FALSE);
-        AppleDisplayWriteDiagValue(Device, L"AgxDiagW27Target0ConnId", Tgt0ConnId, TRUE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagW27IntInputFlags", IntInputFlags, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagW27ExtInputFlags", ExtInputFlags, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagW27Target1ColorSpace", Tgt1ColorSpace, TRUE);
     }
     return Status;
 }

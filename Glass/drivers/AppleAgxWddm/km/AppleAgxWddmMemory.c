@@ -5979,8 +5979,8 @@ NTSTATUS AgxwMemoryRefreshDisplayedFallback(
     return status;
 }
 
-static BOOLEAN AgxwPrimaryDisplayReadyLocked(PAGXW_ADAPTER Adapter,
-                                            PAGXW_ALLOCATION Allocation)
+BOOLEAN AgxwPrimaryDisplayReadyLocked(PAGXW_ADAPTER Adapter,
+                                     PAGXW_ALLOCATION Allocation)
 {
     /* G17PrimaryPool leases are zero-filled on allocation and DisplayFlipWorker
      * handles never-written hold policy, so initial mode-set and forced black
@@ -7334,7 +7334,8 @@ static NTSTATUS AgxwCreateAllocationImpl(
         if (agxw_standard_desc_unpack(private_data->reserved, &width, &height, &format) != 0 ||
             width == 0 || height == 0 ||
             (format != D3DDDIFMT_A8R8G8B8 && format != D3DDDIFMT_X8R8G8B8 &&
-             format != D3DDDIFMT_A8B8G8R8))
+             format != D3DDDIFMT_A8B8G8R8 && format != D3DDDIFMT_A2B10G10R10 &&
+             format != D3DDDIFMT_A2R10G10B10))
             return STATUS_INVALID_PARAMETER;
         pitch = agxw_alloc_pitch(width, plan.flags);
         bytes = pitch * height;

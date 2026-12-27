@@ -298,6 +298,134 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
     return TRUE;
 }
 
+static VOID AgxwSwizzleCopyBuffer(
+    _In_reads_bytes_(Length) const VOID *Source,
+    _Out_writes_bytes_(Length) PVOID Destination,
+    _In_ SIZE_T Length,
+    _In_ ULONG SwizzleMode)
+{
+    BOOLEAN aligned8 =
+        ((((ULONG_PTR)Source | (ULONG_PTR)Destination) & 7u) == 0u) &&
+        ((Length & 7u) == 0u);
+    SIZE_T k;
+
+    if (SwizzleMode == 0u) {
+        RtlCopyMemory(Destination, Source, Length);
+        return;
+    }
+    if (SwizzleMode == 1u) {
+        if (aligned8) {
+            const uint64_t *s64 = (const uint64_t *)Source;
+            uint64_t *d64 = (uint64_t *)Destination;
+            SIZE_T count = Length >> 3;
+            for (k = 0u; k < count; k++) {
+                uint64_t v = s64[k];
+                d64[k] = (v & 0xFF00FF00FF00FF00ULL) |
+                         ((v & 0x00FF000000FF0000ULL) >> 16) |
+                         ((v & 0x000000FF000000FFULL) << 16);
+            }
+        } else {
+            const uint32_t *src = (const uint32_t *)Source;
+            uint32_t *dst = (uint32_t *)Destination;
+            SIZE_T count = Length >> 2;
+            for (k = 0u; k < count; k++) {
+                uint32_t c = src[k];
+                dst[k] = (c & 0xFF00FF00u) |
+                         ((c & 0x00FF0000u) >> 16) |
+                         ((c & 0x000000FFu) << 16);
+            }
+        }
+        return;
+    }
+    if (SwizzleMode == 2u) {
+        if (aligned8) {
+            const uint64_t *s64 = (const uint64_t *)Source;
+            uint64_t *d64 = (uint64_t *)Destination;
+            SIZE_T count = Length >> 3;
+            for (k = 0u; k < count; k++) {
+                uint64_t v = s64[k];
+                d64[k] = 0xC0000000C0000000ULL |
+                         ((v & 0x000003FF000003FFULL) << 20) |
+                         (v & 0x000FFC00000FFC00ULL) |
+                         ((v >> 20) & 0x000003FF000003FFULL);
+            }
+        } else {
+            const uint32_t *src = (const uint32_t *)Source;
+            uint32_t *dst = (uint32_t *)Destination;
+            SIZE_T count = Length >> 2;
+            for (k = 0u; k < count; k++) {
+                uint32_t c = src[k];
+                dst[k] = 0xC0000000u |
+                         ((c & 0x3FFu) << 20) |
+                         (c & 0xFFC00u) |
+                         ((c >> 20) & 0x3FFu);
+            }
+        }
+    }
+}
+
+/* SwizzleMode: 0=raw copy, 1=ABGR8->BGRA8, 2=ABGR10->XRGB10 (w30r/r01l).
+ * Reads DirectScanout pages directly from FallbackRecords[i].Backing.CpuAddress
+ * so GPU output is never overwritten via VidMm Alias or read back from WC. */
+_Use_decl_annotations_
+BOOLEAN AgxwCopyDisplayAllocationSwizzledLocked(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
+    PVOID Destination, SIZE_T Length, ULONG SwizzleMode)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || Destination == NULL || Length == 0u ||
+        SwizzleMode > 2u || KeGetCurrentIrql() > APC_LEVEL) {
+        return FALSE;
+    }
+    if (SwizzleMode != 0u && (Length & 3u) != 0u) {
+        return FALSE;
+    }
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (allocation == NULL || Length > allocation->Plan.allocation_size) {
+        return FALSE;
+    }
+    if (allocation->DirectScanout) {
+        SIZE_T copied = 0u;
+
+        if (!AgxwPrimaryDisplayReadyLocked(Adapter, allocation) ||
+            !NT_SUCCESS(AgxwMemoryDirectBackingReadyLocked(
+                Adapter, allocation))) {
+            return FALSE;
+        }
+        while (copied < Length) {
+            SIZE_T page_index = copied / NTASI_AGX_BO_UAT_PAGE_SIZE;
+            SIZE_T chunk = Length - copied;
+            PAGXW_ALLOCATION_FALLBACK_RECORD record;
+
+            if (chunk > NTASI_AGX_BO_UAT_PAGE_SIZE) {
+                chunk = NTASI_AGX_BO_UAT_PAGE_SIZE;
+            }
+            record = &allocation->FallbackRecords[page_index];
+            if (record->Backing.CpuAddress == NULL) {
+                return FALSE;
+            }
+            AgxwSwizzleCopyBuffer(
+                record->Backing.CpuAddress,
+                (PUCHAR)Destination + copied,
+                chunk,
+                SwizzleMode);
+            copied += chunk;
+        }
+        KeMemoryBarrier();
+        return TRUE;
+    }
+    if (!AgxwCopyApertureAllocationToBufferLocked(
+            Adapter, AllocationHandle, 0u, Destination, Length)) {
+        return FALSE;
+    }
+    if (SwizzleMode != 0u) {
+        AgxwSwizzleCopyBuffer(Destination, Destination, Length, SwizzleMode);
+        KeMemoryBarrier();
+    }
+    return TRUE;
+}
+
 /* A section-backed shared primary still owns an aperture mapping, but VidMm's
  * SetVidPnSourceAddress address may describe the section-residency view rather
  * than our hardware aperture offset. Resolve the scanout address from the

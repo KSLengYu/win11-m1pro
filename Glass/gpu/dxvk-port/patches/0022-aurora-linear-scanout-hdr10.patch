@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: KSLengYu <lengyu@leenttc.com>
+Date: Mon, 28 Dec 2026 03:30:00 +0800
+Subject: [PATCH] d3d11: allow R10G10B10A2_UNORM on Aurora linear scanout
+
+DWM creates external HDR10 primaries as DXGI_FORMAT_R10G10B10A2_UNORM
+(4 bytes/pixel). Extend auroraScanoutFormat so the tight linear export
+contract accepts HDR10 alongside BGRA8/BGRX8 instead of throwing
+DxvkError("D3D11: Invalid Aurora linear scanout texture").
+---
+ src/d3d11/d3d11_texture.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 0000000..1111111 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -29,7 +29,8 @@ namespace dxvk {
+       m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+       m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+       m_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+-      m_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
++      m_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
++      m_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+ 
+     // Private to Aurora's renamed UMD build. Never expose this bit through
+     // GetDesc/shared metadata, and refuse every shape outside the one-image

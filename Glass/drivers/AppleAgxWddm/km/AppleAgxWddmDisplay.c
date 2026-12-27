@@ -5818,6 +5818,32 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
                         (VOID)InterlockedExchange64(
                             &adapter->DisplayFlipCompletedGeneration,
                             (LONG64)generation);
+                        if ((set_address_flags &
+                             AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) != 0u) {
+                            if (mpo_state.Kind == AGXW_DISPLAY_MPO3 &&
+                                mpo_state.PresentId != 0u) {
+#if AGXW_FLIP_DROPS_ENABLED
+                                (VOID)InterlockedExchange64(
+                                    &adapter->DisplayMpo3PendingGeneration,
+                                    (LONG64)generation);
+#endif
+                                (VOID)InterlockedExchange64(
+                                    &adapter->DisplayMpo3PendingPresentId,
+                                    (LONG64)mpo_state.PresentId);
+                                KeMemoryBarrier();
+                                (VOID)InterlockedExchange(
+                                    &adapter->DisplayMpo3CompletionPending, 1);
+                            } else if (address.QuadPart != 0) {
+                                (VOID)InterlockedExchange64(
+                                    &adapter->DisplayFlipDisplayedAddress,
+                                    address.QuadPart);
+                                (VOID)InterlockedExchange(
+                                    &adapter->DisplayFlipDisplayedAddressValid,
+                                    1);
+                            }
+                            AgxwDisplayPublishLatchedMpoState(
+                                adapter, &mpo_state);
+                        }
                         /* Retired, so it is NOT deferred.
                          *
                          * Deferring keeps the slot and makes the worker
@@ -7326,7 +7352,8 @@ NTSTATUS AgxwCheckMultiPlaneOverlaySupport(
                   (ev.Format == D3DDDIFMT_A8R8G8B8 ||
                    ev.Format == D3DDDIFMT_X8R8G8B8 ||
                    ev.Format == D3DDDIFMT_A8B8G8R8 ||
-                   (eHdr && ev.Format == D3DDDIFMT_A2R10G10B10)));
+                   (eHdr && (ev.Format == D3DDDIFMT_A2R10G10B10 ||
+                             ev.Format == D3DDDIFMT_A2B10G10R10))));
             AgxwDereferenceDisplayAllocation(adapter, ev.Allocation);
             if (!ok) {
                 Check->ReturnInfo.FailingPlane = i;

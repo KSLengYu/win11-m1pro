@@ -4276,7 +4276,7 @@ static NTSTATUS AgxwSetTargetAdjustedColorimetry2(
 }
 #endif
 
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_HPD
 static NTSTATUS AgxwDisplayDetectControl(
     const HANDLE hAdapter,
     const DXGKARG_DISPLAYDETECTCONTROL *Args)
@@ -6442,9 +6442,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         AgxwDestroyPeriodicFrameNotification;
 #if APPLE_DISPLAY_USE_WDDM22_TIMINGS
     init.DxgkDdiSetTimingsFromVidPn = AgxwSetTimingsFromVidPn;
+#endif /* APPLE_DISPLAY_USE_WDDM22_TIMINGS */
+#if APPLE_DISPLAY_USE_WDDM22_HPD
     init.DxgkDdiDisplayDetectControl = AgxwDisplayDetectControl;
     init.DxgkDdiQueryConnectionChange = AgxwQueryConnectionChange;
-#endif /* APPLE_DISPLAY_USE_WDDM22_TIMINGS */
+#endif /* APPLE_DISPLAY_USE_WDDM22_HPD */
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7) || APPLE_DISPLAY_USE_WDDM22_TIMINGS
     init.DxgkDdiSetTargetGamma = AgxwSetTargetGamma;
     init.DxgkDdiSetTargetContentType = AgxwSetTargetContentType;

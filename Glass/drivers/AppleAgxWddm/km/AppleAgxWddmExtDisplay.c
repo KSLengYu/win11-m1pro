@@ -662,30 +662,16 @@ static VOID AgxwExtProcessFlipSlot(
                     }
                     Stride = DstStride;
                 } else {
+                    ULONG SwizzleMode = IsAbgr10
+                                            ? 2u
+                                            : ((View.Format == D3DDDIFMT_A8B8G8R8) ? 1u : 0u);
                     KeEnterCriticalRegion();
                     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-                    Copied = AgxwCopyApertureAllocationToBufferLocked(
-                        Adapter, View.Allocation, 0u,
-                        Snap->AlignedBase, (SIZE_T)Length);
+                    Copied = AgxwCopyDisplayAllocationSwizzledLocked(
+                        Adapter, View.Allocation,
+                        Snap->AlignedBase, (SIZE_T)Length, SwizzleMode);
                     ExReleasePushLockExclusive(&Adapter->DeviceLock);
                     KeLeaveCriticalRegion();
-                    if (Copied && View.Format == D3DDDIFMT_A8B8G8R8) {
-                        uint32_t *Px = (uint32_t *)Snap->AlignedBase;
-                        SIZE_T Count = (SIZE_T)Length >> 2;
-                        SIZE_T k;
-                        for (k = 0u; k < Count; k++) {
-                            uint32_t c = Px[k];
-                            Px[k] = (c & 0xFF00FF00u) | ((c & 0x00FF0000u) >> 16) | ((c & 0x000000FFu) << 16);
-                        }
-                    } else if (Copied && IsAbgr10) {
-                        uint32_t *Px = (uint32_t *)Snap->AlignedBase;
-                        SIZE_T Count = (SIZE_T)Length >> 2;
-                        SIZE_T k;
-                        for (k = 0u; k < Count; k++) {
-                            uint32_t c = Px[k];
-                            Px[k] = 0xC0000000u | ((c & 0x3FFu) << 20) | (c & 0xFFC00u) | ((c >> 20) & 0x3FFu);
-                        }
-                    }
                 }
                 if (Copied) {
 #if defined(_M_ARM64)

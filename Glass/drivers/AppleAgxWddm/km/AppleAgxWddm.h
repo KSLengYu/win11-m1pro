@@ -6496,6 +6496,13 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
     _In_ uint64_t ApertureOffset,
     _Out_writes_bytes_(Length) PVOID Destination,
     _In_ SIZE_T Length);
+/* SwizzleMode: 0=raw copy, 1=ABGR8->BGRA8, 2=ABGR10->XRGB10 (w30r/r01l). */
+BOOLEAN AgxwCopyDisplayAllocationSwizzledLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE AllocationHandle,
+    _Out_writes_bytes_(Length) PVOID Destination,
+    _In_ SIZE_T Length,
+    _In_ ULONG SwizzleMode);
 /* SourceVirtualAddress/CopySource are the GpuMmu route: used only when the
  * source is describable by neither the aperture ledger nor its shadow records,
  * which is the normal state for a CDD blit source under a NoPatchingRequired

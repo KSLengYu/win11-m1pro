@@ -1109,8 +1109,27 @@ tritonDxgiCheckPresentDurationSupport(
            args != NULL ? (unsigned)args->DesiredPresentDuration : 0u);
     if (args == NULL)
         return E_INVALIDARG;
-    args->ClosestSmallerDuration = 0;
-    args->ClosestLargerDuration = 0;
+    if (args->VidPnSourceId == 1u) {
+        const UINT minDur = 50000u;   /* 200 Hz in 100 ns units */
+        const UINT maxDur = 208333u;  /* 48 Hz in 100 ns units */
+        const UINT d = args->DesiredPresentDuration;
+        if (d == 0u) {
+            args->ClosestSmallerDuration = 0u;
+            args->ClosestLargerDuration = 0u;
+        } else if (d < minDur) {
+            args->ClosestSmallerDuration = 0u;
+            args->ClosestLargerDuration = minDur;
+        } else if (d > maxDur) {
+            args->ClosestSmallerDuration = maxDur;
+            args->ClosestLargerDuration = 0u;
+        } else {
+            args->ClosestSmallerDuration = d;
+            args->ClosestLargerDuration = d;
+        }
+    } else {
+        args->ClosestSmallerDuration = 0u;
+        args->ClosestLargerDuration = 0u;
+    }
     return S_OK;
 }
 
@@ -1254,7 +1273,8 @@ tritonDxgiGetMultiplaneOverlayGroupCaps(
     args->MultiplaneOverlayGroupCaps.MaxStretchFactor = 1.0f;
     args->MultiplaneOverlayGroupCaps.MaxShrinkFactor = 1.0f;
     args->MultiplaneOverlayGroupCaps.OverlayCaps =
-        DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB;
+        DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB |
+        DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_IMMEDIATE;
     TR_LOG("MPO group: source=%u group=0 planes=1 stretch=1 shrink=1 rgb=1",
            (unsigned)args->VidPnSourceId);
     return S_OK;
@@ -1271,12 +1291,16 @@ tritonDxgiCheckMultiplaneOverlayColorSpaceSupport(
     if (args == NULL || args->VidPnSourceId > 1u)
         return E_INVALIDARG;
     args->Supported =
-        (args->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-         args->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
-         args->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
-         args->Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-         args->Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) &&
-        args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        ((args->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+          args->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+          args->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+          args->Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+          args->Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) &&
+         args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) ||
+        (args->VidPnSourceId == 1u &&
+         args->Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
+         (args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+          args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
     TR_LOG("MPO colorspace: source=%u format=%u colorspace=%u supported=%u",
            (unsigned)args->VidPnSourceId, (unsigned)args->Format,
            (unsigned)args->ColorSpace, args->Supported ? 1u : 0u);
@@ -1460,8 +1484,13 @@ tritonDxgiPresentMultiplaneOverlay1(
         plane->PlaneAttributes.Blend != DXGI_DDI_MULTIPLANE_OVERLAY_BLEND_OPAQUE ||
         plane->PlaneAttributes.VideoFrameFormat !=
             DXGI_DDI_MULIIPLANE_OVERLAY_VIDEO_FRAME_FORMAT_PROGRESSIVE ||
-        plane->PlaneAttributes.ColorSpace !=
-            D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
+        !(plane->PlaneAttributes.ColorSpace ==
+              D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
+          (args->VidPnSourceId == 1u &&
+           (plane->PlaneAttributes.ColorSpace ==
+                D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+            plane->PlaneAttributes.ColorSpace ==
+                D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) ||
         plane->PlaneAttributes.StereoFormat !=
             DXGI_DDI_MULTIPLANE_OVERLAY_STEREO_FORMAT_MONO ||
         !tritonMpoRectMatchesResource(

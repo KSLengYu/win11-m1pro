@@ -738,7 +738,9 @@ tritonIsDirectScanoutCandidate(const D3D11DDIARG_CREATERESOURCE *args,
     return args->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
            args->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
            args->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
-           args->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+           args->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+           (primary->VidPnSourceId == 1u &&
+            args->Format == DXGI_FORMAT_R10G10B10A2_UNORM);
 }
 
 /* An OpenResource already names the runtime's authoritative allocation.
@@ -767,7 +769,8 @@ tritonLinearPrimaryOpenShape(const struct agxw_alloc_private *private_data,
         (format != DXGI_FORMAT_B8G8R8A8_UNORM &&
          format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
          format != DXGI_FORMAT_B8G8R8X8_UNORM &&
-         format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB))
+         format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB &&
+         format != DXGI_FORMAT_R10G10B10A2_UNORM))
         return FALSE;
     /* Standard primaries retain their CPU-visible WC role. KMD owns their
      * native GPU mirror/coherence; the same runtime allocation is imported
@@ -1171,7 +1174,9 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
          desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
          desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
-         desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
+         desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+         (args->pPrimaryDesc->VidPnSourceId == 1u &&
+          desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM));
     if (linear_candidate) {
         BOOL pitch_align128 = (desc.Width & 31u) != 0u;
         scanout_row_bytes = pitch_align128
@@ -1225,6 +1230,19 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
                    (unsigned long long)linear_layout.size,
                    (unsigned long long)measured_size,
                    (unsigned long long)allocation_size);
+            tritonFdLog("primary: DIRECT import/layout REFUSED hr=0x%08lx "
+                        "%ux%u fmt=%u allocation=%u want_pitch=%llu "
+                        "got_pitch=%llu offset=%llu layout=%llu "
+                        "measured=%llu allocation_size=%llu",
+                        (unsigned long)hr, (unsigned)desc.Width,
+                        (unsigned)desc.Height, (unsigned)desc.Format,
+                        (unsigned)native_allocation,
+                        (unsigned long long)scanout_row_bytes,
+                        (unsigned long long)linear_layout.rowPitch,
+                        (unsigned long long)linear_layout.offset,
+                        (unsigned long long)linear_layout.size,
+                        (unsigned long long)measured_size,
+                        (unsigned long long)allocation_size);
             if (scanout_texture != NULL)
                 ID3D11Texture2D_Release(scanout_texture);
             tritonDeallocateRuntimeResource(
@@ -1323,7 +1341,9 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
          * render-target capable) and check what was made below. A primary in
          * any other format cannot be one: refuse it before anything is made. */
         if (d3d_format != (uint32_t)D3DDDIFMT_A8R8G8B8 &&
-            d3d_format != (uint32_t)D3DDDIFMT_X8R8G8B8)
+            d3d_format != (uint32_t)D3DDDIFMT_X8R8G8B8 &&
+            !(args->pPrimaryDesc->VidPnSourceId == 1u &&
+              d3d_format == (uint32_t)D3DDDIFMT_A2B10G10R10))
             return DXGI_ERROR_UNSUPPORTED;
         native_desc.MiscFlags |= TRITON_D3D11_MISC_LINEAR_EXPORT;
         native_desc.BindFlags |= D3D11_BIND_RENDER_TARGET;

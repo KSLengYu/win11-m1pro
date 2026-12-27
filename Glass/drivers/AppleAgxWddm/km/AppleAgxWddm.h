@@ -61,10 +61,10 @@
  * AppleAgxWddmHwSched.c now holds that family behind a 2.2 guard so the next
  * uplift is a change to this one number rather than new code.
  */
-#define AGXW_DDI_INTERFACE_VERSION 0x9006
+#define AGXW_DDI_INTERFACE_VERSION 0xC004
 #if defined(DXGKDDI_INTERFACE_VERSION)
 #if DXGKDDI_INTERFACE_VERSION != AGXW_DDI_INTERFACE_VERSION
-#error AppleAgxWddm must be compiled with the WDDM 2.4 DDI interface
+#error AppleAgxWddm must be compiled with the WDDM 2.7 DDI interface
 #endif
 #else
 #define DXGKDDI_INTERFACE_VERSION AGXW_DDI_INTERFACE_VERSION
@@ -74,8 +74,8 @@
 #include <dispmprt.h>
 
 _Static_assert(DXGKDDI_INTERFACE_VERSION ==
-                   DXGKDDI_INTERFACE_VERSION_WDDM2_4,
-               "AppleAgxWddm DDI table must be WDDM 2.4");
+                   DXGKDDI_INTERFACE_VERSION_WDDM2_7,
+               "AppleAgxWddm DDI table must be WDDM 2.7");
 
 #include "agxw_contract.h"
 #include "agxw_dma_copy.h"
@@ -5027,82 +5027,87 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> +0x20 at TdrInPlaceRecoveryStage/Identity and +0x40 across post-Display
  *    fields after PR #121 DCP S2R fields and ASCWrap v8 mailbox_read/write_pair
  *    in asi_direct_session_ops. */
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, VideoNodes) == 0x5c260u,
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
+#define AGXW_ADAPTER_W27_DELTA 0x30u
+#else
+#define AGXW_ADAPTER_W27_DELTA 0u
+#endif
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, VideoNodes) == 0x5c260u + AGXW_ADAPTER_W27_DELTA,
                "AGXW_ADAPTER VideoNodes append offset");
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TopoBlankTimer) ==
-                   0x5c260u + sizeof(AGXW_VIDEO_NODE_STATE) * AGXW_VIDEO_NODE_COUNT,
+                   0x5c260u + AGXW_ADAPTER_W27_DELTA + sizeof(AGXW_VIDEO_NODE_STATE) * AGXW_VIDEO_NODE_COUNT,
                "AGXW_ADAPTER TopoBlank append offset");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, SubmitSyncTotalUs) & 7u) == 0u,
                "AGXW_ADAPTER shadow copy 64-bit interlocked alignment");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, DeviceCreateLastFailTime) & 7u) == 0u,
                "AGXW_ADAPTER G15H 64-bit interlocked alignment");
 /* ARM64 64-bit interlocked operations need natural alignment. */
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bc50u &&
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bc50u + AGXW_ADAPTER_W27_DELTA &&
                    (FIELD_OFFSET(AGXW_ADAPTER, RefusedFences) & 7u) == 0u,
                "AGXW_ADAPTER refused-fence slots offset and alignment");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b2e0u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b2e0u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER compute executable failure offset");
 _Static_assert(
     (FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) & 7u) == 0u,
     "preemption admission rundown must be naturally 64-bit aligned");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) == 0x59138u,
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptAdmissionRundown) == 0x59138u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER preemption admission offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x574c0u,
+    FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x574c0u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER CreateAllocation failure offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x51b0u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x51b0u + AGXW_ADAPTER_W27_DELTA,
                "AGXW_ADAPTER TDR offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x5510u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x5510u + AGXW_ADAPTER_W27_DELTA,
                "AGXW_ADAPTER identity offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x48050u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x48050u + AGXW_ADAPTER_W27_DELTA,
                "AGXW_ADAPTER submit offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x4858cu,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x4858cu + AGXW_ADAPTER_W27_DELTA,
                "AGXW_ADAPTER render offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x49824u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x49824u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER barrier offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x49868u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x49868u + AGXW_ADAPTER_W27_DELTA,
                "AGXW_ADAPTER render TDR offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x55b70u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x55b70u + AGXW_ADAPTER_W27_DELTA,
                "AGXW_ADAPTER completion offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MailboxApplicationRingHighWater) == 0x585c8u,
+    FIELD_OFFSET(AGXW_ADAPTER, MailboxApplicationRingHighWater) == 0x585c8u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER v119 mailbox tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MailboxWorkerRetryArmFailureCount) == 0x585e4u,
+    FIELD_OFFSET(AGXW_ADAPTER, MailboxWorkerRetryArmFailureCount) == 0x585e4u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER v119 mailbox tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetReuseSamples) == 0x585e8u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetReuseSamples) == 0x585e8u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER v120 read-set tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetValidVmMask) == 0x58f60u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitReadSetValidVmMask) == 0x58f60u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER v120 read-set tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailAttempts) == 0x58f68u,
+    FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailAttempts) == 0x58f68u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER v121 preempt-tail offset");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, PreemptCompletionTailOrderFailures) ==
-        0x58f80u,
+        0x58f80u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER v121 preempt-tail order-failure offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerDispatches) == 0x58f88u,
+    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerDispatches) == 0x58f88u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER v121 scheduler-worker offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerOrderFailures) == 0x58fa4u,
+    FIELD_OFFSET(AGXW_ADAPTER, SchedulerWorkerOrderFailures) == 0x58fa4u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER v121 scheduler-worker tail offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitPerfPhaseCalls) == 0x58fa8u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitPerfPhaseCalls) == 0x58fa8u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER v122 submit phases offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, ReadRetentionReleaseTicks) == 0x59090u,
+    FIELD_OFFSET(AGXW_ADAPTER, ReadRetentionReleaseTicks) == 0x59090u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER v122 attribution tail end");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MaterializeCoreCalls) == 0x59098u,
+    FIELD_OFFSET(AGXW_ADAPTER, MaterializeCoreCalls) == 0x59098u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER v123 materializer offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, MaterializeVmClearBytes) == 0x590e8u,
+    FIELD_OFFSET(AGXW_ADAPTER, MaterializeVmClearBytes) == 0x590e8u + AGXW_ADAPTER_W27_DELTA,
     "AGXW_ADAPTER v123 materializer tail end");
 
 #define AGXW_DEVICE_MAGIC 0x44565847u /* 'GXVD' */

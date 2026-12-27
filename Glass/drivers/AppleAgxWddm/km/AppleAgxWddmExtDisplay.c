@@ -21,6 +21,75 @@
 #define AGXW_EXT_SNAPSHOT_DEFAULT_BYTES (16u * 1024u * 1024u) /* > 2560x1440x4 */
 #define AGXW_EXT_POOL_TAG 'txEA'
 
+extern VOID AppleDisplayWriteDiagValue(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_z_ PCWSTR Name,
+    _In_ ULONG Value,
+    _In_ BOOLEAN Flush);
+
+static VOID AgxwExtLockSurfaces(_Inout_ PAGXW_ADAPTER Adapter)
+{
+    (VOID)KeWaitForSingleObject(
+        &Adapter->ExtPipe.SurfaceLock, Executive, KernelMode, FALSE, NULL);
+}
+
+static VOID AgxwExtUnlockSurfaces(_Inout_ PAGXW_ADAPTER Adapter)
+{
+    (VOID)KeReleaseMutex(&Adapter->ExtPipe.SurfaceLock, FALSE);
+}
+
+static VOID AgxwExtPublishDiag(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ NTSTATUS St,
+    _In_ BOOLEAN NeedsSnap,
+    _In_ ULONG Format)
+{
+    LONG64 Attempts;
+    LONG64 Flips;
+    LONG64 Miss;
+    LONG64 Hit;
+    LONG LastSt = (LONG)St;
+    BOOLEAN ShouldLog;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    Attempts = InterlockedCompareExchange64(&Adapter->ExtPipe.AttemptCount, 0, 0);
+    ShouldLog = (Attempts <= 4) ||
+                (!Adapter->ExtPipe.HasLoggedStatus) ||
+                (Adapter->ExtPipe.LastLoggedStatus != LastSt) ||
+                ((Attempts & 0xFF) == 0);
+    if (!ShouldLog) {
+        return;
+    }
+    Adapter->ExtPipe.HasLoggedStatus = TRUE;
+    Adapter->ExtPipe.LastLoggedStatus = LastSt;
+    Flips = InterlockedCompareExchange64(&Adapter->ExtPipe.FlipCount, 0, 0);
+    Miss = InterlockedCompareExchange64(&Adapter->ExtPipe.MapMissCount, 0, 0);
+    Hit = InterlockedCompareExchange64(&Adapter->ExtPipe.MapHitCount, 0, 0);
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwExtActive",
+        (ULONG)InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0), FALSE);
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwExtAttemptCount",
+        (ULONG)(Attempts > (LONG64)MAXULONG ? MAXULONG : Attempts), FALSE);
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwExtFlipCount",
+        (ULONG)(Flips > (LONG64)MAXULONG ? MAXULONG : Flips), FALSE);
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwExtLastStatus", (ULONG)LastSt, FALSE);
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwExtMapMissCount",
+        (ULONG)(Miss > (LONG64)MAXULONG ? MAXULONG : Miss), FALSE);
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwExtMapHitCount",
+        (ULONG)(Hit > (LONG64)MAXULONG ? MAXULONG : Hit), FALSE);
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwExtLastNeedsSnap", NeedsSnap ? 1u : 0u, FALSE);
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwExtLastFormat", Format, FALSE);
+}
+
 typedef struct _AGXW_EXT_VSYNC_NOTIFY {
     PAGXW_ADAPTER Adapter;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Data;
@@ -299,7 +368,70 @@ static VOID AgxwExtFreeSnapshotSlot(
     }
 }
 
+static BOOLEAN AgxwExtEvictOneLruLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAPPLE_DISPEXT_KERNEL_INTERFACE_V1 ExtIf)
+{
+    PAGXW_EXT_SURFACE Oldest = NULL;
+    ULONG i;
+
+    for (i = 0u; i < AGXW_EXT_SURFACE_COUNT; i++) {
+        PAGXW_EXT_SURFACE S = &Adapter->ExtPipe.Surfaces[i];
+        if (!S->InUse || S->ExtHandle == Adapter->ExtPipe.CurrentExtHandle) {
+            continue;
+        }
+        if (Oldest == NULL || S->LastUseGen < Oldest->LastUseGen) {
+            Oldest = S;
+        }
+    }
+    if (Oldest != NULL) {
+        AgxwExtReleaseSurfaceSlotLocked(Adapter, Oldest, ExtIf);
+        return TRUE;
+    }
+    for (i = 0u; i < 2u; i++) {
+        PAGXW_EXT_SNAPSHOT Snap = &Adapter->ExtPipe.Snapshots[i];
+        if (Snap->ExtHandle != NULL &&
+            Snap->ExtHandle != Adapter->ExtPipe.CurrentExtHandle) {
+            if (ExtIf != NULL && ExtIf->UnmapSurface != NULL) {
+                (VOID)ExtIf->UnmapSurface(ExtIf->Context, Snap->ExtHandle);
+            }
+            Snap->ExtHandle = NULL;
+            Snap->Iova = 0u;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static NTSTATUS AgxwExtMapSurfaceWithEvictLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAPPLE_DISPEXT_KERNEL_INTERFACE_V1 ExtIf,
+    _In_ const uint64_t *PhysPages,
+    _In_ uint32_t PageCount,
+    _In_ uint32_t Width,
+    _In_ uint32_t Height,
+    _In_ uint32_t Stride,
+    _In_ uint32_t ExtFmt,
+    _Out_ PVOID *OutHandle,
+    _Out_ uint64_t *OutIova)
+{
+    NTSTATUS St;
+    for (;;) {
+        St = ExtIf->MapSurface(
+            ExtIf->Context, PhysPages, PageCount, Width, Height, Stride,
+            ExtFmt, OutHandle, OutIova);
+        if (NT_SUCCESS(St) ||
+            (St != STATUS_INSUFFICIENT_RESOURCES && St != STATUS_DEVICE_BUSY)) {
+            return St;
+        }
+        if (!AgxwExtEvictOneLruLocked(Adapter, ExtIf)) {
+            return St;
+        }
+    }
+}
+
 static NTSTATUS AgxwExtEnsureSnapshotSlot(
+    _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_EXT_SNAPSHOT Snap,
     _In_ SIZE_T RequiredBytes,
     _In_ PAPPLE_DISPEXT_KERNEL_INTERFACE_V1 ExtIf,
@@ -318,6 +450,18 @@ static NTSTATUS AgxwExtEnsureSnapshotSlot(
     if (Snap->AlignedBase != NULL && Snap->UsableBytes >= Rounded &&
         Snap->ExtHandle != NULL) {
         return STATUS_SUCCESS;
+    }
+    if (Snap->AlignedBase != NULL && Snap->UsableBytes >= Rounded &&
+        Snap->PhysPages != NULL && Snap->PageCount >= (uint32_t)(Rounded >> 14) &&
+        Snap->ExtHandle == NULL) {
+        St = AgxwExtMapSurfaceWithEvictLocked(
+            Adapter, ExtIf, Snap->PhysPages, Snap->PageCount, Width, Height,
+            Stride, ExtFmt, &Snap->ExtHandle, &Snap->Iova);
+        if (!NT_SUCCESS(St)) {
+            Snap->ExtHandle = NULL;
+            Snap->Iova = 0u;
+        }
+        return St;
     }
     AgxwExtFreeSnapshotSlot(Snap, ExtIf);
 
@@ -344,8 +488,8 @@ static NTSTATUS AgxwExtEnsureSnapshotSlot(
         Snap->PhysPages[i] = BasePa + ((uint64_t)i << 14);
     }
     Snap->PageCount = Pages;
-    St = ExtIf->MapSurface(
-        ExtIf->Context, Snap->PhysPages, Pages, Width, Height, Stride,
+    St = AgxwExtMapSurfaceWithEvictLocked(
+        Adapter, ExtIf, Snap->PhysPages, Pages, Width, Height, Stride,
         ExtFmt, &Snap->ExtHandle, &Snap->Iova);
     if (!NT_SUCCESS(St)) {
         Snap->ExtHandle = NULL;
@@ -368,9 +512,10 @@ static VOID AgxwExtProcessFlipSlot(
     uint64_t Length;
     uint32_t ExtFmt;
     BOOLEAN HdrActive;
-    BOOLEAN NeedsSnap;
+    BOOLEAN NeedsSnap = FALSE;
     PVOID ExtHandle = NULL;
     PAGXW_EXT_SURFACE ActiveSurfSlot = NULL;
+    PAGXW_EXT_SNAPSHOT ActiveSnapSlot = NULL;
     uint64_t FlipQpc = 0u;
     uint32_t SwapId = 0u;
     BOOLEAN HasExtIf = FALSE;
@@ -389,11 +534,18 @@ static VOID AgxwExtProcessFlipSlot(
         return;
     }
 
+    if (InterlockedCompareExchangePointer(
+            &Adapter->DisplayRevokeAllocation, NULL, NULL) == View.Allocation) {
+        St = STATUS_SUCCESS;
+        goto Done;
+    }
+
     if (!AppleDisplayLibraryGetExtInterface(&Adapter->Display, &ExtIf)) {
         St = STATUS_DEVICE_NOT_READY;
         goto Done;
     }
     HasExtIf = TRUE;
+    (VOID)InterlockedIncrement64(&Adapter->ExtPipe.AttemptCount);
 
     /* Bounded wait for in-flight GPU writes on this primary (max 20 ms). */
     {
@@ -429,17 +581,17 @@ static VOID AgxwExtProcessFlipSlot(
     NeedsSnap = AgxwDisplayAllocationNeedsSnapshot(Adapter, View.Allocation) ||
                 (View.Format == D3DDDIFMT_A8B8G8R8);
 
-    ExAcquireFastMutex(&Adapter->ExtPipe.SurfaceLock);
+    AgxwExtLockSurfaces(Adapter);
     if (NeedsSnap) {
         uint32_t Idx = (Adapter->ExtPipe.SnapshotToggle++) & 1u;
         PAGXW_EXT_SNAPSHOT Snap = &Adapter->ExtPipe.Snapshots[Idx];
         BOOLEAN Copied = FALSE;
-        St = AgxwExtEnsureSnapshotSlot(Snap, (SIZE_T)Length, &ExtIf, View.Width, View.Height, Stride, ExtFmt);
+        St = AgxwExtEnsureSnapshotSlot(Adapter, Snap, (SIZE_T)Length, &ExtIf, View.Width, View.Height, Stride, ExtFmt);
         if (NT_SUCCESS(St)) {
             KeEnterCriticalRegion();
             ExAcquirePushLockExclusive(&Adapter->DeviceLock);
             Copied = AgxwCopyApertureAllocationToBufferLocked(
-                Adapter, View.Allocation, (uint64_t)PrimaryAddress.QuadPart,
+                Adapter, View.Allocation, 0u,
                 Snap->AlignedBase, (SIZE_T)Length);
             ExReleasePushLockExclusive(&Adapter->DeviceLock);
             KeLeaveCriticalRegion();
@@ -453,8 +605,13 @@ static VOID AgxwExtProcessFlipSlot(
                 }
             }
             if (Copied) {
+#if defined(_M_ARM64)
+                _DataSynchronizationBarrier();
+#else
                 KeMemoryBarrier();
+#endif
                 ExtHandle = Snap->ExtHandle;
+                ActiveSnapSlot = Snap;
             } else {
                 St = STATUS_DEVICE_BUSY;
             }
@@ -526,6 +683,12 @@ static VOID AgxwExtProcessFlipSlot(
                         Adapter, View.Allocation, (uint64_t)PrimaryAddress.QuadPart,
                         (SIZE_T)Length, Target->PhysicalReferences,
                         Target->ReferenceCapacity, &RefCount);
+                    if (St == STATUS_NOT_FOUND && PrimaryAddress.QuadPart != 0) {
+                        St = AgxwReferenceDisplayPhysicalPagesLocked(
+                            Adapter, View.Allocation, 0u,
+                            (SIZE_T)Length, Target->PhysicalReferences,
+                            Target->ReferenceCapacity, &RefCount);
+                    }
                     ExReleasePushLockExclusive(&Adapter->DeviceLock);
                     KeLeaveCriticalRegion();
                     if (NT_SUCCESS(St) && RefCount > 0u) {
@@ -537,8 +700,8 @@ static VOID AgxwExtProcessFlipSlot(
                                 Fallback = TRUE;
                             }
                         }
-                        St = ExtIf.MapSurface(
-                            ExtIf.Context, Target->PhysicalPages, (uint32_t)RefCount,
+                        St = AgxwExtMapSurfaceWithEvictLocked(
+                            Adapter, &ExtIf, Target->PhysicalPages, (uint32_t)RefCount,
                             View.Width, View.Height, Stride, ExtFmt,
                             &Target->ExtHandle, &Target->Iova);
                         if (NT_SUCCESS(St)) {
@@ -578,14 +741,19 @@ static VOID AgxwExtProcessFlipSlot(
         if (NT_SUCCESS(St)) {
             Adapter->ExtPipe.CurrentExtHandle = ExtHandle;
             Adapter->ExtPipe.ActiveMpoState = Mpo;
-        } else if (St == STATUS_INVALID_HANDLE && ActiveSurfSlot != NULL) {
-            if (Adapter->ExtPipe.CurrentExtHandle == ActiveSurfSlot->ExtHandle) {
+        } else if (St == STATUS_INVALID_HANDLE) {
+            if (Adapter->ExtPipe.CurrentExtHandle == ExtHandle) {
                 Adapter->ExtPipe.CurrentExtHandle = NULL;
             }
-            AgxwExtReleaseSurfaceSlotLocked(Adapter, ActiveSurfSlot, NULL);
+            if (ActiveSurfSlot != NULL) {
+                AgxwExtReleaseSurfaceSlotLocked(Adapter, ActiveSurfSlot, NULL);
+            } else if (ActiveSnapSlot != NULL) {
+                ActiveSnapSlot->ExtHandle = NULL;
+                ActiveSnapSlot->Iova = 0u;
+            }
         }
     }
-    ExReleaseFastMutex(&Adapter->ExtPipe.SurfaceLock);
+    AgxwExtUnlockSurfaces(Adapter);
 
     if (NT_SUCCESS(St) && ExtHandle != NULL) {
         LONG Period = InterlockedCompareExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0, 0);
@@ -624,10 +792,102 @@ Done:
         AgxwExtDeliverVsync(Adapter, Mpo.PresentId, EffectivePa, TRUE);
     }
     (VOID)InterlockedExchange(&Adapter->ExtPipe.LastPresentStatus, (LONG)St);
+    AgxwExtPublishDiag(Adapter, St, NeedsSnap, (ULONG)View.Format);
     if (HasExtIf) {
         ExtIf.Dereference(ExtIf.Context);
     }
     AgxwDereferenceDisplayAllocation(Adapter, View.Allocation);
+}
+
+VOID AgxwExtDisplayRequestRemoval(_Inout_ PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || !Adapter->ExtPipe.Started) {
+        return;
+    }
+    (VOID)KeClearEvent(&Adapter->ExtPipe.RemovalDoneEvent);
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(&Adapter->ExtPipe.RemovalRequested, 1);
+    (VOID)KeSetEvent(&Adapter->ExtPipe.FlipEvent, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID AgxwExtServiceRemoval(_Inout_ PAGXW_ADAPTER Adapter)
+{
+    HANDLE RevokeAlloc;
+    BOOLEAN RangeRevoke;
+    APPLE_DISPEXT_KERNEL_INTERFACE_V1 ExtIf;
+    BOOLEAN HasIf;
+    ULONG i;
+
+    if (InterlockedCompareExchange(&Adapter->ExtPipe.RemovalRequested, 0, 0) == 0) {
+        return;
+    }
+    RevokeAlloc = InterlockedCompareExchangePointer(
+        &Adapter->DisplayRevokeAllocation, NULL, NULL);
+    RangeRevoke =
+        (InterlockedCompareExchange(&Adapter->DisplayRevokeActive, 0, 0) != 0);
+    if (RevokeAlloc != NULL) {
+        (VOID)InterlockedCompareExchangePointer(
+            &Adapter->ExtPipe.PendingBltAllocation, NULL, RevokeAlloc);
+        for (i = 0u; i < AGXW_EXT_FLIP_SLOT_COUNT; i++) {
+            PAGXW_EXT_FLIP_SLOT Slot = &Adapter->ExtPipe.FlipSlots[i];
+            if (InterlockedCompareExchange(&Slot->Ready, 0, 0) != 0 &&
+                Slot->View.Allocation == RevokeAlloc &&
+                InterlockedCompareExchange(&Slot->Ready, 0, 1) == 1) {
+                HANDLE Alloc = Slot->View.Allocation;
+                AGXW_DISPLAY_MPO_STATE Mpo = Slot->MpoState;
+                InterlockedExchange(&Slot->Busy, 0);
+                if (Mpo.Kind == AGXW_DISPLAY_MPO3 && Mpo.PresentId != 0u) {
+                    AgxwExtDeliverVsync(
+                        Adapter, Mpo.PresentId,
+                        InterlockedCompareExchange64(&Adapter->ExtPipe.DisplayedAddress, 0, 0),
+                        TRUE);
+                }
+                if (Alloc != NULL) {
+                    AgxwDereferenceDisplayAllocation(Adapter, Alloc);
+                }
+            }
+        }
+    }
+    HasIf = AppleDisplayLibraryGetExtInterface(&Adapter->Display, &ExtIf);
+    AgxwExtLockSurfaces(Adapter);
+    for (i = 0u; i < AGXW_EXT_SURFACE_COUNT; i++) {
+        PAGXW_EXT_SURFACE S = &Adapter->ExtPipe.Surfaces[i];
+        BOOLEAN Matched = FALSE;
+        SIZE_T rIdx;
+        if (!S->InUse) {
+            continue;
+        }
+        if (RevokeAlloc != NULL && S->Allocation == RevokeAlloc) {
+            Matched = TRUE;
+        } else if (RangeRevoke && S->PhysicalReferences != NULL) {
+            for (rIdx = 0u; rIdx < S->ReferenceCount; rIdx++) {
+                const AGXW_DISPLAY_PHYSICAL_REFERENCE *r = &S->PhysicalReferences[rIdx];
+                if (r->Retained != 0u &&
+                    r->Fallback == AGXW_DISPLAY_REFERENCE_APERTURE &&
+                    r->AperturePage < Adapter->DisplayRevokeFirstPage + Adapter->DisplayRevokePages &&
+                    Adapter->DisplayRevokeFirstPage < r->AperturePage + 4u) {
+                    Matched = TRUE;
+                    break;
+                }
+            }
+        }
+        if (Matched) {
+            if (S->ExtHandle == Adapter->ExtPipe.CurrentExtHandle) {
+                Adapter->ExtPipe.CurrentExtHandle = NULL;
+            }
+            (VOID)InterlockedCompareExchangePointer(
+                &Adapter->ExtPipe.DisplayedAllocation, NULL, S->Allocation);
+            AgxwExtReleaseSurfaceSlotLocked(Adapter, S, HasIf ? &ExtIf : NULL);
+        }
+    }
+    AgxwExtUnlockSurfaces(Adapter);
+    if (HasIf) {
+        ExtIf.Dereference(ExtIf.Context);
+    }
+    (VOID)InterlockedExchange(&Adapter->ExtPipe.RemovalRequested, 0);
+    KeMemoryBarrier();
+    (VOID)KeSetEvent(&Adapter->ExtPipe.RemovalDoneEvent, IO_NO_INCREMENT, FALSE);
+    (VOID)KeSetEvent(&Adapter->DisplayApertureRemovalEvent, IO_NO_INCREMENT, FALSE);
 }
 
 static VOID AgxwExtWorkerThreadMain(_In_ PVOID StartContext)
@@ -652,7 +912,7 @@ static VOID AgxwExtWorkerThreadMain(_In_ PVOID StartContext)
                 APPLE_DISPEXT_KERNEL_INTERFACE_V1 ExtIf;
                 BOOLEAN HasIf = AppleDisplayLibraryGetExtInterface(&Adapter->Display, &ExtIf);
                 ULONG j;
-                ExAcquireFastMutex(&Adapter->ExtPipe.SurfaceLock);
+                AgxwExtLockSurfaces(Adapter);
                 Adapter->ExtPipe.CurrentExtHandle = NULL;
                 for (j = 0u; j < AGXW_EXT_SURFACE_COUNT; j++) {
                     AgxwExtReleaseSurfaceSlotLocked(
@@ -660,8 +920,9 @@ static VOID AgxwExtWorkerThreadMain(_In_ PVOID StartContext)
                 }
                 for (j = 0u; j < 2u; j++) {
                     Adapter->ExtPipe.Snapshots[j].ExtHandle = NULL;
+                    Adapter->ExtPipe.Snapshots[j].Iova = 0u;
                 }
-                ExReleaseFastMutex(&Adapter->ExtPipe.SurfaceLock);
+                AgxwExtUnlockSurfaces(Adapter);
                 if (HasIf) {
                     ExtIf.Dereference(ExtIf.Context);
                 }
@@ -670,6 +931,7 @@ static VOID AgxwExtWorkerThreadMain(_In_ PVOID StartContext)
                 ULONG Best = AGXW_EXT_FLIP_SLOT_COUNT;
                 ULONG64 BestGen = ~0ULL;
                 ULONG i;
+                AgxwExtServiceRemoval(Adapter);
                 for (i = 0u; i < AGXW_EXT_FLIP_SLOT_COUNT; i++) {
                     if (InterlockedCompareExchange(&Adapter->ExtPipe.FlipSlots[i].Ready, 0, 0) != 0 &&
                         Adapter->ExtPipe.FlipSlots[i].Generation < BestGen) {
@@ -700,6 +962,7 @@ static VOID AgxwExtWorkerThreadMain(_In_ PVOID StartContext)
                                 TRUE);
                             continue;
                         }
+                        AgxwExtServiceRemoval(Adapter);
                         break;
                     }
                     BltAddr.QuadPart = InterlockedCompareExchange64(
@@ -880,6 +1143,26 @@ NTSTATUS AgxwExtSetVidPnSourceAddress(
         InterlockedExchange(&Slot->Busy, 0);
         return STATUS_INVALID_PARAMETER;
     }
+    if (View.Allocation != NULL &&
+        InterlockedCompareExchangePointer(
+            &Adapter->DisplayRevokeAllocation, NULL, NULL) == View.Allocation) {
+        AgxwDereferenceDisplayAllocation(Adapter, View.Allocation);
+        InterlockedExchange(&Slot->Busy, 0);
+        if (MpoState != NULL && MpoState->Kind == AGXW_DISPLAY_MPO3 &&
+            MpoState->PresentId != 0u) {
+            LONG64 Incoming = (LONG64)MpoState->PresentId;
+            LONG64 Cur = InterlockedCompareExchange64(
+                &Adapter->ExtPipe.DroppedMpoPresentId, 0, 0);
+            while (Incoming > Cur) {
+                LONG64 Seen = InterlockedCompareExchange64(
+                    &Adapter->ExtPipe.DroppedMpoPresentId, Incoming, Cur);
+                if (Seen == Cur) break;
+                Cur = Seen;
+            }
+            (VOID)KeInsertQueueDpc(&Adapter->ExtPipe.FlipKickDpc, NULL, NULL);
+        }
+        return STATUS_SUCCESS;
+    }
     if (View.Allocation != NULL) {
         (VOID)InterlockedExchangePointer(
             &Adapter->ExtPipe.DisplayedAllocation, View.Allocation);
@@ -936,7 +1219,7 @@ VOID AgxwExtDisplayEvictAllocation(
     (VOID)InterlockedCompareExchangePointer(
         &Adapter->ExtPipe.PendingBltAllocation, NULL, Allocation);
     HasIf = AppleDisplayLibraryGetExtInterface(&Adapter->Display, &ExtIf);
-    ExAcquireFastMutex(&Adapter->ExtPipe.SurfaceLock);
+    AgxwExtLockSurfaces(Adapter);
     for (i = 0u; i < AGXW_EXT_SURFACE_COUNT; i++) {
         PAGXW_EXT_SURFACE S = &Adapter->ExtPipe.Surfaces[i];
         if (S->InUse && S->Allocation == Allocation) {
@@ -946,7 +1229,7 @@ VOID AgxwExtDisplayEvictAllocation(
             AgxwExtReleaseSurfaceSlotLocked(Adapter, S, HasIf ? &ExtIf : NULL);
         }
     }
-    ExReleaseFastMutex(&Adapter->ExtPipe.SurfaceLock);
+    AgxwExtUnlockSurfaces(Adapter);
     if (HasIf) {
         ExtIf.Dereference(ExtIf.Context);
     }
@@ -964,7 +1247,8 @@ NTSTATUS AgxwExtDisplayStart(_Inout_ PAGXW_ADAPTER Adapter)
         return STATUS_SUCCESS;
     }
     RtlZeroMemory(&Adapter->ExtPipe, sizeof(Adapter->ExtPipe));
-    ExInitializeFastMutex(&Adapter->ExtPipe.SurfaceLock);
+    KeInitializeMutex(&Adapter->ExtPipe.SurfaceLock, 0);
+    KeInitializeEvent(&Adapter->ExtPipe.RemovalDoneEvent, NotificationEvent, TRUE);
     KeInitializeEvent(&Adapter->ExtPipe.StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Adapter->ExtPipe.FlipEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Adapter->ExtPipe.VsyncEvent, SynchronizationEvent, FALSE);
@@ -995,6 +1279,14 @@ NTSTATUS AgxwExtDisplayStart(_Inout_ PAGXW_ADAPTER Adapter)
     Adapter->ExtPipe.Started = TRUE;
     AppleDisplayLibraryRegisterExtStateCallback(
         &Adapter->Display, AgxwExtOnStateChanged, Adapter);
+    {
+        BOOLEAN eConn = FALSE, eComm = FALSE;
+        AppleDisplayLibraryGetExtActiveMode(
+            &Adapter->Display, NULL, NULL, NULL, NULL, &eConn, &eComm);
+        if (eConn || eComm) {
+            AgxwExtOnStateChanged(Adapter, eConn, eComm);
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1019,6 +1311,8 @@ VOID AgxwExtDisplayQuiesce(_Inout_ PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchangePointer(&Adapter->ExtPipe.PendingBltAllocation, NULL);
     (VOID)InterlockedExchange64(&Adapter->ExtPipe.DroppedMpoPresentId, 0);
     (VOID)InterlockedExchange64(&Adapter->ExtPipe.PendingMpo3PresentId, 0);
+    (VOID)InterlockedExchange(&Adapter->ExtPipe.RemovalRequested, 0);
+    (VOID)KeSetEvent(&Adapter->ExtPipe.RemovalDoneEvent, IO_NO_INCREMENT, FALSE);
     if (Adapter->ExtPipe.VsyncTimer != NULL) {
         (VOID)ExCancelTimer(Adapter->ExtPipe.VsyncTimer, NULL);
     }
@@ -1030,7 +1324,7 @@ VOID AgxwExtDisplayQuiesce(_Inout_ PAGXW_ADAPTER Adapter)
         Adapter->ExtPipe.WorkerThread = NULL;
     }
     HasIf = AppleDisplayLibraryGetExtInterface(&Adapter->Display, &ExtIf);
-    ExAcquireFastMutex(&Adapter->ExtPipe.SurfaceLock);
+    AgxwExtLockSurfaces(Adapter);
     for (i = 0u; i < AGXW_EXT_SURFACE_COUNT; i++) {
         AgxwExtReleaseSurfaceSlotLocked(
             Adapter, &Adapter->ExtPipe.Surfaces[i], HasIf ? &ExtIf : NULL);
@@ -1038,7 +1332,7 @@ VOID AgxwExtDisplayQuiesce(_Inout_ PAGXW_ADAPTER Adapter)
     for (i = 0u; i < 2u; i++) {
         AgxwExtFreeSnapshotSlot(&Adapter->ExtPipe.Snapshots[i], HasIf ? &ExtIf : NULL);
     }
-    ExReleaseFastMutex(&Adapter->ExtPipe.SurfaceLock);
+    AgxwExtUnlockSurfaces(Adapter);
     if (HasIf) {
         ExtIf.Dereference(ExtIf.Context);
     }

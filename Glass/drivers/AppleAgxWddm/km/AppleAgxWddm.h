@@ -4462,7 +4462,10 @@ typedef struct _AGXW_ADAPTER {
         volatile LONG64 VsyncCount;
         volatile LONG64 MapMissCount;
         volatile LONG64 MapHitCount;
+        volatile LONG64 AttemptCount;
         volatile LONG LastPresentStatus;
+        LONG LastLoggedStatus;
+        BOOLEAN HasLoggedStatus;
         PVOID volatile DisplayedAllocation;
         PVOID volatile PendingBltAllocation;
         volatile LONG64 PendingBltAddress;
@@ -4472,7 +4475,9 @@ typedef struct _AGXW_ADAPTER {
         ULONG SnapshotToggle;
         PVOID CurrentExtHandle;
         AGXW_DISPLAY_MPO_STATE ActiveMpoState;
-        FAST_MUTEX SurfaceLock;
+        KMUTEX SurfaceLock;
+        volatile LONG RemovalRequested;
+        KEVENT RemovalDoneEvent;
         KEVENT StopEvent;
         KEVENT FlipEvent;
         KEVENT VsyncEvent;
@@ -4554,6 +4559,7 @@ NTSTATUS AgxwExtQueueFlipForBlt(
 VOID AgxwExtDisplayEvictAllocation(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE Allocation);
+VOID AgxwExtDisplayRequestRemoval(_Inout_ PAGXW_ADAPTER Adapter);
 #endif
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u

@@ -4699,6 +4699,9 @@ VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter)
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalRequested, 1);
     AgxwQueueDisplayFlipWorker(Adapter);
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+    AgxwExtDisplayRequestRemoval(Adapter);
+#endif
 }
 
 _Use_decl_annotations_
@@ -4713,10 +4716,18 @@ VOID AgxwDisplayWaitApertureRemoval(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns
     LARGE_INTEGER due;
 
     due.QuadPart = Timeout100ns < 0 ? Timeout100ns : -10000ll;
-    if (Adapter != NULL)
+    if (Adapter != NULL) {
+#if APPLE_DISPLAY_HAS_EXT_TARGET
+        if (Adapter->ExtPipe.Started &&
+            InterlockedCompareExchange(&Adapter->ExtPipe.RemovalRequested, 0, 0) != 0) {
+            (VOID)KeWaitForSingleObject(&Adapter->ExtPipe.RemovalDoneEvent, Executive,
+                                        KernelMode, FALSE, &due);
+            return;
+        }
+#endif
         (VOID)KeWaitForSingleObject(&Adapter->DisplayApertureRemovalEvent, Executive,
                                     KernelMode, FALSE, &due);
-    else
+    } else
         (VOID)KeDelayExecutionThread(KernelMode, FALSE, &due);
 }
 

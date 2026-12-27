@@ -42,6 +42,9 @@ DEFINE_GUID(TEST_CLSID_AuroraAvdVp9Decoder,
 DEFINE_GUID(TEST_MFVideoFormat_HEVC,
     0x43564548, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 
+DEFINE_GUID(TEST_MFVideoFormat_P010,
+    0x30313050, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+
 typedef HRESULT (WINAPI *PFN_DllGetClassObject)(REFCLSID, REFIID, LPVOID *);
 
 static bool QueryAvdFramesDecoded(uint64_t *outDecoded, uint32_t *outDartErr)
@@ -322,11 +325,12 @@ static int RunNegativeTests(IMFTransform *mft, TestCodec codec)
     HRESULT hr1 = mft->SetInputType(0, bad, MFT_SET_TYPE_TEST_ONLY);
     bad->Release();
 
-    /* 2. 10-bit profile must fail (H.264 High 10=110, HEVC Main 10=2, VP9 Profile 2=2) */
+    /* 2. Unsupported profile must fail (H.264 High 10=110, HEVC RExt=4, VP9 Profile 1=1) */
     MFCreateMediaType(&bad);
     bad->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     bad->SetGUID(MF_MT_SUBTYPE, sub);
-    bad->SetUINT32(MF_MT_MPEG2_PROFILE, (codec == TestCodec::H264) ? 110u : 2u);
+    bad->SetUINT32(MF_MT_MPEG2_PROFILE, (codec == TestCodec::H264) ? 110u :
+                                        (codec == TestCodec::Hevc) ? 4u : 1u);
     HRESULT hr2 = mft->SetInputType(0, bad, MFT_SET_TYPE_TEST_ONLY);
     bad->Release();
 
@@ -345,6 +349,7 @@ static int RunNegativeTests(IMFTransform *mft, TestCodec codec)
 
 struct RefCompare {
     FILE    *f = nullptr;
+    bool     isP010 = false;
     uint32_t max_err = 0;
     uint64_t diff_bytes = 0;
     uint32_t mismatch_frames = 0;
@@ -410,6 +415,9 @@ static int RunDecodeLoop(IMFTransform *mft, const std::vector<std::vector<uint8_
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
                 IMFMediaType *newOut = nullptr;
                 mft->GetOutputAvailableType(0, 0, &newOut);
+                GUID nsub{};
+                newOut->GetGUID(MF_MT_SUBTYPE, &nsub);
+                if (ref) ref->isP010 = IsEqualGUID(nsub, TEST_MFVideoFormat_P010);
                 mft->SetOutputType(0, newOut, 0);
                 MFGetAttributeSize(newOut, MF_MT_FRAME_SIZE, outW, outH);
                 newOut->Release();
@@ -429,11 +437,29 @@ static int RunDecodeLoop(IMFTransform *mft, const std::vector<std::vector<uint8_
                 if (fout)
                     fwrite(p, 1, len, fout);
                 if (ref && ref->f) {
-                    DWORD expect = (*outW) * (*outH) * 3u / 2u;
+                    DWORD expect = ref->isP010 ? ((*outW) * (*outH) * 3u) : ((*outW) * (*outH) * 3u / 2u);
                     ref->buf.resize(expect);
                     if (len < expect || fread(ref->buf.data(), 1, expect, ref->f) != expect) {
                         ref->max_err = 255u;
                         ref->mismatch_frames++;
+                    } else if (ref->isP010) {
+                        uint32_t fmax = 0u;
+                        const uint16_t *hp = reinterpret_cast<const uint16_t *>(p);
+                        const uint16_t *gp = reinterpret_cast<const uint16_t *>(ref->buf.data());
+                        DWORD nSamp = expect / 2u;
+                        for (DWORD i = 0; i < nSamp; ++i) {
+                            if (hp[i] != gp[i]) {
+                                ref->diff_bytes++;
+                                int hs = static_cast<int>(hp[i] >> 6);
+                                int gs = static_cast<int>(gp[i] >> 6);
+                                uint32_t d = static_cast<uint32_t>((hs >= gs) ? (hs - gs) : (gs - hs));
+                                if (d > fmax) fmax = d;
+                            }
+                        }
+                        if (fmax > ref->max_err) ref->max_err = fmax;
+                        if (ref->diff_bytes > 0u && fmax == 0u) ref->mismatch_frames++;
+                        else if (fmax > 0u) ref->mismatch_frames++;
+                        ref->compared_frames++;
                     } else {
                         uint32_t fmax = 0u;
                         for (DWORD i = 0; i < expect; ++i) {
@@ -551,12 +577,14 @@ int main(int argc, char **argv)
     TestCodec codec = TestCodec::H264;
     bool testNeg = false;
     bool testFlush = false;
+    bool wantP010 = false;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--direct") == 0 && i + 1 < argc) directDll = argv[++i];
         else if (strcmp(argv[i], "--registered") == 0) registered = true;
         else if (strcmp(argv[i], "--hevc") == 0) codec = TestCodec::Hevc;
         else if (strcmp(argv[i], "--vp9") == 0) codec = TestCodec::Vp9;
+        else if (strcmp(argv[i], "--p010") == 0) wantP010 = true;
         else if (strcmp(argv[i], "--enum") == 0) doEnum = true;
         else if (strcmp(argv[i], "--in") == 0 && i + 1 < argc) inPath = argv[++i];
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) outPath = argv[++i];
@@ -642,6 +670,8 @@ int main(int argc, char **argv)
     inType->SetGUID(MF_MT_SUBTYPE, inSub);
     if (codec == TestCodec::Vp9 && ivfW > 0 && ivfH > 0)
         MFSetAttributeSize(inType, MF_MT_FRAME_SIZE, ivfW, ivfH);
+    if (wantP010 && (codec == TestCodec::Hevc || codec == TestCodec::Vp9))
+        inType->SetUINT32(MF_MT_MPEG2_PROFILE, 2u);
     if (!seqHdr.empty())
         inType->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, seqHdr.data(), static_cast<UINT32>(seqHdr.size()));
     hr = mft->SetInputType(0, inType, 0);
@@ -653,9 +683,30 @@ int main(int argc, char **argv)
     }
 
     IMFMediaType *outType = nullptr;
-    hr = mft->GetOutputAvailableType(0, 0, &outType);
     UINT32 w = 0, h = 0;
+    bool gotP010 = false;
+    if (wantP010) {
+        for (DWORD idx = 0; idx < 4u; ++idx) {
+            IMFMediaType *cand = nullptr;
+            if (FAILED(mft->GetOutputAvailableType(0, idx, &cand))) break;
+            GUID sub{};
+            cand->GetGUID(MF_MT_SUBTYPE, &sub);
+            if (IsEqualGUID(sub, TEST_MFVideoFormat_P010)) {
+                outType = cand;
+                gotP010 = true;
+                break;
+            }
+            cand->Release();
+        }
+    }
+    if (!outType)
+        hr = mft->GetOutputAvailableType(0, 0, &outType);
+    else
+        hr = S_OK;
     if (SUCCEEDED(hr)) {
+        GUID sub{};
+        outType->GetGUID(MF_MT_SUBTYPE, &sub);
+        gotP010 = IsEqualGUID(sub, TEST_MFVideoFormat_P010);
         MFGetAttributeSize(outType, MF_MT_FRAME_SIZE, &w, &h);
         hr = mft->SetOutputType(0, outType, 0);
         outType->Release();
@@ -665,7 +716,7 @@ int main(int argc, char **argv)
         mft->Release();
         return 4;
     }
-    printf("MFT_TYPES_OK: NV12 %ux%u\n", w, h);
+    printf("MFT_TYPES_OK: %s %ux%u\n", gotP010 ? "P010" : "NV12", w, h);
 
     uint64_t avdBefore = 0, avdAfter = 0;
     uint32_t dartErr = 0;
@@ -673,6 +724,7 @@ int main(int argc, char **argv)
 
     FILE *fout = outPath ? fopen(outPath, "wb") : nullptr;
     RefCompare refCmp;
+    refCmp.isP010 = gotP010;
     if (refPath) {
         refCmp.f = fopen(refPath, "rb");
         if (!refCmp.f) {

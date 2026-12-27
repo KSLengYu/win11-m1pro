@@ -17,6 +17,7 @@ struct avd_hevc_frame_out {
     const uint8_t *y_ptr;
     const uint8_t *uv_ptr;
     uint32_t       y_stride;
+    uint8_t        bit_depth;
     uint32_t       disp_w;
     uint32_t       disp_h;
     uint32_t       coded_w;

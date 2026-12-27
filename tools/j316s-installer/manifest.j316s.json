@@ -283,6 +283,7 @@
     "avd-hevc-dec.exe",
     "avd-vp9-dec.exe",
     "mft-decode-test.exe",
+    "avd-play.exe",
     "obs-aurora-ave.dll",
     "dispext_ctl.exe",
     "dpaudio_ctl.exe"

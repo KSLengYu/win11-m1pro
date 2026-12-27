@@ -131,11 +131,13 @@ static void calc_tile_meta(uint32_t w, uint32_t h, uint32_t bpb,
     *meta = align_up(mw * mh * meta_hdr_bytes, 16u);
 }
 
-void avd_vp9_fill_comp_420_8bit(uint32_t buf_w, uint32_t buf_h, struct avd_vp9_comp *out)
+void avd_vp9_fill_comp_420(uint32_t buf_w, uint32_t buf_h, uint32_t bit_depth,
+                           struct avd_vp9_comp *out)
 {
+    uint32_t bd = (bit_depth > 8u) ? 10u : 8u;
     uint32_t y, y_meta, uv, uv_meta;
-    calc_tile_meta(buf_w, buf_h, 8u, 32u, 32u, &y, &y_meta);
-    calc_tile_meta(buf_w / 2u, buf_h / 2u, 16u, 16u, 8u, &uv, &uv_meta);
+    calc_tile_meta(buf_w, buf_h, bd, 32u, 32u, &y, &y_meta);
+    calc_tile_meta(buf_w / 2u, buf_h / 2u, bd * 2u, 16u, 8u, &uv, &uv_meta);
     out->offsets[0] = y;
     out->offsets[1] = 0u;
     out->offsets[2] = y + y_meta + uv;
@@ -143,21 +145,35 @@ void avd_vp9_fill_comp_420_8bit(uint32_t buf_w, uint32_t buf_h, struct avd_vp9_c
     out->size = y_meta + y + uv_meta + uv;
 }
 
-void avd_vp9_calc_pic_layout(uint32_t coded_w, uint32_t coded_h, struct avd_vp9_pic_layout *out)
+void avd_vp9_fill_comp_420_8bit(uint32_t buf_w, uint32_t buf_h, struct avd_vp9_comp *out)
 {
+    avd_vp9_fill_comp_420(buf_w, buf_h, 8u, out);
+}
+
+void avd_vp9_calc_pic_layout_bd(uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth,
+                                struct avd_vp9_pic_layout *out)
+{
+    uint32_t bd = (bit_depth > 8u) ? 10u : 8u;
+    uint32_t bps = (bd > 8u) ? 2u : 1u;
     memset(out, 0, sizeof(*out));
     out->coded_w = coded_w;
     out->coded_h = coded_h;
+    out->bit_depth = (uint8_t)bd;
     uint32_t bw = align_up(coded_w, 64u);
     uint32_t bh = align_up(coded_h, 16u);
     out->buf_w = (bw < 64u) ? 64u : bw;
     out->buf_h = (bh < 64u) ? 64u : bh;
-    out->y_stride = out->buf_w;
+    out->y_stride = out->buf_w * bps;
     out->y_off = 0u;
     out->uv_off = align_up(out->y_stride * out->buf_h, 256u);
     out->comp_off = align_up(out->uv_off + out->y_stride * (out->buf_h / 2u), 256u);
-    avd_vp9_fill_comp_420_8bit(out->buf_w, out->buf_h, &out->comp);
+    avd_vp9_fill_comp_420(out->buf_w, out->buf_h, bd, &out->comp);
     out->total_bytes = align_up(out->comp_off + out->comp.size, 16384u);
+}
+
+void avd_vp9_calc_pic_layout(uint32_t coded_w, uint32_t coded_h, struct avd_vp9_pic_layout *out)
+{
+    avd_vp9_calc_pic_layout_bd(coded_w, coded_h, 8u, out);
 }
 
 uint32_t avd_vp9_seg_map_size(uint32_t width, uint32_t height)

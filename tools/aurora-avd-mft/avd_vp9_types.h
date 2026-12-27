@@ -282,6 +282,7 @@ struct avd_vp9_pic_layout {
     uint32_t buf_w;
     uint32_t buf_h;
     uint32_t y_stride;
+    uint8_t  bit_depth; /* 8 (NV12) or 10 (P010) */
     uint32_t y_off;
     uint32_t uv_off;
     uint32_t comp_off;
@@ -325,6 +326,7 @@ struct avd_vp9_frame_out {
     const uint8_t *y_ptr;
     const uint8_t *uv_ptr;
     uint32_t       y_stride;
+    uint8_t        bit_depth;
     uint32_t       disp_w;
     uint32_t       disp_h;
     uint32_t       coded_w;

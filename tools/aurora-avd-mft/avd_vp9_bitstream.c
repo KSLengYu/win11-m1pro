@@ -323,10 +323,16 @@ void avd_vp9_parser_reset(struct avd_vp9_parser_state *st)
 
 static bool parse_color_config(struct vp9_br *br, struct avd_vp9_frame_hdr *hdr)
 {
-    hdr->bit_depth = 8u;
+    if (hdr->profile >= 2u) {
+        if (br_read_bit(br))
+            return false; /* 12-bit unsupported; only 10-bit Profile 2 */
+        hdr->bit_depth = 10u;
+    } else {
+        hdr->bit_depth = 8u;
+    }
     hdr->color_space = (uint8_t)br_read_bits(br, 3u);
     if (hdr->color_space == 7u /* RGB */) {
-        return false; /* Profile 0 does not support RGB */
+        return false; /* Profile 0/2 4:2:0 does not support RGB */
     }
     if (br_read_bit(br))
         hdr->flags |= AVD_VP9_FRAME_FLAG_COLOR_RANGE_FULL;
@@ -372,10 +378,10 @@ int avd_vp9_parse_uncompressed_header(const struct avd_vp9_parser_state *st,
     if (br.err)
         return AVD_VP9_ERR_INVAL;
     out_hdr->profile = profile;
-    if (profile != 0u)
-        return AVD_VP9_ERR_UNSUP; /* Only Profile 0 (8-bit 4:2:0) is supported */
+    if (profile != 0u && profile != 2u)
+        return AVD_VP9_ERR_UNSUP; /* Only Profile 0 (8-bit) and Profile 2 (10-bit) 4:2:0 */
 
-    out_hdr->bit_depth = 8u;
+    out_hdr->bit_depth = (profile == 2u) ? 10u : 8u;
     out_hdr->show_existing_frame = br_read_bit(&br) != 0u;
     if (out_hdr->show_existing_frame) {
         out_hdr->frame_to_show_map_idx = (uint8_t)br_read_bits(&br, 3u);
@@ -407,7 +413,12 @@ int avd_vp9_parse_uncompressed_header(const struct avd_vp9_parser_state *st,
         if (intra_only) {
             if (br_read_bits(&br, 24u) != VP9_SYNCCODE)
                 return AVD_VP9_ERR_INVAL;
-            out_hdr->flags |= AVD_VP9_FRAME_FLAG_X_SUBSAMPLING | AVD_VP9_FRAME_FLAG_Y_SUBSAMPLING;
+            if (out_hdr->profile > 0u) {
+                if (!parse_color_config(&br, out_hdr))
+                    return AVD_VP9_ERR_UNSUP;
+            } else {
+                out_hdr->flags |= AVD_VP9_FRAME_FLAG_X_SUBSAMPLING | AVD_VP9_FRAME_FLAG_Y_SUBSAMPLING;
+            }
             out_hdr->refresh_frame_flags = (uint8_t)br_read_bits(&br, 8u);
             parse_frame_size(&br, out_hdr);
             parse_render_size(&br, out_hdr);

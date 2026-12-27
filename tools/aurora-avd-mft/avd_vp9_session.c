@@ -46,6 +46,7 @@ static void free_pic_and_scratch(struct avd_vp9_session *s)
     }
     s->alloc_w = 0u;
     s->alloc_h = 0u;
+    s->alloc_bit_depth = 0u;
     memset(&s->pic_layout, 0, sizeof(s->pic_layout));
     memset(&s->scr_layout, 0, sizeof(s->scr_layout));
 }
@@ -74,17 +75,20 @@ static int ensure_bs_buf(struct avd_vp9_session *s, uint32_t needed)
     return AVD_VP9_OK;
 }
 
-static int ensure_scratch_and_layout(struct avd_vp9_session *s, uint32_t w, uint32_t h)
+static int ensure_scratch_and_layout(struct avd_vp9_session *s, uint32_t w, uint32_t h,
+                                     uint32_t bit_depth)
 {
+    uint32_t bd = (bit_depth > 8u) ? 10u : 8u;
     struct avd_vp9_pic_layout need_pic;
-    avd_vp9_calc_pic_layout(w, h, &need_pic);
+    avd_vp9_calc_pic_layout_bd(w, h, bd, &need_pic);
 
-    if (s->scr_allocated && need_pic.buf_w <= s->alloc_w && need_pic.buf_h <= s->alloc_h)
+    if (s->scr_allocated && s->alloc_bit_depth == bd &&
+        need_pic.buf_w <= s->alloc_w && need_pic.buf_h <= s->alloc_h)
         return AVD_VP9_OK;
 
-    /* Grow only (never shrink mid-stream, preserving active inter references). */
-    uint32_t new_w = (need_pic.buf_w > s->alloc_w) ? need_pic.buf_w : s->alloc_w;
-    uint32_t new_h = (need_pic.buf_h > s->alloc_h) ? need_pic.buf_h : s->alloc_h;
+    /* Grow only on same bit depth (never shrink mid-stream, preserving active inter refs). */
+    uint32_t new_w = (s->alloc_bit_depth == bd && need_pic.buf_w < s->alloc_w) ? s->alloc_w : need_pic.buf_w;
+    uint32_t new_h = (s->alloc_bit_depth == bd && need_pic.buf_h < s->alloc_h) ? s->alloc_h : need_pic.buf_h;
 
     free_pic_and_scratch(s);
     avd_vp9_dpb_reset(&s->dpb);
@@ -92,8 +96,8 @@ static int ensure_scratch_and_layout(struct avd_vp9_session *s, uint32_t w, uint
     s->seg_reset = true;
     s->color_cur = 0u;
 
-    avd_vp9_calc_pic_layout(new_w, new_h, &s->pic_layout);
-    avd_vp9_calc_scratch_layout(new_w, new_h, 8u, &s->scr_layout);
+    avd_vp9_calc_pic_layout_bd(new_w, new_h, bd, &s->pic_layout);
+    avd_vp9_calc_scratch_layout(new_w, new_h, bd, &s->scr_layout);
 
     int rc = avd_vp9_alloc_buf(s->dev, s->scr_layout.total_bytes, &s->scr_buf);
     if (rc != AVD_VP9_OK)
@@ -101,6 +105,7 @@ static int ensure_scratch_and_layout(struct avd_vp9_session *s, uint32_t w, uint
     s->scr_allocated = true;
     s->alloc_w = s->pic_layout.buf_w;
     s->alloc_h = s->pic_layout.buf_h;
+    s->alloc_bit_depth = (uint8_t)bd;
     memset((void *)(uintptr_t)s->scr_buf.UserVa, 0, (size_t)s->scr_buf.Size);
     return AVD_VP9_OK;
 }
@@ -202,6 +207,7 @@ static int emit_slot(struct avd_vp9_session *s, int slot,
     fo.y_ptr = base + s->pic_layout.y_off;
     fo.uv_ptr = base + s->pic_layout.uv_off;
     fo.y_stride = s->pic_layout.y_stride;
+    fo.bit_depth = s->pic_layout.bit_depth;
     fo.disp_w = ds->width;
     fo.disp_h = ds->height;
     fo.coded_w = s->pic_layout.buf_w;
@@ -252,7 +258,7 @@ static int decode_single_frame(struct avd_vp9_session *s,
     if (rc != AVD_VP9_OK)
         return rc;
 
-    rc = ensure_scratch_and_layout(s, hdr.width, hdr.height);
+    rc = ensure_scratch_and_layout(s, hdr.width, hdr.height, hdr.bit_depth);
     if (rc != AVD_VP9_OK)
         return rc;
 

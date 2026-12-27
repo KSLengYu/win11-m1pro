@@ -51,7 +51,11 @@ struct avd_vp9_pack_params {
     uint64_t coded_iova;
 };
 
+void     avd_vp9_fill_comp_420(uint32_t buf_w, uint32_t buf_h, uint32_t bit_depth,
+                               struct avd_vp9_comp *out);
 void     avd_vp9_fill_comp_420_8bit(uint32_t buf_w, uint32_t buf_h, struct avd_vp9_comp *out);
+void     avd_vp9_calc_pic_layout_bd(uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth,
+                                    struct avd_vp9_pic_layout *out);
 void     avd_vp9_calc_pic_layout(uint32_t coded_w, uint32_t coded_h, struct avd_vp9_pic_layout *out);
 uint32_t avd_vp9_seg_map_size(uint32_t width, uint32_t height);
 void     avd_vp9_calc_scratch_layout(uint32_t max_w, uint32_t max_h, uint32_t bit_depth,

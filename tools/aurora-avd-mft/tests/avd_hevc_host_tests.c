@@ -554,6 +554,24 @@ static void test_t6000_rev4_layout_and_packing(void)
     avd_hevc_calc_scratch_layout(&sps_tbl[0], &pps_tbl[0], &ti, &scr);
     assert((scr.total_bytes & 16383u) == 0u && scr.sw_left_off > scr.ip_above_off);
 
+    /* Main10 (10-bit 4:2:0 P010) layout and scratch checks. */
+    struct avd_hevc_pic_layout pl10;
+    avd_hevc_calc_pic_layout_bd(1280u, 720u, 10u, &pl10);
+    assert(pl10.bit_depth == 10u && pl10.buf_w == 1280u && pl10.buf_h == 720u);
+    assert(pl10.y_stride == 2560u);
+    assert(pl10.uv_off == 2560u * 720u);
+    /* Exact upstream avd-drv.c calc_tile_meta: Y bpb=10 -> 2 B/s, UV bpb=20 -> 3 B/s. */
+    assert(pl10.comp.offsets[0] == (1280u / 32u) * ((720u + 31u) / 32u) * (32u * 32u * 2u));
+    assert(pl10.comp.offsets[1] == 0u);
+    assert(pl10.comp.size > pl10.comp.offsets[2]);
+
+    struct avd_hevc_sps sps10 = sps_tbl[0];
+    sps10.bit_depth_luma_minus8 = 2u;
+    sps10.bit_depth_chroma_minus8 = 2u;
+    struct avd_hevc_scratch_layout scr10;
+    avd_hevc_calc_scratch_layout(&sps10, &pps_tbl[0], &ti, &scr10);
+    assert(scr10.total_bytes >= scr.total_bytes);
+
     uint8_t sl_nal[1024];
     static const uint8_t payload[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
     uint32_t sl_len = make_hevc_slice(sl_nal, AVD_HEVC_NAL_IDR_W_RADL, 0u,
@@ -624,6 +642,48 @@ static void test_t6000_rev4_layout_and_packing(void)
     assert(words[28] == (0x30000700u >> 8));
     /* End EXEC must have FLAG_END (bit 10). */
     assert(words[nwords - 1u] == ((0x2bu << 24) | (1u << 10)));
+
+    /* Verify ITU-T H.265 7.4.3.3.1 deblocking default: enabled whenever
+     * deblocking_filter_disabled == false, even when strong_intra_smoothing,
+     * slice_sao_luma, and deblocking_filter_control_present are all false. */
+    {
+        struct avd_hevc_sps dblk_sps = sps_tbl[0];
+        struct avd_hevc_pps dblk_pps = pps_tbl[0];
+        struct avd_hevc_slice_hdr dblk_sh = sh;
+        struct avd_hevc_slice_input dblk_si = { .hdr = &dblk_sh, .nal_iova = 0x10000000ULL, .nal_len = sl_len };
+        struct avd_hevc_pack_params dblk_pp = pp;
+        uint32_t dblk_words[2048];
+        uint32_t dblk_nw = 0u, dblk_k = 0u;
+        bool found_en = false, found_dis = false;
+
+        dblk_sps.strong_intra_smoothing_enabled = false;
+        dblk_pps.deblocking_filter_control_present = false;
+        dblk_pps.deblocking_filter_override_enabled = false;
+        dblk_sh.slice_sao_luma = false;
+        dblk_sh.deblocking_filter_disabled = false;
+        dblk_pp.sps = &dblk_sps;
+        dblk_pp.pps = &dblk_pps;
+        dblk_pp.slices = &dblk_si;
+
+        assert(avd_hevc_pack_picture(&dblk_pp, dblk_words, 2048u, &dblk_nw, &dblk_k) == AVD_HEVC_OK);
+        for (uint32_t i = 0; i < dblk_nw; ++i) {
+            if ((dblk_words[i] >> 20) == 0x2dau) {
+                assert((dblk_words[i] & (1u << 16)) != 0u);
+                found_en = true;
+            }
+        }
+        assert(found_en);
+
+        dblk_sh.deblocking_filter_disabled = true;
+        assert(avd_hevc_pack_picture(&dblk_pp, dblk_words, 2048u, &dblk_nw, &dblk_k) == AVD_HEVC_OK);
+        for (uint32_t i = 0; i < dblk_nw; ++i) {
+            if ((dblk_words[i] >> 20) == 0x2dau) {
+                assert((dblk_words[i] & (1u << 16)) == 0u);
+                found_dis = true;
+            }
+        }
+        assert(found_dis);
+    }
 
     /* Test scaling-list emission word count & non-intra P-slice with active ref. */
     sps_tbl[0].scaling_list_enabled = true;

@@ -305,10 +305,47 @@ static void test_header_parsing_and_profile_reject(void)
     CHECK((hdr.ref_frame_sign_bias & AVD_VP9_SIGN_BIAS_ALT) != 0u);
     CHECK(hdr.allow_comp_inter);
 
-    /* Reject Profile 2 (10-bit) */
+    /* Profile 1 (4:2:2/4:4:4) must be rejected */
     memset(&bw, 0, sizeof(bw));
-    bw_put(&bw, 2u, 2u); bw_put(&bw, 2u, 2u); /* profile 2: low=0, high=1 */
+    bw_put(&bw, 2u, 2u); bw_put(&bw, 1u, 1u); bw_put(&bw, 0u, 1u); /* profile 1: low=1, high=0 */
     CHECK(avd_vp9_parse_uncompressed_header(&st, bw.buf, 4u, &hdr) == AVD_VP9_ERR_UNSUP);
+
+    /* Profile 2 (10-bit 4:2:0) keyframe accepted; 12-bit rejected */
+    memset(&bw, 0, sizeof(bw));
+    bw_put(&bw, 2u, 2u);
+    bw_put(&bw, 0u, 1u); bw_put(&bw, 1u, 1u); /* profile 2: low=0, high=1 */
+    bw_put(&bw, 0u, 1u); /* show_existing_frame */
+    bw_put(&bw, 0u, 1u); /* key_frame */
+    bw_put(&bw, 1u, 1u); /* show_frame */
+    bw_put(&bw, 0u, 1u); /* error_resilient */
+    bw_put(&bw, 0x498342u, 24u); /* sync code */
+    bw_put(&bw, 0u, 1u); /* ten_or_twelve = 0 (10-bit) */
+    bw_put(&bw, 2u, 3u); /* BT.709 */
+    bw_put(&bw, 0u, 1u); /* limited range */
+    bw_put(&bw, 127u, 16u); bw_put(&bw, 127u, 16u); /* 128x128 */
+    bw_put(&bw, 0u, 1u); /* render_and_frame_size_different */
+    bw_put(&bw, 0u, 1u); /* refresh_ctx */
+    bw_put(&bw, 0u, 1u); /* parallel */
+    bw_put(&bw, 0u, 2u); /* frame_context_idx */
+    bw_put(&bw, 0u, 6u); bw_put(&bw, 0u, 3u); bw_put(&bw, 0u, 1u); /* lf */
+    bw_put(&bw, 64u, 8u); bw_put(&bw, 0u, 1u); bw_put(&bw, 0u, 1u); bw_put(&bw, 0u, 1u); /* quant */
+    bw_put(&bw, 0u, 1u); /* seg disabled */
+    bw_put(&bw, 0u, 1u); bw_put(&bw, 0u, 1u); /* tiles */
+    bw_put(&bw, 1u, 16u); /* header_size_in_bytes */
+    while (bw.bit_pos & 7u) bw_put(&bw, 0u, 1u);
+    hdr_bytes = bw.bit_pos >> 3;
+    bw.buf[hdr_bytes] = 0x77u;
+    CHECK(avd_vp9_parse_uncompressed_header(&st, bw.buf, hdr_bytes + 1u, &hdr) == AVD_VP9_OK);
+    CHECK(hdr.profile == 2u && hdr.bit_depth == 10u && hdr.width == 128u && hdr.height == 128u);
+
+    /* Profile 2 12-bit (ten_or_twelve=1) must be rejected */
+    memset(&bw, 0, sizeof(bw));
+    bw_put(&bw, 2u, 2u);
+    bw_put(&bw, 0u, 1u); bw_put(&bw, 1u, 1u); /* profile 2 */
+    bw_put(&bw, 0u, 1u); bw_put(&bw, 0u, 1u); bw_put(&bw, 1u, 1u); bw_put(&bw, 0u, 1u);
+    bw_put(&bw, 0x498342u, 24u);
+    bw_put(&bw, 1u, 1u); /* ten_or_twelve = 1 (12-bit) */
+    CHECK(avd_vp9_parse_uncompressed_header(&st, bw.buf, 16u, &hdr) == AVD_VP9_ERR_UNSUP);
 }
 
 static void test_dpb_and_no_aliasing(void)
@@ -445,9 +482,32 @@ static void test_prob_adaptation_and_pack(void)
     uint32_t expect_q = (128u << 15) | ((uint32_t)(-7 & 0x1f) << 10) | ((uint32_t)(-3 & 0x1f) << 5) | 4u;
     CHECK(words[26] == expect_q);
     uint32_t expect_lf0 = (3u << 28) | (1u << 21) | ((uint32_t)(-1 & 0x7f) << 7);
-    uint32_t expect_lf1 = (16u << 14) | ((uint32_t)(-2 & 0x7f) << 7);
     CHECK(words[27] == expect_lf0);
+    uint32_t expect_lf1 = (16u << 14) | ((uint32_t)(-2 & 0x7f) << 7);
     CHECK(words[28] == expect_lf1);
+    /* Pack 10-bit Profile 2 layout & scratch check */
+    struct avd_vp9_pic_layout pl10;
+    avd_vp9_calc_pic_layout_bd(1280u, 720u, 10u, &pl10);
+    CHECK(pl10.bit_depth == 10u && pl10.y_stride == 2560u);
+    CHECK(pl10.uv_off == 2560u * 720u);
+    CHECK(pl10.comp.offsets[0] == (1280u / 32u) * ((720u + 31u) / 32u) * (32u * 32u * 2u));
+
+    struct avd_vp9_scratch_layout sl10;
+    avd_vp9_calc_scratch_layout(1280u, 720u, 10u, &sl10);
+    CHECK(sl10.total_bytes >= sl.total_bytes && (sl10.total_bytes & 16383u) == 0u);
+
+    /* Pack Rev4 instruction stream for Profile 2 10-bit header word */
+    struct avd_vp9_frame_hdr hdr10 = hdr;
+    hdr10.profile = 2u;
+    hdr10.bit_depth = 10u;
+    pp.hdr = &hdr10;
+    pp.y_stride = pl10.y_stride;
+    pp.comp = &pl10.comp;
+    uint32_t words10[256];
+    uint32_t wc10 = 0u, kicks10 = 0u;
+    CHECK(avd_vp9_pack_picture(&pp, words10, 256u, &wc10, &kicks10) == AVD_VP9_OK);
+    CHECK(((words10[6] >> 19) & 0x1fu) == 2u); /* BIT_DEPTH_C(profile=2) */
+    CHECK(((words10[6] >> 15) & 0xfu) == 2u);  /* BIT_DEPTH_L(10-8=2) */
 }
 
 int main(void)

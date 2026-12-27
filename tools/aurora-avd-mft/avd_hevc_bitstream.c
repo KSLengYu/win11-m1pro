@@ -618,8 +618,9 @@ int avd_hevc_parse_sps(const uint8_t *nal, uint32_t len,
 
     out->bit_depth_luma_minus8 = (uint8_t)br_ue(&b);
     out->bit_depth_chroma_minus8 = (uint8_t)br_ue(&b);
-    if (out->bit_depth_luma_minus8 != 0u || out->bit_depth_chroma_minus8 != 0u)
-        return AVD_HEVC_ERR_NOTSUP; /* 8-bit Main Profile only */
+    if (!((out->bit_depth_luma_minus8 == 0u && out->bit_depth_chroma_minus8 == 0u) ||
+          (out->bit_depth_luma_minus8 == 2u && out->bit_depth_chroma_minus8 == 2u)))
+        return AVD_HEVC_ERR_NOTSUP; /* 8-bit Main or 10-bit Main10 only */
 
     out->log2_max_pic_order_cnt_lsb_minus4 = (uint8_t)br_ue(&b);
     if (out->log2_max_pic_order_cnt_lsb_minus4 > 12u)
@@ -828,13 +829,13 @@ static void parse_pred_weight_table(struct br *b,
     for (uint32_t i = 0; i <= sl->num_ref_idx_l0_active_minus1 && i < 16u; ++i) {
         if (l0_w[i]) {
             wt->delta_luma_weight_l0[i] = (int8_t)br_se(b);
-            wt->luma_offset_l0[i] = (int8_t)br_se(b);
+            wt->luma_offset_l0[i] = (int16_t)br_se(b);
         }
         if (l0_cw[i]) {
             wt->delta_chroma_weight_l0[i][0] = (int8_t)br_se(b);
-            wt->chroma_offset_l0[i][0] = (int8_t)br_se(b);
+            wt->chroma_offset_l0[i][0] = (int16_t)br_se(b);
             wt->delta_chroma_weight_l0[i][1] = (int8_t)br_se(b);
-            wt->chroma_offset_l0[i][1] = (int8_t)br_se(b);
+            wt->chroma_offset_l0[i][1] = (int16_t)br_se(b);
         }
     }
 
@@ -847,13 +848,13 @@ static void parse_pred_weight_table(struct br *b,
         for (uint32_t i = 0; i <= sl->num_ref_idx_l1_active_minus1 && i < 16u; ++i) {
             if (l1_w[i]) {
                 wt->delta_luma_weight_l1[i] = (int8_t)br_se(b);
-                wt->luma_offset_l1[i] = (int8_t)br_se(b);
+                wt->luma_offset_l1[i] = (int16_t)br_se(b);
             }
             if (l1_cw[i]) {
                 wt->delta_chroma_weight_l1[i][0] = (int8_t)br_se(b);
-                wt->chroma_offset_l1[i][0] = (int8_t)br_se(b);
+                wt->chroma_offset_l1[i][0] = (int16_t)br_se(b);
                 wt->delta_chroma_weight_l1[i][1] = (int8_t)br_se(b);
-                wt->chroma_offset_l1[i][1] = (int8_t)br_se(b);
+                wt->chroma_offset_l1[i][1] = (int16_t)br_se(b);
             }
         }
     }

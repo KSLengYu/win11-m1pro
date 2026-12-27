@@ -17,6 +17,7 @@ struct dump_ctx {
     uint32_t frames;
     uint32_t disp_w;
     uint32_t disp_h;
+    uint8_t  bit_depth;
     bool     print_frames;
     uint64_t total_y_diff;
     uint64_t total_uv_diff;
@@ -34,19 +35,22 @@ static int on_frame(const struct avd_vp9_frame_out *f, void *user)
 
     dc->disp_w = f->disp_w;
     dc->disp_h = f->disp_h;
+    dc->bit_depth = f->bit_depth ? f->bit_depth : 8u;
+    uint32_t bps = (dc->bit_depth > 8u) ? 2u : 1u;
+    size_t row_bytes = (size_t)f->disp_w * bps;
 
     if (dc->out) {
         for (uint32_t y = 0; y < f->disp_h; ++y)
-            fwrite(f->y_ptr + (size_t)y * f->y_stride, 1, f->disp_w, dc->out);
+            fwrite(f->y_ptr + (size_t)y * f->y_stride, 1, row_bytes, dc->out);
         for (uint32_t y = 0; y < f->disp_h / 2u; ++y)
-            fwrite(f->uv_ptr + (size_t)y * f->y_stride, 1, f->disp_w, dc->out);
+            fwrite(f->uv_ptr + (size_t)y * f->y_stride, 1, row_bytes, dc->out);
     }
 
     uint64_t fy_diff = 0u, fuv_diff = 0u;
     uint32_t fmax = 0u;
     if (dc->ref) {
-        size_t y_bytes = (size_t)f->disp_w * f->disp_h;
-        size_t uv_bytes = (size_t)f->disp_w * (f->disp_h / 2u);
+        size_t y_bytes = row_bytes * f->disp_h;
+        size_t uv_bytes = row_bytes * (f->disp_h / 2u);
         size_t need = y_bytes + uv_bytes;
         if (dc->ref_buf_cap < need) {
             uint8_t *nb = (uint8_t *)realloc(dc->ref_buf, need);
@@ -56,31 +60,62 @@ static int on_frame(const struct avd_vp9_frame_out *f, void *user)
             dc->ref_buf_cap = need;
         }
         if (fread(dc->ref_buf, 1, need, dc->ref) != need) {
-            fprintf(stderr, "ERROR: reference NV12 truncated at frame %u\n", dc->frames);
+            fprintf(stderr, "ERROR: reference frame truncated at frame %u\n", dc->frames);
             return AVD_VP9_ERR_INVAL;
         }
 
-        const uint8_t *ry = dc->ref_buf;
-        for (uint32_t y = 0; y < f->disp_h; ++y) {
-            const uint8_t *hy = f->y_ptr + (size_t)y * f->y_stride;
-            const uint8_t *gy = ry + (size_t)y * f->disp_w;
-            for (uint32_t x = 0; x < f->disp_w; ++x) {
-                uint32_t d = (hy[x] >= gy[x]) ? (uint32_t)(hy[x] - gy[x]) : (uint32_t)(gy[x] - hy[x]);
-                if (d != 0u) {
-                    fy_diff++;
-                    if (d > fmax) fmax = d;
+        if (bps == 2u) {
+            const uint8_t *ry = dc->ref_buf;
+            for (uint32_t y = 0; y < f->disp_h; ++y) {
+                const uint16_t *hy = (const uint16_t *)(f->y_ptr + (size_t)y * f->y_stride);
+                const uint16_t *gy = (const uint16_t *)(ry + (size_t)y * row_bytes);
+                for (uint32_t x = 0; x < f->disp_w; ++x) {
+                    if (hy[x] != gy[x]) {
+                        fy_diff++;
+                        int hs = (int)(hy[x] >> 6);
+                        int gs = (int)(gy[x] >> 6);
+                        uint32_t d = (uint32_t)((hs >= gs) ? (hs - gs) : (gs - hs));
+                        if (d > fmax) fmax = d;
+                    }
                 }
             }
-        }
-        const uint8_t *ruv = dc->ref_buf + y_bytes;
-        for (uint32_t y = 0; y < f->disp_h / 2u; ++y) {
-            const uint8_t *huv = f->uv_ptr + (size_t)y * f->y_stride;
-            const uint8_t *guv = ruv + (size_t)y * f->disp_w;
-            for (uint32_t x = 0; x < f->disp_w; ++x) {
-                uint32_t d = (huv[x] >= guv[x]) ? (uint32_t)(huv[x] - guv[x]) : (uint32_t)(guv[x] - huv[x]);
-                if (d != 0u) {
-                    fuv_diff++;
-                    if (d > fmax) fmax = d;
+            const uint8_t *ruv = dc->ref_buf + y_bytes;
+            for (uint32_t y = 0; y < f->disp_h / 2u; ++y) {
+                const uint16_t *huv = (const uint16_t *)(f->uv_ptr + (size_t)y * f->y_stride);
+                const uint16_t *guv = (const uint16_t *)(ruv + (size_t)y * row_bytes);
+                for (uint32_t x = 0; x < f->disp_w; ++x) {
+                    if (huv[x] != guv[x]) {
+                        fuv_diff++;
+                        int hs = (int)(huv[x] >> 6);
+                        int gs = (int)(guv[x] >> 6);
+                        uint32_t d = (uint32_t)((hs >= gs) ? (hs - gs) : (gs - hs));
+                        if (d > fmax) fmax = d;
+                    }
+                }
+            }
+        } else {
+            const uint8_t *ry = dc->ref_buf;
+            for (uint32_t y = 0; y < f->disp_h; ++y) {
+                const uint8_t *hy = f->y_ptr + (size_t)y * f->y_stride;
+                const uint8_t *gy = ry + (size_t)y * row_bytes;
+                for (uint32_t x = 0; x < f->disp_w; ++x) {
+                    uint32_t d = (hy[x] >= gy[x]) ? (uint32_t)(hy[x] - gy[x]) : (uint32_t)(gy[x] - hy[x]);
+                    if (d != 0u) {
+                        fy_diff++;
+                        if (d > fmax) fmax = d;
+                    }
+                }
+            }
+            const uint8_t *ruv = dc->ref_buf + y_bytes;
+            for (uint32_t y = 0; y < f->disp_h / 2u; ++y) {
+                const uint8_t *huv = f->uv_ptr + (size_t)y * f->y_stride;
+                const uint8_t *guv = ruv + (size_t)y * row_bytes;
+                for (uint32_t x = 0; x < f->disp_w; ++x) {
+                    uint32_t d = (huv[x] >= guv[x]) ? (uint32_t)(huv[x] - guv[x]) : (uint32_t)(guv[x] - huv[x]);
+                    if (d != 0u) {
+                        fuv_diff++;
+                        if (d > fmax) fmax = d;
+                    }
                 }
             }
         }
@@ -88,12 +123,12 @@ static int on_frame(const struct avd_vp9_frame_out *f, void *user)
         dc->total_y_diff += fy_diff;
         dc->total_uv_diff += fuv_diff;
         if (fmax > dc->max_err) dc->max_err = fmax;
-        if (fmax > 0u) dc->ref_mismatch_frames++;
+        if (fy_diff > 0u || fuv_diff > 0u) dc->ref_mismatch_frames++;
     }
 
     if (dc->print_frames) {
-        printf("FRAME %u: %ux%u (coded %ux%u) kf=%u ex=%u hw_us=%u",
-               dc->frames, f->disp_w, f->disp_h, f->coded_w, f->coded_h,
+        printf("FRAME %u: %ux%u %ub (coded %ux%u) kf=%u ex=%u hw_us=%u",
+               dc->frames, f->disp_w, f->disp_h, (unsigned)dc->bit_depth, f->coded_w, f->coded_h,
                f->is_keyframe ? 1u : 0u, f->from_existing ? 1u : 0u, f->elapsed_us);
         if (dc->ref)
             printf(" y_diff=%llu uv_diff=%llu max_err=%u",
@@ -226,11 +261,11 @@ int main(int argc, char **argv)
     free(dc.ref_buf);
     free(buf);
 
-    printf("VP9_DEC: rc=%d sub=%llu out=%u size=%ux%u vp=%u hw_us=%llu hw_fps=%.1f wall_ms=%.2f wall_fps=%.1f "
+    printf("VP9_DEC: rc=%d sub=%llu out=%u size=%ux%u bd=%u vp=%u hw_us=%llu hw_fps=%.1f wall_ms=%.2f wall_fps=%.1f "
            "status=%u dart_err=0x%x@0x%llx vp_st=[0x%x,0x%x,0x%x,0x%x]",
            rc,
            (unsigned long long)sess.frames_submitted, dc.frames,
-           dc.disp_w, dc.disp_h, sess.last_vp_used,
+           dc.disp_w, dc.disp_h, (unsigned)(dc.bit_depth ? dc.bit_depth : 8u), sess.last_vp_used,
            (unsigned long long)sess.total_hw_us, hw_fps, wall_ms, wall_fps,
            sess.last_status, sess.last_dart_err, (unsigned long long)sess.last_dart_fault_addr,
            sess.last_vp_status[0], sess.last_vp_status[1],
@@ -251,6 +286,6 @@ int main(int argc, char **argv)
     }
 
     avd_vp9_session_close(&sess);
-    bool ref_ok = (!ref_path) || (dc.max_err == 0u && dc.ref_mismatch_frames == 0u);
+    bool ref_ok = (!ref_path) || (dc.total_y_diff == 0u && dc.total_uv_diff == 0u && dc.ref_mismatch_frames == 0u);
     return (rc == AVD_VP9_OK && dc.frames > 0u && sess.last_dart_err == 0u && ref_ok) ? 0 : 2;
 }

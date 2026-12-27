@@ -214,13 +214,13 @@ struct avd_hevc_pred_weight_table {
     uint8_t luma_log2_weight_denom;
     int8_t  delta_chroma_log2_weight_denom;
     int8_t  delta_luma_weight_l0[16];
-    int8_t  luma_offset_l0[16];
+    int16_t luma_offset_l0[16];
     int8_t  delta_chroma_weight_l0[16][2];
-    int8_t  chroma_offset_l0[16][2];
+    int16_t chroma_offset_l0[16][2];
     int8_t  delta_luma_weight_l1[16];
-    int8_t  luma_offset_l1[16];
+    int16_t luma_offset_l1[16];
     int8_t  delta_chroma_weight_l1[16][2];
-    int8_t  chroma_offset_l1[16][2];
+    int16_t chroma_offset_l1[16][2];
 };
 
 struct avd_hevc_slice_hdr {
@@ -324,7 +324,8 @@ struct avd_hevc_pic_layout {
     uint32_t coded_h;
     uint32_t buf_w;    /* align_up(coded_w, 64) */
     uint32_t buf_h;    /* align_up(coded_h, 16) */
-    uint32_t y_stride; /* == buf_w */
+    uint32_t y_stride; /* == buf_w * bps (bytes) */
+    uint8_t  bit_depth; /* 8 (NV12) or 10 (P010) */
     uint32_t y_off;
     uint32_t uv_off;
     uint32_t comp_off;

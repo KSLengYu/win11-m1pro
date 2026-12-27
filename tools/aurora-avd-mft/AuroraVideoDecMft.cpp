@@ -59,6 +59,9 @@ DEFINE_GUID(AURORA_MEDIASUBTYPE_HVC1,
 DEFINE_GUID(AURORA_MEDIASUBTYPE_HEV1,
     0x31766568, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 
+DEFINE_GUID(AURORA_MEDIASUBTYPE_P010,
+    0x30313050, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+
 DEFINE_GUID(AURORA_MFSampleExtension_CleanPoint,
     0x9cdf01d8, 0xa0f0, 0x43ba, 0xb0, 0x77, 0xea, 0xa0, 0x6c, 0xbd, 0x72, 0x8a);
 
@@ -121,13 +124,27 @@ static bool IsAvccRecord(const uint8_t *blob, UINT32 len, bool hintAvc1)
 }
 
 struct QueuedFrame {
-    std::vector<uint8_t> nv12; /* tightly packed disp_w x disp_h NV12 */
+    std::vector<uint8_t> data; /* tight NV12 (8b) or P010LE (10b) */
     uint32_t w = 0;
     uint32_t h = 0;
+    uint8_t  bitDepth = 8;
     int64_t  pts = 0;
     int64_t  dur = 0;
     bool     isIdr = false;
 };
+
+static void ConvertP010ToNv12(const uint8_t *src, uint32_t w, uint32_t h, uint8_t *dst)
+{
+    size_t yCount = static_cast<size_t>(w) * h;
+    size_t uvCount = static_cast<size_t>(w) * (h / 2u);
+    const uint16_t *sy = reinterpret_cast<const uint16_t *>(src);
+    const uint16_t *suv = sy + yCount;
+    for (size_t i = 0; i < yCount; ++i)
+        dst[i] = static_cast<uint8_t>(sy[i] >> 8);
+    uint8_t *duv = dst + yCount;
+    for (size_t i = 0; i < uvCount; ++i)
+        duv[i] = static_cast<uint8_t>(suv[i] >> 8);
+}
 
 static void ConvertNv12ToIyuv(const uint8_t *src, uint32_t w, uint32_t h,
                               uint8_t *dstY, LONG dstYStride,
@@ -383,24 +400,38 @@ public:
         *ppType = nullptr;
         CritLock lk(m_cs);
         if (!m_inType) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        if (dwTypeIndex >= 2u) return MF_E_NO_MORE_TYPES;
+        bool supportsP010 = (m_codec == AvdCodec::Hevc || m_codec == AvdCodec::Vp9);
+        DWORD typeCount = supportsP010 ? 3u : 2u;
+        if (dwTypeIndex >= typeCount) return MF_E_NO_MORE_TYPES;
 
         uint32_t w = m_dispW ? m_dispW : 1280u;
         uint32_t h = m_dispH ? m_dispH : 720u;
+
+        GUID outSub = MFVideoFormat_NV12;
+        bool isP010 = false;
+        if (supportsP010 && m_is10Bit) {
+            if (dwTypeIndex == 0u) { outSub = AURORA_MEDIASUBTYPE_P010; isP010 = true; }
+            else if (dwTypeIndex == 1u) { outSub = MFVideoFormat_NV12; }
+            else { outSub = MFVideoFormat_IYUV; }
+        } else {
+            if (dwTypeIndex == 0u) { outSub = MFVideoFormat_NV12; }
+            else if (dwTypeIndex == 1u) { outSub = MFVideoFormat_IYUV; }
+            else { outSub = AURORA_MEDIASUBTYPE_P010; isP010 = true; }
+        }
 
         IMFMediaType *mt = nullptr;
         HRESULT hr = MFCreateMediaType(&mt);
         if (FAILED(hr)) return hr;
         mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        mt->SetGUID(MF_MT_SUBTYPE, (dwTypeIndex == 0u) ? MFVideoFormat_NV12 : MFVideoFormat_IYUV);
+        mt->SetGUID(MF_MT_SUBTYPE, outSub);
         MFSetAttributeSize(mt, MF_MT_FRAME_SIZE, w, h);
         MFSetAttributeRatio(mt, MF_MT_FRAME_RATE, m_fpsNum, m_fpsDen);
         MFSetAttributeRatio(mt, MF_MT_PIXEL_ASPECT_RATIO, m_sarNum, m_sarDen);
         mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        mt->SetUINT32(MF_MT_DEFAULT_STRIDE, w);
+        mt->SetUINT32(MF_MT_DEFAULT_STRIDE, isP010 ? (w * 2u) : w);
         mt->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE);
         mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
-        mt->SetUINT32(MF_MT_SAMPLE_SIZE, w * h * 3u / 2u);
+        mt->SetUINT32(MF_MT_SAMPLE_SIZE, isP010 ? (w * h * 3u) : (w * h * 3u / 2u));
 
         MFVideoArea area{};
         area.Area.cx = static_cast<LONG>(w);
@@ -451,8 +482,12 @@ public:
                 return MF_E_INVALIDMEDIATYPE;
 
             UINT32 prof = 0;
-            if (SUCCEEDED(pType->GetUINT32(MF_MT_MPEG2_PROFILE, &prof)) && prof != 0u)
-                return MF_E_INVALIDMEDIATYPE; /* Profile 0 (8-bit 4:2:0) only */
+            bool hint10 = false;
+            if (SUCCEEDED(pType->GetUINT32(MF_MT_MPEG2_PROFILE, &prof))) {
+                if (prof != 0u && prof != 2u)
+                    return MF_E_INVALIDMEDIATYPE; /* Profile 0 (8-bit) or Profile 2 (10-bit) 4:2:0 */
+                hint10 = (prof == 2u);
+            }
 
             UINT32 w = 0, h = 0;
             if (SUCCEEDED(MFGetAttributeSize(pType, MF_MT_FRAME_SIZE, &w, &h))) {
@@ -487,6 +522,8 @@ public:
                 m_dispW = w;
                 m_dispH = h;
             }
+            m_is10Bit = hint10;
+            m_userChose8BitOn10Bit = false;
             m_streamChangePending = false;
             return S_OK;
         }
@@ -500,9 +537,11 @@ public:
                 return MF_E_INVALIDMEDIATYPE;
 
             UINT32 prof = 0;
+            bool hint10 = false;
             if (SUCCEEDED(pType->GetUINT32(MF_MT_MPEG2_PROFILE, &prof)) && prof != 0u) {
-                if (prof != 1u) /* HEVC Main profile (8-bit 4:2:0) only */
+                if (prof != 1u && prof != 2u) /* HEVC Main (8-bit) or Main10 (10-bit) */
                     return MF_E_INVALIDMEDIATYPE;
+                hint10 = (prof == 2u);
             }
 
             UINT32 w = 0, h = 0;
@@ -582,7 +621,10 @@ public:
             } else if (w > 0u && h > 0u) {
                 m_dispW = w;
                 m_dispH = h;
+                m_is10Bit = hint10;
             }
+            if (hint10) m_is10Bit = true;
+            m_userChose8BitOn10Bit = false;
             m_streamChangePending = false;
             return S_OK;
         }
@@ -706,7 +748,9 @@ public:
 
         bool isNv12 = IsEqualGUID(sub, MFVideoFormat_NV12);
         bool isIyuv = IsEqualGUID(sub, MFVideoFormat_IYUV);
-        if (!isNv12 && !isIyuv)
+        bool isP010 = IsEqualGUID(sub, AURORA_MEDIASUBTYPE_P010) &&
+                      (m_codec == AvdCodec::Hevc || m_codec == AvdCodec::Vp9);
+        if (!isNv12 && !isIyuv && !isP010)
             return MF_E_INVALIDMEDIATYPE;
 
         UINT32 w = 0, h = 0;
@@ -730,6 +774,11 @@ public:
         if (m_outType) m_outType->Release();
         m_outType = clone;
         m_outIsIyuv = isIyuv;
+        m_outIsP010 = isP010;
+        if (m_is10Bit && !isP010)
+            m_userChose8BitOn10Bit = true;
+        else if (isP010)
+            m_userChose8BitOn10Bit = false;
         m_outW = (w != 0u) ? w : m_dispW;
         m_outH = (h != 0u) ? h : m_dispH;
         bool hadPendingChange = m_streamChangePending;
@@ -953,9 +1002,12 @@ public:
         if (m_outQueue.empty()) return MF_E_TRANSFORM_NEED_MORE_INPUT;
 
         QueuedFrame &front = m_outQueue.front();
-        if (m_outW != 0u && m_outH != 0u && (front.w != m_outW || front.h != m_outH)) {
+        bool needFmtChange = (m_outW != 0u && m_outH != 0u && (front.w != m_outW || front.h != m_outH)) ||
+                             (front.bitDepth == 10u && !m_outIsP010 && !m_userChose8BitOn10Bit);
+        if (needFmtChange) {
             m_dispW = front.w;
             m_dispH = front.h;
+            m_is10Bit = (front.bitDepth == 10u);
             m_streamChangePending = true;
             pOutputSamples[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
             pOutputSamples[0].pEvents = nullptr;
@@ -965,13 +1017,17 @@ public:
         QueuedFrame frame = std::move(m_outQueue.front());
         m_outQueue.pop_front();
 
+        DWORD outBytes = static_cast<DWORD>(static_cast<size_t>(frame.w) * frame.h * (m_outIsP010 ? 3u : 3u / 2u));
+        if (m_outIsP010) outBytes = static_cast<DWORD>(static_cast<size_t>(frame.w) * frame.h * 3u);
+        else outBytes = static_cast<DWORD>(static_cast<size_t>(frame.w) * frame.h * 3u / 2u);
+
         IMFSample *outSample = pOutputSamples[0].pSample;
         bool allocatedSample = false;
         if (!outSample) {
             HRESULT hr = MFCreateSample(&outSample);
             if (FAILED(hr)) return hr;
             IMFMediaBuffer *mb = nullptr;
-            hr = MFCreateMemoryBuffer(static_cast<DWORD>(frame.nv12.size()), &mb);
+            hr = MFCreateMemoryBuffer(outBytes, &mb);
             if (FAILED(hr)) {
                 outSample->Release();
                 return hr;
@@ -1010,39 +1066,47 @@ private:
     static int OnDecodedFrameThunk(const struct avd_h264_frame_out *f, void *user)
     {
         return static_cast<AuroraAvdDecMft *>(user)->OnDecodedPlane(
-            f->y_ptr, f->uv_ptr, f->y_stride, f->disp_w, f->disp_h, f->pts, f->dur, f->is_idr);
+            f->y_ptr, f->uv_ptr, f->y_stride, 8u, f->disp_w, f->disp_h, f->pts, f->dur, f->is_idr);
     }
 
     static int OnDecodedHevcFrameThunk(const struct avd_hevc_frame_out *f, void *user)
     {
         return static_cast<AuroraAvdDecMft *>(user)->OnDecodedPlane(
-            f->y_ptr, f->uv_ptr, f->y_stride, f->disp_w, f->disp_h, f->pts, f->dur, f->is_idr);
+            f->y_ptr, f->uv_ptr, f->y_stride, f->bit_depth ? f->bit_depth : 8u,
+            f->disp_w, f->disp_h, f->pts, f->dur, f->is_idr);
     }
 
     static int OnDecodedVp9FrameThunk(const struct avd_vp9_frame_out *f, void *user)
     {
         return static_cast<AuroraAvdDecMft *>(user)->OnDecodedPlane(
-            f->y_ptr, f->uv_ptr, f->y_stride, f->disp_w, f->disp_h, f->pts, f->dur, f->is_keyframe);
+            f->y_ptr, f->uv_ptr, f->y_stride, f->bit_depth ? f->bit_depth : 8u,
+            f->disp_w, f->disp_h, f->pts, f->dur, f->is_keyframe);
     }
 
     int OnDecodedPlane(const uint8_t *y_ptr, const uint8_t *uv_ptr, uint32_t y_stride,
-                       uint32_t disp_w, uint32_t disp_h, int64_t pts, int64_t dur, bool is_idr)
+                       uint8_t bit_depth, uint32_t disp_w, uint32_t disp_h,
+                       int64_t pts, int64_t dur, bool is_idr)
     {
+        uint32_t bps = (bit_depth > 8u) ? 2u : 1u;
+        size_t rowBytes = static_cast<size_t>(disp_w) * bps;
         QueuedFrame qf;
         qf.w = disp_w;
         qf.h = disp_h;
+        qf.bitDepth = (bit_depth > 8u) ? 10u : 8u;
         qf.pts = pts;
         qf.dur = dur;
         qf.isIdr = is_idr;
-        qf.nv12.resize(static_cast<size_t>(disp_w) * disp_h * 3u / 2u);
+        qf.data.resize(rowBytes * disp_h + rowBytes * (disp_h / 2u));
 
-        uint8_t *dstY = qf.nv12.data();
+        uint8_t *dstY = qf.data.data();
         for (uint32_t y = 0; y < disp_h; ++y)
-            memcpy(dstY + (size_t)y * disp_w, y_ptr + (size_t)y * y_stride, disp_w);
-        uint8_t *dstUv = dstY + (size_t)disp_w * disp_h;
+            memcpy(dstY + (size_t)y * rowBytes, y_ptr + (size_t)y * y_stride, rowBytes);
+        uint8_t *dstUv = dstY + rowBytes * disp_h;
         for (uint32_t y = 0; y < disp_h / 2u; ++y)
-            memcpy(dstUv + (size_t)y * disp_w, uv_ptr + (size_t)y * y_stride, disp_w);
+            memcpy(dstUv + (size_t)y * rowBytes, uv_ptr + (size_t)y * y_stride, rowBytes);
 
+        if (qf.bitDepth == 10u)
+            m_is10Bit = true;
         m_outQueue.push_back(std::move(qf));
         return 0;
     }
@@ -1053,6 +1117,27 @@ private:
         HRESULT hr = sample->GetBufferByIndex(0, &mb);
         if (FAILED(hr)) return hr;
 
+        bool src10 = (frame.bitDepth == 10u);
+        size_t srcRow = static_cast<size_t>(frame.w) * (src10 ? 2u : 1u);
+        size_t dstRow = static_cast<size_t>(frame.w) * (m_outIsP010 ? 2u : 1u);
+
+        std::vector<uint8_t> conv;
+        const uint8_t *srcData = frame.data.data();
+        if (src10 && !m_outIsP010) {
+            conv.resize(static_cast<size_t>(frame.w) * frame.h * 3u / 2u);
+            ConvertP010ToNv12(frame.data.data(), frame.w, frame.h, conv.data());
+            srcData = conv.data();
+            srcRow = frame.w;
+        } else if (!src10 && m_outIsP010) {
+            conv.resize(static_cast<size_t>(frame.w) * frame.h * 3u);
+            uint16_t *d = reinterpret_cast<uint16_t *>(conv.data());
+            size_t total = static_cast<size_t>(frame.w) * frame.h * 3u / 2u;
+            for (size_t i = 0; i < total; ++i)
+                d[i] = static_cast<uint16_t>(frame.data[i]) << 8;
+            srcData = conv.data();
+            srcRow = static_cast<size_t>(frame.w) * 2u;
+        }
+
         IMF2DBuffer *b2d = nullptr;
         if (!m_outIsIyuv && SUCCEEDED(mb->QueryInterface(IID_IMF2DBuffer, reinterpret_cast<void **>(&b2d)))) {
             BYTE *scan0 = nullptr;
@@ -1061,11 +1146,12 @@ private:
             if (SUCCEEDED(hr)) {
                 uint8_t *py = scan0;
                 uint8_t *puv = scan0 + (ptrdiff_t)pitch * frame.h;
+                size_t copyBytes = (srcRow < dstRow) ? srcRow : dstRow;
                 for (uint32_t y = 0; y < frame.h; ++y)
-                    memcpy(py + (ptrdiff_t)y * pitch, frame.nv12.data() + (size_t)y * frame.w, frame.w);
-                const uint8_t *suv = frame.nv12.data() + (size_t)frame.w * frame.h;
+                    memcpy(py + (ptrdiff_t)y * pitch, srcData + (size_t)y * srcRow, copyBytes);
+                const uint8_t *suv = srcData + srcRow * frame.h;
                 for (uint32_t y = 0; y < frame.h / 2u; ++y)
-                    memcpy(puv + (ptrdiff_t)y * pitch, suv + (size_t)y * frame.w, frame.w);
+                    memcpy(puv + (ptrdiff_t)y * pitch, suv + (size_t)y * srcRow, copyBytes);
                 b2d->Unlock2D();
                 mb->SetCurrentLength(static_cast<DWORD>(abs(pitch) * (frame.h + frame.h / 2u)));
             }
@@ -1081,19 +1167,19 @@ private:
             mb->Release();
             return hr;
         }
-        DWORD need = static_cast<DWORD>(frame.nv12.size());
+        DWORD need = static_cast<DWORD>(dstRow * frame.h + dstRow * (frame.h / 2u));
         if (maxLen < need) {
             mb->Unlock();
             mb->Release();
             return MF_E_BUFFERTOOSMALL;
         }
         if (!m_outIsIyuv) {
-            memcpy(dst, frame.nv12.data(), need);
+            memcpy(dst, srcData, need);
         } else {
             uint8_t *dstY = dst;
             uint8_t *dstU = dstY + (size_t)frame.w * frame.h;
             uint8_t *dstV = dstU + (size_t)(frame.w / 2u) * (frame.h / 2u);
-            ConvertNv12ToIyuv(frame.nv12.data(), frame.w, frame.h,
+            ConvertNv12ToIyuv(srcData, frame.w, frame.h,
                               dstY, static_cast<LONG>(frame.w),
                               dstU, static_cast<LONG>(frame.w / 2u),
                               dstV, static_cast<LONG>(frame.w / 2u));
@@ -1128,6 +1214,7 @@ private:
     {
         m_dispW = sps->disp_w;
         m_dispH = sps->disp_h;
+        m_is10Bit = (sps->bit_depth_luma_minus8 > 0u);
         if (sps->vui_aspect_ratio_present && sps->sar_width > 0u && sps->sar_height > 0u) {
             m_sarNum = sps->sar_width;
             m_sarDen = sps->sar_height;
@@ -1249,6 +1336,9 @@ private:
     uint32_t m_dispW = 0, m_dispH = 0;
     uint32_t m_outW = 0, m_outH = 0;
     bool     m_outIsIyuv = false;
+    bool     m_outIsP010 = false;
+    bool     m_is10Bit = false;
+    bool     m_userChose8BitOn10Bit = false;
     uint32_t m_fpsNum = 30u, m_fpsDen = 1u;
     uint32_t m_sarNum = 1u, m_sarDen = 1u;
 
@@ -1422,8 +1512,13 @@ extern "C" HRESULT WINAPI DllRegisterServer()
         RegCloseKey(hPolicy);
     }
 
-    MFT_REGISTER_TYPE_INFO outTypes[2] = {
+    MFT_REGISTER_TYPE_INFO outTypes8[2] = {
         { MFMediaType_Video, MFVideoFormat_NV12 },
+        { MFMediaType_Video, MFVideoFormat_IYUV },
+    };
+    MFT_REGISTER_TYPE_INFO outTypes10[3] = {
+        { MFMediaType_Video, MFVideoFormat_NV12 },
+        { MFMediaType_Video, AURORA_MEDIASUBTYPE_P010 },
         { MFMediaType_Video, MFVideoFormat_IYUV },
     };
 
@@ -1443,7 +1538,7 @@ extern "C" HRESULT WINAPI DllRegisterServer()
     }
     hr = MFTRegister(CLSID_AuroraAvdH264Decoder, MFT_CATEGORY_VIDEO_DECODER,
                      const_cast<LPWSTR>(h264Name), MFT_ENUM_FLAG_HARDWARE,
-                     2, h264In, 2, outTypes, attrs);
+                     2, h264In, 2, outTypes8, attrs);
     if (attrs) attrs->Release();
     if (FAILED(hr))
         return hr;
@@ -1466,7 +1561,7 @@ extern "C" HRESULT WINAPI DllRegisterServer()
     }
     hr = MFTRegister(CLSID_AuroraAvdHevcDecoder, MFT_CATEGORY_VIDEO_DECODER,
                      const_cast<LPWSTR>(hevcName), MFT_ENUM_FLAG_HARDWARE,
-                     4, hevcIn, 2, outTypes, attrs);
+                     4, hevcIn, 3, outTypes10, attrs);
     if (attrs) attrs->Release();
     if (FAILED(hr))
         return hr;
@@ -1486,7 +1581,7 @@ extern "C" HRESULT WINAPI DllRegisterServer()
     }
     hr = MFTRegister(CLSID_AuroraAvdVp9Decoder, MFT_CATEGORY_VIDEO_DECODER,
                      const_cast<LPWSTR>(vp9Name), MFT_ENUM_FLAG_HARDWARE,
-                     1, vp9In, 2, outTypes, attrs);
+                     1, vp9In, 3, outTypes10, attrs);
     if (attrs) attrs->Release();
     return hr;
 }

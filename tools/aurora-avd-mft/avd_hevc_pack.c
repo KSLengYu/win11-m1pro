@@ -144,12 +144,13 @@ static void calc_tile_meta(uint32_t w, uint32_t h, uint32_t bpb,
     *meta = align_up(mw * mh * meta_hdr_bytes, 16u);
 }
 
-void avd_hevc_fill_comp_420_8bit(uint32_t buf_w, uint32_t buf_h,
-                                 struct avd_hevc_comp *out)
+void avd_hevc_fill_comp_420(uint32_t buf_w, uint32_t buf_h, uint32_t bit_depth,
+                            struct avd_hevc_comp *out)
 {
+    uint32_t bd = (bit_depth > 8u) ? 10u : 8u;
     uint32_t y, y_meta, uv, uv_meta;
-    calc_tile_meta(buf_w, buf_h, 8u, 32u, 32u, &y, &y_meta);
-    calc_tile_meta(buf_w / 2u, buf_h / 2u, 16u, 16u, 8u, &uv, &uv_meta);
+    calc_tile_meta(buf_w, buf_h, bd, 32u, 32u, &y, &y_meta);
+    calc_tile_meta(buf_w / 2u, buf_h / 2u, bd * 2u, 16u, 8u, &uv, &uv_meta);
     out->offsets[0] = y;
     out->offsets[1] = 0u;
     out->offsets[2] = y + y_meta + uv;
@@ -157,27 +158,43 @@ void avd_hevc_fill_comp_420_8bit(uint32_t buf_w, uint32_t buf_h,
     out->size = y_meta + y + uv_meta + uv;
 }
 
+void avd_hevc_fill_comp_420_8bit(uint32_t buf_w, uint32_t buf_h,
+                                 struct avd_hevc_comp *out)
+{
+    avd_hevc_fill_comp_420(buf_w, buf_h, 8u, out);
+}
+
 uint32_t avd_hevc_mv_color_size(uint32_t buf_w, uint32_t buf_h)
 {
     return ((buf_w + 63u) / 64u) * ((buf_h + 63u) / 64u) * 256u;
 }
 
-void avd_hevc_calc_pic_layout(uint32_t coded_w, uint32_t coded_h,
-                              struct avd_hevc_pic_layout *out)
+void avd_hevc_calc_pic_layout_bd(uint32_t coded_w, uint32_t coded_h,
+                                 uint32_t bit_depth,
+                                 struct avd_hevc_pic_layout *out)
 {
+    uint32_t bd = (bit_depth > 8u) ? 10u : 8u;
+    uint32_t bps = (bd > 8u) ? 2u : 1u;
     memset(out, 0, sizeof(*out));
     out->coded_w = coded_w;
     out->coded_h = coded_h;
+    out->bit_depth = (uint8_t)bd;
     out->buf_w = align_up(coded_w, 64u);
     out->buf_h = align_up(coded_h, 16u);
-    out->y_stride = out->buf_w;
+    out->y_stride = out->buf_w * bps;
     out->y_off = 0u;
     out->uv_off = align_up(out->y_stride * out->buf_h, 256u);
     out->comp_off = align_up(out->uv_off + out->y_stride * (out->buf_h / 2u), 256u);
-    avd_hevc_fill_comp_420_8bit(out->buf_w, out->buf_h, &out->comp);
+    avd_hevc_fill_comp_420(out->buf_w, out->buf_h, bd, &out->comp);
     out->mv_off = align_up(out->comp_off + out->comp.size, 256u);
     out->mv_size = avd_hevc_mv_color_size(out->buf_w, out->buf_h);
     out->total_bytes = align_up(out->mv_off + out->mv_size, 16384u);
+}
+
+void avd_hevc_calc_pic_layout(uint32_t coded_w, uint32_t coded_h,
+                              struct avd_hevc_pic_layout *out)
+{
+    avd_hevc_calc_pic_layout_bd(coded_w, coded_h, 8u, out);
 }
 
 int avd_hevc_compute_tiles(const struct avd_hevc_sps *sps,
@@ -481,9 +498,9 @@ static void emit_weights(struct packer *pk, const struct avd_hevc_pps *pps,
     for (uint32_t y = 0; y < 2u; ++y) {
         if (y == 1u && sl->slice_type != AVD_HEVC_SLICE_B)
             break;
-        const int8_t *lo = (y == 0u) ? pred->luma_offset_l0 : pred->luma_offset_l1;
+        const int16_t *lo = (y == 0u) ? pred->luma_offset_l0 : pred->luma_offset_l1;
         const int8_t *dlw = (y == 0u) ? pred->delta_luma_weight_l0 : pred->delta_luma_weight_l1;
-        const int8_t (*co)[2] = (y == 0u) ? pred->chroma_offset_l0 : pred->chroma_offset_l1;
+        const int16_t (*co)[2] = (y == 0u) ? pred->chroma_offset_l0 : pred->chroma_offset_l1;
         const int8_t (*dcw)[2] = (y == 0u) ? pred->delta_chroma_weight_l0 : pred->delta_chroma_weight_l1;
         uint32_t to = (y == 0u) ? sl->num_ref_idx_l0_active_minus1 : sl->num_ref_idx_l1_active_minus1;
 
@@ -519,11 +536,8 @@ static void emit_slice_dqtblk(struct packer *pk, const struct avd_hevc_pack_para
                 AVD_OP_QP_CB_OFF((int32_t)pps->pps_cb_qp_offset + (int32_t)sl->slice_cb_qp_offset) |
                 AVD_OP_QP_CR_OFF((int32_t)pps->pps_cr_qp_offset + (int32_t)sl->slice_cr_qp_offset));
 
-    bool dblk_en = !sl->deblocking_filter_disabled &&
-                   (sps->strong_intra_smoothing_enabled ||
-                    sl->slice_sao_luma ||
-                    pps->deblocking_filter_override_enabled ||
-                    pps->deblocking_filter_control_present);
+    /* ITU-T H.265 7.4.3.3.1: deblocking is enabled unless disabled by PPS/slice. */
+    bool dblk_en = !sl->deblocking_filter_disabled;
     bool dblk_tiles_en = !pps->tiles_enabled || pps->loop_filter_across_tiles_enabled;
     bool dblk_pcm_en = sps->pcm_enabled && !sps->pcm_loop_filter_disabled;
 

@@ -68,11 +68,16 @@ struct avd_hevc_pack_params {
     const struct avd_hevc_slice_input *slices;
 };
 
+void avd_hevc_fill_comp_420(uint32_t buf_w, uint32_t buf_h, uint32_t bit_depth,
+                            struct avd_hevc_comp *out);
 void avd_hevc_fill_comp_420_8bit(uint32_t buf_w, uint32_t buf_h,
                                  struct avd_hevc_comp *out);
 
 uint32_t avd_hevc_mv_color_size(uint32_t buf_w, uint32_t buf_h);
 
+void avd_hevc_calc_pic_layout_bd(uint32_t coded_w, uint32_t coded_h,
+                                 uint32_t bit_depth,
+                                 struct avd_hevc_pic_layout *out);
 void avd_hevc_calc_pic_layout(uint32_t coded_w, uint32_t coded_h,
                               struct avd_hevc_pic_layout *out);
 

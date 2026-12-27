@@ -91,11 +91,13 @@ static int ensure_layout_and_scratch(struct avd_hevc_session *s,
                                      const struct avd_hevc_pps *pps,
                                      const struct avd_hevc_tile_info *ti)
 {
+    uint32_t bd = 8u + sps->bit_depth_luma_minus8;
     struct avd_hevc_scratch_layout want_scr;
     avd_hevc_calc_scratch_layout(sps, pps, ti, &want_scr);
 
     if (s->pic_layout.coded_w == sps->pic_width_in_luma_samples &&
         s->pic_layout.coded_h == sps->pic_height_in_luma_samples &&
+        s->pic_layout.bit_depth == bd &&
         s->scr_allocated &&
         s->scr_buf.Size >= want_scr.total_bytes) {
         s->scr_layout = want_scr;
@@ -103,11 +105,13 @@ static int ensure_layout_and_scratch(struct avd_hevc_session *s,
     }
 
     if (s->pic_layout.coded_w != sps->pic_width_in_luma_samples ||
-        s->pic_layout.coded_h != sps->pic_height_in_luma_samples) {
+        s->pic_layout.coded_h != sps->pic_height_in_luma_samples ||
+        s->pic_layout.bit_depth != bd) {
         free_picture_buffers(s);
-        avd_hevc_calc_pic_layout(sps->pic_width_in_luma_samples,
-                                 sps->pic_height_in_luma_samples,
-                                 &s->pic_layout);
+        avd_hevc_calc_pic_layout_bd(sps->pic_width_in_luma_samples,
+                                    sps->pic_height_in_luma_samples,
+                                    bd,
+                                    &s->pic_layout);
     } else if (s->scr_allocated) {
         avd_hevc_free_buf(s->dev, s->scr_buf.Handle);
         s->scr_allocated = false;
@@ -223,13 +227,15 @@ static int emit_bumped_slots(struct avd_hevc_session *s,
         const struct avd_hevc_dpb_slot *ds = &s->dpb.slots[slot];
         const uint8_t *base = (const uint8_t *)(uintptr_t)s->slot_bufs[slot].buf.UserVa;
         uint32_t stride = s->pic_layout.y_stride;
+        uint32_t bps = (s->pic_layout.bit_depth > 8u) ? 2u : 1u;
 
         struct avd_hevc_frame_out fo;
         memset(&fo, 0, sizeof(fo));
-        fo.y_ptr = base + (size_t)ds->crop_top * stride + ds->crop_left;
+        fo.y_ptr = base + (size_t)ds->crop_top * stride + (size_t)ds->crop_left * bps;
         fo.uv_ptr = base + s->pic_layout.uv_off +
-                    (size_t)(ds->crop_top / 2u) * stride + ds->crop_left;
+                    (size_t)(ds->crop_top / 2u) * stride + (size_t)ds->crop_left * bps;
         fo.y_stride = stride;
+        fo.bit_depth = s->pic_layout.bit_depth;
         fo.disp_w = ds->disp_w;
         fo.disp_h = ds->disp_h;
         fo.coded_w = ds->coded_w;

@@ -106,6 +106,14 @@ done
     -static-libgcc -static-libstdc++ \
     -lmf -lmfplat -lmfreadwrite -lmfuuid -lstrmiids -lole32 -luuid -lgdi32
 
+"${CXX_ARM64}" -O2 -std=c++17 -Wall -Wextra \
+    -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
+    "${INC_FLAGS[@]}" \
+    "${SCRIPT_DIR}/avd-play.cpp" \
+    -o "${OUT_DIR}/avd-play.exe" \
+    -static-libgcc -static-libstdc++ \
+    -lmf -lmfplat -lmfreadwrite -lmfuuid -lole32 -luuid -luser32 -lgdi32
+
 rm -f "${OBJ_FILES[@]}"
-shasum -a 256 "${OUT_DIR}/avd-h264-dec.exe" "${OUT_DIR}/avd-hevc-dec.exe" "${OUT_DIR}/avd-vp9-dec.exe" "${OUT_DIR}/AuroraVideoDecMft.dll" "${OUT_DIR}/mft-decode-test.exe"
+shasum -a 256 "${OUT_DIR}/avd-h264-dec.exe" "${OUT_DIR}/avd-hevc-dec.exe" "${OUT_DIR}/avd-vp9-dec.exe" "${OUT_DIR}/AuroraVideoDecMft.dll" "${OUT_DIR}/mft-decode-test.exe" "${OUT_DIR}/avd-play.exe"
 echo "Built under: ${OUT_DIR}"

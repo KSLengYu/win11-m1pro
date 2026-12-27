@@ -39,6 +39,7 @@ struct avd_vp9_session {
 
     uint32_t                       alloc_w;
     uint32_t                       alloc_h;
+    uint8_t                        alloc_bit_depth;
     struct avd_vp9_pic_layout      pic_layout;
     struct avd_vp9_scratch_layout  scr_layout;
 

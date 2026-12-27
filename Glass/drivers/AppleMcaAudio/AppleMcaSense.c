@@ -171,15 +171,41 @@ VOID AppleMcaSenseStop(PNTASI_MCA_ADAPTER Adapter)
     }
 }
 
-VOID AppleMcaSenseDrainLocked(PNTASI_MCA_ADAPTER Adapter)
+BOOLEAN AppleMcaSenseHasPendingReportLocked(PNTASI_MCA_ADAPTER Adapter)
+{
+    PNTASI_MCA_CAPTURE cap = &Adapter->Sense;
+    PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    ULONG report_ring;
+
+    if (!cap->Running || Adapter->SenseBlock == NULL || admac == NULL ||
+        cap->Ring.faulted) {
+        return FALSE;
+    }
+    report_ring = AppleMcaRead32(admac,
+                                 ntasi_admac_reg_report_ring(cap->Desc->admac_channel));
+    return ((report_ring & NTASI_ADMAC_RING_EMPTY) == 0u ||
+            (report_ring & NTASI_ADMAC_RING_ERR) != 0u)
+               ? TRUE
+               : FALSE;
+}
+
+VOID AppleMcaSenseDrainPassive(PNTASI_MCA_ADAPTER Adapter)
 {
     PNTASI_MCA_CAPTURE cap = &Adapter->Sense;
     ULONG64 first = 0;
     ULONG periods;
-    ULONG block_bytes;
+    ULONG block_bytes = 0u;
+    ULONG sample_rate = 0u;
+    PUCHAR buf_va = NULL;
+    ULONG64 buf_len = 0u;
+    uint64_t offsets[NTASI_ADMAC_RING_DEPTH];
+    ULONG valid_periods = 0u;
+    BOOLEAN ring_faulted = FALSE;
     ULONG k;
 
+    WdfSpinLockAcquire(Adapter->CaptureLock);
     if (!cap->Running || Adapter->SenseBlock == NULL) {
+        WdfSpinLockRelease(Adapter->CaptureLock);
         return;
     }
 
@@ -194,6 +220,10 @@ VOID AppleMcaSenseDrainLocked(PNTASI_MCA_ADAPTER Adapter)
              */
             AppleMcaDmaStopCapture(Adapter, cap);
             Adapter->Telemetry.SenseRunning = FALSE;
+            ring_faulted = TRUE;
+        }
+        WdfSpinLockRelease(Adapter->CaptureLock);
+        if (ring_faulted) {
             AppleMcaSafetyPanic(Adapter, NTASI_SPKSAFE_TRIP_BAD_SENSE);
         }
         return;
@@ -201,13 +231,20 @@ VOID AppleMcaSenseDrainLocked(PNTASI_MCA_ADAPTER Adapter)
 
     block_bytes = NTASI_MCA_SENSE_PERIOD_FRAMES *
                   ntasi_mca_capture_frame_bytes(cap->Desc);
+    sample_rate = cap->SampleRate;
+    buf_va = (PUCHAR)cap->BufferVa;
+    buf_len = cap->BufferLength;
 
+    if (periods > NTASI_ADMAC_RING_DEPTH) {
+        periods = NTASI_ADMAC_RING_DEPTH;
+    }
     for (k = 0; k < periods; k++) {
         uint64_t offset = 0;
 
         if (ntasi_mca_ring_completed_offset(&cap->Ring, first, k, &offset) !=
             NTASI_MCA_DMA_OK) {
             ntasi_mca_ring_fault(&cap->Ring);
+            ring_faulted = TRUE;
             break;
         }
         /*
@@ -215,17 +252,23 @@ VOID AppleMcaSenseDrainLocked(PNTASI_MCA_ADAPTER Adapter)
          * buffer, but this is the last statement before a length is used to
          * index memory the thermal model will read.
          */
-        if (offset + block_bytes > cap->BufferLength) {
+        if (offset + block_bytes > buf_len) {
             ntasi_mca_ring_fault(&cap->Ring);
+            ring_faulted = TRUE;
             break;
         }
+        offsets[valid_periods++] = offset;
+    }
+    WdfSpinLockRelease(Adapter->CaptureLock);
 
-        RtlCopyMemory(Adapter->SenseBlock, (PUCHAR)cap->BufferVa + offset,
-                      block_bytes);
+    /* Run the 96 KiB copy and fixed-point thermal model at PASSIVE_LEVEL with
+     * CaptureLock released so CPU0's DISPATCH_LEVEL clock/timer path never stalls. */
+    for (k = 0; k < valid_periods; k++) {
+        RtlCopyMemory(Adapter->SenseBlock, buf_va + offsets[k], block_bytes);
 
         AppleMcaSafetySubmitSenseBlock(Adapter, Adapter->SenseBlock,
                                        NTASI_MCA_SENSE_PERIOD_FRAMES,
-                                       cap->SampleRate);
+                                       sample_rate);
 
         if (Adapter->SenseBlocksSubmitted < 0xFFFFFFFFu) {
             Adapter->SenseBlocksSubmitted++;
@@ -243,5 +286,13 @@ VOID AppleMcaSenseDrainLocked(PNTASI_MCA_ADAPTER Adapter)
         Adapter->SenseBlocksSubmitted >= NTASI_SPKSAFE_ARM_MIN_BLOCKS) {
         Adapter->SafetyArmed = AppleMcaSafetyArm(Adapter);
         Adapter->Telemetry.SafetyArmed = Adapter->SafetyArmed;
+    }
+
+    if (ring_faulted) {
+        WdfSpinLockAcquire(Adapter->CaptureLock);
+        AppleMcaDmaStopCapture(Adapter, cap);
+        Adapter->Telemetry.SenseRunning = FALSE;
+        WdfSpinLockRelease(Adapter->CaptureLock);
+        AppleMcaSafetyPanic(Adapter, NTASI_SPKSAFE_TRIP_BAD_SENSE);
     }
 }

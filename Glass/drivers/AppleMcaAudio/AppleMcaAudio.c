@@ -735,6 +735,19 @@ static VOID AppleMcaJackPollWorkItemFunc(WDFWORKITEM WorkItem)
     }
 }
 
+static VOID AppleMcaSenseDrainWorkItemFunc(WDFWORKITEM WorkItem)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice(device);
+
+    if (adapter != NULL) {
+        if (InterlockedCompareExchange(&adapter->CaptureStopping, 0, 0) == 0) {
+            AppleMcaSenseDrainPassive(adapter);
+        }
+        InterlockedExchange(&adapter->SenseDrainQueued, 0);
+    }
+}
+
 static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
 {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
@@ -742,6 +755,7 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
     NTASI_MCA_PACKET_NOTIFY notifies[NTASI_MCA_MAX_PENDING_NOTIFIES];
     ULONG notifyCount = 0u;
     ULONG ni;
+    BOOLEAN drainSense = FALSE;
     BOOLEAN pollJack = FALSE;
 
     if (adapter == NULL) {
@@ -749,12 +763,16 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
     }
 
     WdfSpinLockAcquire(adapter->CaptureLock);
-    AppleMcaSenseDrainLocked(adapter);
+    if (adapter->SenseDrainWorkItem != NULL &&
+        InterlockedCompareExchange(&adapter->CaptureStopping, 0, 0) == 0 &&
+        AppleMcaSenseHasPendingReportLocked(adapter) &&
+        InterlockedCompareExchange(&adapter->SenseDrainQueued, 1, 0) == 0) {
+        drainSense = TRUE;
+    }
     /*
-     * Render refill AFTER the sense drain, not before.  The block just
-     * submitted has already updated the supervisor's verdict, so the
-     * authorisation the refill mints is at most one tick old; the other order
-     * would authorise a period against a verdict computed a tick ago.
+     * Render refill stays on the capture tick while the sense copy and thermal
+     * model execute on SenseDrainWorkItem at PASSIVE_LEVEL so CPU0's
+     * DISPATCH_LEVEL timer path is never blocked for ~6.8 ms every 85.33 ms.
      */
     AppleMcaRenderRefillLocked(adapter);
     AppleMcaJackRefillLocked(adapter);
@@ -779,6 +797,9 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
     }
     WdfSpinLockRelease(adapter->CaptureLock);
 
+    if (drainSense) {
+        WdfWorkItemEnqueue(adapter->SenseDrainWorkItem);
+    }
     if (pollJack) {
         WdfWorkItemEnqueue(adapter->JackPollWorkItem);
     }
@@ -971,6 +992,9 @@ static VOID AppleMcaStopCapture(PNTASI_MCA_ADAPTER Adapter)
     }
     if (Adapter->JackPollWorkItem != NULL) {
         WdfWorkItemFlush(Adapter->JackPollWorkItem);
+    }
+    if (Adapter->SenseDrainWorkItem != NULL) {
+        WdfWorkItemFlush(Adapter->SenseDrainWorkItem);
     }
     /* Render first: it is the only thing here that can be driving anything,
      * and the sense capture it depends on is stopped immediately below. */
@@ -2340,6 +2364,13 @@ NTSTATUS AppleMcaEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
         attributes.ParentObject = device;
         status = WdfWorkItemCreate(&wiConfig, &attributes, &ctx->Adapter.JackPollWorkItem);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        WDF_WORKITEM_CONFIG_INIT(&wiConfig, AppleMcaSenseDrainWorkItemFunc);
+        WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+        attributes.ParentObject = device;
+        status = WdfWorkItemCreate(&wiConfig, &attributes, &ctx->Adapter.SenseDrainWorkItem);
         if (!NT_SUCCESS(status))
             return status;
     }

@@ -154,8 +154,10 @@ enum agxw_set_address_reject_reason {
 typedef struct _AGXW_DISPLAY_THREAD_STATE {
     PAGXW_ADAPTER Adapter;
     KEVENT WakeEvent;
+    KEVENT VsyncWakeEvent;
     KDPC WakeDpc;
     PKTHREAD ThreadObject;
+    PKTHREAD VsyncThreadObject;
     volatile LONG Running;
     volatile LONG Stop;
     volatile LONG FlipWake;
@@ -796,8 +798,8 @@ static VOID AgxwDisplayWorkerThreadMain(_In_ PVOID StartContext)
     BOOLEAN pinned_perf;
 
     /* Pin onto performance cores (avoiding E-core wake latency) and elevate
-     * above DWM/MMCSS threads (priority 24) so display flip submission and
-     * D590 VSync retirement never wait behind user/compositor CPU work. */
+     * above DWM/MMCSS threads (priority 24) so display flip submission never
+     * waits behind user/compositor CPU work. */
     pinned_perf = AgxwPinCurrentThreadToPerfCores(&prev_affinity);
     (VOID)KeSetPriorityThread(
         KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 8);
@@ -806,18 +808,9 @@ static VOID AgxwDisplayWorkerThreadMain(_In_ PVOID StartContext)
         (VOID)KeWaitForSingleObject(
             &thread_state->WakeEvent, Executive, KernelMode, FALSE, NULL);
         for (;;) {
-            BOOLEAN did_work = FALSE;
-
-            if (InterlockedExchange(&thread_state->FlipWake, 0) != 0) {
-                AgxwDisplayFlipWorkerRun(adapter);
-                did_work = TRUE;
-            }
-            if (InterlockedExchange(&thread_state->VsyncWake, 0) != 0) {
-                AgxwDisplayVsyncWorkerRun(adapter);
-                did_work = TRUE;
-            }
-            if (!did_work)
+            if (InterlockedExchange(&thread_state->FlipWake, 0) == 0)
                 break;
+            AgxwDisplayFlipWorkerRun(adapter);
         }
         if (InterlockedCompareExchange(&thread_state->Stop, 0, 0) != 0)
             break;
@@ -825,6 +818,36 @@ static VOID AgxwDisplayWorkerThreadMain(_In_ PVOID StartContext)
     if (pinned_perf)
         KeRevertToUserGroupAffinityThread(&prev_affinity);
     (VOID)InterlockedExchange(&thread_state->Running, 0);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID AgxwDisplayVsyncThreadMain(_In_ PVOID StartContext)
+{
+    PAGXW_DISPLAY_THREAD_STATE thread_state =
+        (PAGXW_DISPLAY_THREAD_STATE)StartContext;
+    PAGXW_ADAPTER adapter = thread_state->Adapter;
+    GROUP_AFFINITY prev_affinity;
+    BOOLEAN pinned_perf;
+
+    /* Dedicated perf-core priority-24 thread for CRTC_VSYNC notification so
+     * blocking flip/DCP work never coalesces or delays VBlank delivery. */
+    pinned_perf = AgxwPinCurrentThreadToPerfCores(&prev_affinity);
+    (VOID)KeSetPriorityThread(
+        KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 8);
+
+    for (;;) {
+        (VOID)KeWaitForSingleObject(
+            &thread_state->VsyncWakeEvent, Executive, KernelMode, FALSE, NULL);
+        for (;;) {
+            if (InterlockedExchange(&thread_state->VsyncWake, 0) == 0)
+                break;
+            AgxwDisplayVsyncWorkerRun(adapter);
+        }
+        if (InterlockedCompareExchange(&thread_state->Stop, 0, 0) != 0)
+            break;
+    }
+    if (pinned_perf)
+        KeRevertToUserGroupAffinityThread(&prev_affinity);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -859,6 +882,26 @@ VOID AgxwDisplayStartThread(_Inout_ PAGXW_ADAPTER Adapter)
         return;
     }
     thread_state->ThreadObject = thread_object;
+    if (thread_state->VsyncThreadObject == NULL) {
+        HANDLE vsync_handle = NULL;
+        PKTHREAD vsync_object = NULL;
+        NTSTATUS vst = PsCreateSystemThread(
+            &vsync_handle, THREAD_ALL_ACCESS, &attributes, NULL, NULL,
+            AgxwDisplayVsyncThreadMain, thread_state);
+        if (NT_SUCCESS(vst)) {
+            vst = ObReferenceObjectByHandle(
+                vsync_handle, THREAD_ALL_ACCESS, NULL, KernelMode,
+                (PVOID *)&vsync_object, NULL);
+            (VOID)ZwClose(vsync_handle);
+            if (NT_SUCCESS(vst)) {
+                thread_state->VsyncThreadObject = vsync_object;
+            } else {
+                (VOID)InterlockedExchange(&thread_state->Stop, 1);
+                (VOID)KeSetEvent(&thread_state->VsyncWakeEvent, IO_NO_INCREMENT, FALSE);
+                (VOID)InterlockedExchange(&thread_state->Stop, 0);
+            }
+        }
+    }
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&thread_state->Running, 1);
 }
@@ -867,6 +910,7 @@ VOID AgxwDisplayStopThread(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState
 {
     PAGXW_DISPLAY_THREAD_STATE thread_state;
     PKTHREAD thread_object;
+    PKTHREAD vsync_object;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
@@ -882,12 +926,26 @@ VOID AgxwDisplayStopThread(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState
     KeFlushQueuedDpcs();
     thread_object = (PKTHREAD)InterlockedExchangePointer(
         (PVOID volatile *)&thread_state->ThreadObject, NULL);
-    if (thread_object != NULL) {
+    vsync_object = (PKTHREAD)InterlockedExchangePointer(
+        (PVOID volatile *)&thread_state->VsyncThreadObject, NULL);
+    if (thread_object != NULL || vsync_object != NULL) {
         (VOID)InterlockedExchange(&thread_state->Stop, 1);
-        (VOID)KeSetEvent(&thread_state->WakeEvent, IO_NO_INCREMENT, FALSE);
-        (VOID)KeWaitForSingleObject(
-            thread_object, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(thread_object);
+        if (thread_object != NULL) {
+            (VOID)KeSetEvent(&thread_state->WakeEvent, IO_NO_INCREMENT, FALSE);
+        }
+        if (vsync_object != NULL) {
+            (VOID)KeSetEvent(&thread_state->VsyncWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
+        if (thread_object != NULL) {
+            (VOID)KeWaitForSingleObject(
+                thread_object, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(thread_object);
+        }
+        if (vsync_object != NULL) {
+            (VOID)KeWaitForSingleObject(
+                vsync_object, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(vsync_object);
+        }
     }
     if (FreeState)
         ExFreePoolWithTag(thread_state, AGXW_DISPLAY_THREAD_TAG);
@@ -899,9 +957,10 @@ static VOID AgxwDisplayDispatchVsyncWork(_Inout_ PAGXW_ADAPTER Adapter)
         (PAGXW_DISPLAY_THREAD_STATE)Adapter->DisplayFlipThread;
 
     if (thread_state != NULL &&
+        thread_state->VsyncThreadObject != NULL &&
         InterlockedCompareExchange(&thread_state->Running, 0, 0) != 0) {
         (VOID)InterlockedExchange(&thread_state->VsyncWake, 1);
-        (VOID)KeSetEvent(&thread_state->WakeEvent, IO_NO_INCREMENT, FALSE);
+        (VOID)KeSetEvent(&thread_state->VsyncWakeEvent, IO_NO_INCREMENT, FALSE);
         return;
     }
     ExQueueWorkItem(&Adapter->DisplayVsyncWorkItem, CriticalWorkQueue);
@@ -933,6 +992,8 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
             thread_state->Adapter = Adapter;
             KeInitializeEvent(
                 &thread_state->WakeEvent, SynchronizationEvent, FALSE);
+            KeInitializeEvent(
+                &thread_state->VsyncWakeEvent, SynchronizationEvent, FALSE);
             KeInitializeDpc(
                 &thread_state->WakeDpc, AgxwDisplayFlipWakeDpc, thread_state);
             KeSetImportanceDpc(&thread_state->WakeDpc, HighImportance);
@@ -2791,10 +2852,48 @@ static VOID AgxwDisplayVsyncArmNextTick(_Inout_ PAGXW_ADAPTER Adapter,
     }
     KeAcquireSpinLock(&g_AgxwVsyncScheduleLock, &oldIrql);
     nowQpc = AgxwQpcAnyIrql();
-    if (agxw_vsync_callback_next_due(
-            InterlockedCompareExchange64(&g_AgxwVsyncNextDueQpc, 0, 0),
-            nowQpc, periodQpc, &nextQpc)) {
-        AgxwDisplayVsyncArmAtLocked(Adapter, nextQpc, nowQpc, freq);
+    {
+        LONGLONG storedDue = InterlockedCompareExchange64(&g_AgxwVsyncNextDueQpc, 0, 0);
+        if (agxw_vsync_callback_next_due(storedDue, nowQpc, periodQpc, &nextQpc)) {
+            if (storedDue <= nowQpc && (nextQpc - nowQpc) < (periodQpc / 2)) {
+                nextQpc += periodQpc;
+            }
+            AgxwDisplayVsyncArmAtLocked(Adapter, nextQpc, nowQpc, freq);
+        }
+    }
+    KeReleaseSpinLock(&g_AgxwVsyncScheduleLock, oldIrql);
+}
+
+/* Re-phase on a real hardware D590 edge: keep the stored QPC grid at exact
+ * nowQpc + Period100ns while arming the fallback ExSetTimer Grace100ns later
+ * so normal D590 beats win without shifting the 120 Hz schedule. */
+static VOID AgxwDisplayVsyncRephaseFromNow(_Inout_ PAGXW_ADAPTER Adapter,
+                                           LONG Period100ns, LONG Grace100ns)
+{
+    const LONG64 freq = AgxwVsyncQpcFrequency();
+    EXT_SET_PARAMETERS timerParams;
+    KIRQL oldIrql;
+    LONGLONG nowQpc;
+    LONGLONG dueQpc;
+    LONGLONG delay;
+
+    if (Adapter->DisplayVsyncTimer == NULL || freq <= 0 || Period100ns <= 0 ||
+        InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
+        return;
+    }
+    KeAcquireSpinLock(&g_AgxwVsyncScheduleLock, &oldIrql);
+    nowQpc = AgxwQpcAnyIrql();
+    dueQpc = nowQpc + AgxwVsyncPeriodQpc(Period100ns, freq);
+    delay = (LONGLONG)Period100ns + (Grace100ns > 0 ? (LONGLONG)Grace100ns : 0);
+    if (delay < AGXW_VSYNC_MIN_DELAY_100NS) {
+        delay = AGXW_VSYNC_MIN_DELAY_100NS;
+    }
+    (VOID)InterlockedExchange64(&g_AgxwVsyncNextDueQpc, dueQpc);
+    ExInitializeSetTimerParameters(&timerParams);
+    timerParams.NoWakeTolerance = 0;
+    (VOID)ExSetTimer(Adapter->DisplayVsyncTimer, -delay, 0, &timerParams);
+    if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
+        (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
     }
     KeReleaseSpinLock(&g_AgxwVsyncScheduleLock, oldIrql);
 }
@@ -2824,22 +2923,12 @@ static VOID AgxwDisplayTriggerHardwareVsync(
         &Adapter->DisplayVsyncPeriod100ns, 0, 0);
     if (period100ns > 0 && Adapter->DisplayVsyncTimer != NULL &&
         InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) != 0) {
-        /* Give DCP's real hardware D590 a 0.75 ms grace margin past one nominal
-         * frame period (typical D590 IRQ latency is ~50 us) before the fallback
-         * software timer fires, eliminating spurious double-VSync storms without
-         * introducing a +/-3.5 ms (12 ms / 20.5 ms) VSync sawtooth on idle or
-         * non-flipping frames. */
-        AgxwDisplayVsyncArmFromNow(Adapter, period100ns + 7500);
+        /* Store exact period grid (8.3333 ms at 120 Hz) with a 0.20 ms grace
+         * margin on the fallback timer so D590 beats lead without stretching
+         * the cadence to 9.083 ms (110.1 Hz). */
+        AgxwDisplayVsyncRephaseFromNow(Adapter, period100ns, 2000);
     }
-    if (AlreadyNotified &&
-        InterlockedCompareExchange(
-            &Adapter->DisplayVsyncLegacyEnabled, 0, 0) == 0) {
-        /* MPO3 PresentId VSync was just delivered on this D590 and legacy
-         * CRTC_VSYNC is not enabled; timer is now phase-locked, so do not emit
-         * a redundant zero-plane MPO2 VSync on the same hardware VBlank.
-         * When DisplayVsyncLegacyEnabled != 0, dxgkrnl explicitly subscribed
-         * to DXGK_INTERRUPT_CRTC_VSYNC (which carries PhysicalAddress instead
-         * of MPO2's PA=0x0) and must still receive it. */
+    if (AlreadyNotified) {
         ExReleaseRundownProtection(&Adapter->DisplayVsyncRundown);
         return;
     }
@@ -2886,38 +2975,37 @@ static VOID AgxwDisplayVsyncTimerCallback(
         ExReleaseRundownProtection(&adapter->DisplayVsyncRundown);
         return;
     }
-    /* When a real hardware flip is in flight to DCP, actively submitting to
-     * PresentScanout, or completing in DisplayCompletionSlots, suppress
-     * synthetic timer VSyncs with the stale PA until a genuine watchdog
-     * deadline elapses (>= 25 ms, or period + 10 ms for low refresh modes).
-     * Do NOT suppress merely for a parked flip in DisplayFlipSlots (e.g. a
-     * primary waiting on GPU write retirement), so DWM's VSync clock is never
-     * starved while a flip is parked before reaching DCP. */
-    if (InterlockedCompareExchange(&adapter->DisplayPendingPresent.InUse, 0, 0) != 0 ||
-        InterlockedCompareExchange(&adapter->DisplayPresentSubmitting, 0, 0) != 0 ||
-        AgxwDisplayHasReadyCompletion(adapter)) {
+    /* Unconditionally suppress stale timer DPCs that arrive within 75% of a
+     * period after a real hardware D590 beat, and extend the grace window to
+     * period + 1.5 ms while a flip is in flight so D590 leads cleanly. */
+    {
         LARGE_INTEGER freq;
         LONGLONG nowQpc = KeQueryPerformanceCounter(&freq).QuadPart;
-        LONGLONG submitQpc = InterlockedCompareExchange64(
-            &adapter->DisplayPendingSubmitQpc, 0, 0);
         LONGLONG hwQpc = InterlockedCompareExchange64(
             &adapter->DisplayVsyncLastHwQpc, 0, 0);
-        LONGLONG refQpc = (submitQpc > hwQpc) ? submitQpc : hwQpc;
         LONG period100ns = InterlockedCompareExchange(
             &adapter->DisplayVsyncPeriod100ns, 0, 0);
         ULONGLONG periodUs = (period100ns > 0)
                                  ? ((ULONGLONG)period100ns / 10ull)
                                  : 8333ull;
-        ULONGLONG watchdogUs = (periodUs + 10000ull > 25000ull)
-                                   ? (periodUs + 10000ull)
-                                   : 25000ull;
 
-        if (refQpc > 0 && freq.QuadPart > 0 && nowQpc >= refQpc) {
-            LONGLONG watchdogTicks = (LONGLONG)(
-                ((ULONGLONG)freq.QuadPart * watchdogUs) / 1000000ull);
-            if ((nowQpc - refQpc) < watchdogTicks) {
+        if (hwQpc > 0 && freq.QuadPart > 0 && nowQpc >= hwQpc) {
+            LONGLONG minGapTicks = (LONGLONG)(
+                ((ULONGLONG)freq.QuadPart * ((periodUs * 3ull) / 4ull)) / 1000000ull);
+            if ((nowQpc - hwQpc) < minGapTicks) {
                 ExReleaseRundownProtection(&adapter->DisplayVsyncRundown);
                 return;
+            }
+            if (InterlockedCompareExchange(&adapter->DisplayPendingPresent.InUse, 0, 0) != 0 ||
+                InterlockedCompareExchange(&adapter->DisplayPresentSubmitting, 0, 0) != 0 ||
+                AgxwDisplayHasReadyCompletion(adapter)) {
+                ULONGLONG graceUs = periodUs + 1500ull;
+                LONGLONG graceTicks = (LONGLONG)(
+                    ((ULONGLONG)freq.QuadPart * graceUs) / 1000000ull);
+                if ((nowQpc - hwQpc) < graceTicks) {
+                    ExReleaseRundownProtection(&adapter->DisplayVsyncRundown);
+                    return;
+                }
             }
         }
     }
@@ -3084,9 +3172,12 @@ HandleSource0:
             (VOID)InterlockedExchange(
                 &Adapter->DisplayVsyncMpo2Enabled, 1);
         }
-        (VOID)InterlockedExchange(&Adapter->DisplayVsyncEnabled, 1);
         {
-            AgxwDisplayVsyncArmFromNow(Adapter, period100ns);
+            LONG wasEnabled = InterlockedExchange(&Adapter->DisplayVsyncEnabled, 1);
+            if (wasEnabled == 0 ||
+                InterlockedCompareExchange64(&g_AgxwVsyncNextDueQpc, 0, 0) == 0) {
+                AgxwDisplayVsyncArmFromNow(Adapter, period100ns);
+            }
         }
     } else {
         if (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
@@ -3112,6 +3203,7 @@ HandleSource0:
             &Adapter->DisplayVsyncEnabled, any_enabled != 0 ? 1 : 0);
         if (any_enabled == 0 && Adapter->DisplayVsyncTimer != NULL) {
             (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
+            (VOID)InterlockedExchange64(&g_AgxwVsyncNextDueQpc, 0);
         }
     }
     return STATUS_SUCCESS;

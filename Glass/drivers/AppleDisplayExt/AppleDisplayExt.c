@@ -651,8 +651,11 @@ static NTSTATUS DispExtWaitBackBufferRetiredLocked(
             KeReleaseMutex(&Ctx->Lock, FALSE);
             WaitInt.QuadPart = -((LONGLONG)RemUs * 10LL);
             if (Ctx->RetireTimer != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                EXT_SET_PARAMETERS TimerParams;
+                ExInitializeSetTimerParameters(&TimerParams);
+                TimerParams.NoWakeTolerance = 0;
                 KeClearEvent(&Ctx->RetireEvent);
-                if (!ExSetTimer(Ctx->RetireTimer, WaitInt.QuadPart, 0, NULL)) {
+                if (!ExSetTimer(Ctx->RetireTimer, WaitInt.QuadPart, 0, &TimerParams)) {
                     (VOID)KeWaitForSingleObject(&Ctx->RetireEvent, Executive, KernelMode, FALSE, NULL);
                     (VOID)ExCancelTimer(Ctx->RetireTimer, NULL);
                 } else {
@@ -2367,9 +2370,12 @@ static int DispExtPumpOnce(void *Opaque)
             } else if (Head->Ctx != NULL && Head->Ctx->PollTimer != NULL &&
                        KeGetCurrentIrql() == PASSIVE_LEVEL) {
                 LARGE_INTEGER Due;
+                EXT_SET_PARAMETERS TimerParams;
                 Due.QuadPart = -2500LL; /* 250 us high-resolution wait */
+                ExInitializeSetTimerParameters(&TimerParams);
+                TimerParams.NoWakeTolerance = 0;
                 KeClearEvent(&Head->Ctx->PollEvent);
-                if (!ExSetTimer(Head->Ctx->PollTimer, Due.QuadPart, 0, NULL)) {
+                if (!ExSetTimer(Head->Ctx->PollTimer, Due.QuadPart, 0, &TimerParams)) {
                     (VOID)KeWaitForSingleObject(&Head->Ctx->PollEvent, Executive, KernelMode, FALSE, NULL);
                     (VOID)ExCancelTimer(Head->Ctx->PollTimer, NULL);
                 } else {
@@ -3526,9 +3532,12 @@ static int DispExtDcpepPump(void *Opaque)
         if (Head->Ctx != NULL && Head->Ctx->PollTimer != NULL &&
             KeGetCurrentIrql() == PASSIVE_LEVEL) {
             LARGE_INTEGER Due;
+            EXT_SET_PARAMETERS TimerParams;
             Due.QuadPart = -1000LL; /* 100 us high-resolution wait */
+            ExInitializeSetTimerParameters(&TimerParams);
+            TimerParams.NoWakeTolerance = 0;
             KeClearEvent(&Head->Ctx->PollEvent);
-            if (!ExSetTimer(Head->Ctx->PollTimer, Due.QuadPart, 0, NULL)) {
+            if (!ExSetTimer(Head->Ctx->PollTimer, Due.QuadPart, 0, &TimerParams)) {
                 (VOID)KeWaitForSingleObject(&Head->Ctx->PollEvent, Executive, KernelMode, FALSE, NULL);
                 (VOID)ExCancelTimer(Head->Ctx->PollTimer, NULL);
             } else {

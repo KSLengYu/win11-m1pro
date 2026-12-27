@@ -4565,6 +4565,7 @@ typedef struct _AGXW_ADAPTER {
             PHYSICAL_ADDRESS PrimaryAddress;
             ULONG64 Generation;
             AGXW_DISPLAY_MPO_STATE MpoState;
+            BOOLEAN FlipImmediate;
         } FlipSlots[8];
         struct _AGXW_EXT_SURFACE {
             BOOLEAN InUse;
@@ -4593,6 +4594,7 @@ typedef struct _AGXW_ADAPTER {
             PVOID ExtHandle;
             uint64_t Iova;
         } Snapshots[2];
+        PKTHREAD VsyncWorkerThread;
     } ExtPipe;
 #endif
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)

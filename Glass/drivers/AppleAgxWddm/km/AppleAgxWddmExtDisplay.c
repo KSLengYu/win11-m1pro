@@ -11,6 +11,7 @@
 #include "AppleAgxWddm.h"
 #include "AppleAgxWddmHdrLut.h"
 #include "agxw_clock.h"
+#include "agxw_vsync_schedule.h"
 
 #if APPLE_DISPLAY_HAS_EXT_TARGET
 
@@ -216,11 +217,10 @@ static VOID AgxwExtDeliverVsync(
         if (!Delivered) {
             AgxwExtLatchPendingPresentId(Adapter, PresentId);
         }
-        if (Delivered && (!ForceLegacyIfEnabled ||
-            InterlockedCompareExchange(&Adapter->ExtPipe.VsyncLegacyEnabled, 0, 0) == 0 ||
-            InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0)) {
+        if (Delivered) {
             return;
         }
+        UNREFERENCED_PARAMETER(ForceLegacyIfEnabled);
     }
 
     if (InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) == 0 ||
@@ -288,19 +288,146 @@ static VOID AgxwExtDeliverVsync(
     }
 }
 
-static VOID AgxwExtArmVsyncTimer(_Inout_ PAGXW_ADAPTER Adapter, _In_ LONG Due100ns)
+#define AGXW_EXT_VSYNC_MIN_DELAY_100NS 1000ll
+#define AGXW_EXT_VSYNC_MAX_NUDGE_US 50ll
+
+static KSPIN_LOCK g_AgxwExtVsyncScheduleLock;
+static volatile LONG64 g_AgxwExtVsyncNextDueQpc;
+static volatile LONG64 g_AgxwExtVsyncQpcFrequency;
+static volatile LONG g_AgxwExtVsyncArmedPeriod100ns;
+
+static LONG64 AgxwExtVsyncQpcFrequency(VOID)
+{
+    LONG64 freq = InterlockedCompareExchange64(&g_AgxwExtVsyncQpcFrequency, 0, 0);
+    if (freq <= 0) {
+        LARGE_INTEGER f;
+        (VOID)KeQueryPerformanceCounter(&f);
+        freq = f.QuadPart;
+        if (freq > 0) {
+            (VOID)InterlockedExchange64(&g_AgxwExtVsyncQpcFrequency, freq);
+        }
+    }
+    return freq;
+}
+
+static LONGLONG AgxwExtVsyncPeriodQpc(LONG Period100ns, LONG64 Freq)
+{
+    return ((LONGLONG)Period100ns * Freq) / 10000000ll;
+}
+
+static VOID AgxwExtVsyncArmAtLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    LONGLONG DueQpc,
+    LONGLONG NowQpc,
+    LONG64 Freq)
 {
     EXT_SET_PARAMETERS TimerParams;
+    LONGLONG DelayQpc = DueQpc - NowQpc;
+    LONGLONG Delay;
 
-    if (Adapter->ExtPipe.VsyncTimer == NULL || Due100ns <= 0 ||
+    if (Adapter->ExtPipe.VsyncTimer == NULL || Freq <= 0 ||
         InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0 ||
         InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) == 0 ||
         InterlockedCompareExchange(&Adapter->ExtPipe.Stopping, 0, 0) != 0) {
         return;
     }
+    if (DelayQpc > Freq) {
+        DelayQpc = Freq;
+        DueQpc = NowQpc + Freq;
+    }
+    Delay = DelayQpc > 0 ? (DelayQpc * 10000000ll) / Freq : 0;
+    if (Delay < AGXW_EXT_VSYNC_MIN_DELAY_100NS) {
+        Delay = AGXW_EXT_VSYNC_MIN_DELAY_100NS;
+    }
+    (VOID)InterlockedExchange64(&g_AgxwExtVsyncNextDueQpc, DueQpc);
     ExInitializeSetTimerParameters(&TimerParams);
     TimerParams.NoWakeTolerance = 0;
-    (VOID)ExSetTimer(Adapter->ExtPipe.VsyncTimer, -(LONGLONG)Due100ns, 0, &TimerParams);
+    (VOID)ExSetTimer(Adapter->ExtPipe.VsyncTimer, -Delay, 0, &TimerParams);
+    if (InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) == 0 ||
+        InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0 ||
+        InterlockedCompareExchange(&Adapter->ExtPipe.Stopping, 0, 0) != 0) {
+        (VOID)ExCancelTimer(Adapter->ExtPipe.VsyncTimer, NULL);
+    }
+}
+
+static VOID AgxwExtVsyncArmFromNow(_Inout_ PAGXW_ADAPTER Adapter, _In_ LONG Period100ns)
+{
+    const LONG64 Freq = AgxwExtVsyncQpcFrequency();
+    KIRQL OldIrql;
+    LONGLONG NowQpc;
+
+    if (Period100ns <= 0 || Freq <= 0) {
+        return;
+    }
+    KeAcquireSpinLock(&g_AgxwExtVsyncScheduleLock, &OldIrql);
+    NowQpc = AgxwQpcAnyIrql();
+    AgxwExtVsyncArmAtLocked(
+        Adapter, NowQpc + AgxwExtVsyncPeriodQpc(Period100ns, Freq), NowQpc, Freq);
+    KeReleaseSpinLock(&g_AgxwExtVsyncScheduleLock, OldIrql);
+}
+
+static VOID AgxwExtVsyncArmNextTick(_Inout_ PAGXW_ADAPTER Adapter, _In_ LONG Period100ns)
+{
+    const LONG64 Freq = AgxwExtVsyncQpcFrequency();
+    const LONGLONG PeriodQpc =
+        Period100ns > 0 ? AgxwExtVsyncPeriodQpc(Period100ns, Freq) : 0;
+    KIRQL OldIrql;
+    LONGLONG NowQpc;
+    int64_t NextQpc = 0;
+
+    if (PeriodQpc <= 0) {
+        return;
+    }
+    KeAcquireSpinLock(&g_AgxwExtVsyncScheduleLock, &OldIrql);
+    NowQpc = AgxwQpcAnyIrql();
+    {
+        LONGLONG StoredDue =
+            InterlockedCompareExchange64(&g_AgxwExtVsyncNextDueQpc, 0, 0);
+        if (agxw_vsync_callback_next_due(StoredDue, NowQpc, PeriodQpc, &NextQpc)) {
+            if (StoredDue <= NowQpc && (NextQpc - NowQpc) < (PeriodQpc / 2)) {
+                NextQpc += PeriodQpc;
+            }
+            AgxwExtVsyncArmAtLocked(Adapter, NextQpc, NowQpc, Freq);
+        }
+    }
+    KeReleaseSpinLock(&g_AgxwExtVsyncScheduleLock, OldIrql);
+}
+
+/* Gently PLL-lock the absolute QPC VSync schedule toward a real hardware D589
+ * edge, clamped to +/-50 us per frame so crystal drift tracks with zero jumps. */
+static VOID AgxwExtVsyncNudgePhase(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ LONGLONG HwQpc,
+    _In_ LONG Period100ns)
+{
+    const LONG64 Freq = AgxwExtVsyncQpcFrequency();
+    const LONGLONG PeriodQpc =
+        Period100ns > 0 ? AgxwExtVsyncPeriodQpc(Period100ns, Freq) : 0;
+    const LONGLONG MaxNudgeQpc = (Freq * AGXW_EXT_VSYNC_MAX_NUDGE_US) / 1000000ll;
+    KIRQL OldIrql;
+    LONGLONG StoredDue;
+    LONGLONG Err;
+    LONGLONG Rem;
+
+    if (HwQpc <= 0 || PeriodQpc <= 0 || MaxNudgeQpc <= 0) {
+        return;
+    }
+    KeAcquireSpinLock(&g_AgxwExtVsyncScheduleLock, &OldIrql);
+    StoredDue = InterlockedCompareExchange64(&g_AgxwExtVsyncNextDueQpc, 0, 0);
+    if (StoredDue > 0) {
+        Err = HwQpc - StoredDue;
+        Rem = Err % PeriodQpc;
+        if (Rem > PeriodQpc / 2) {
+            Rem -= PeriodQpc;
+        } else if (Rem < -(PeriodQpc / 2)) {
+            Rem += PeriodQpc;
+        }
+        if (Rem > MaxNudgeQpc) Rem = MaxNudgeQpc;
+        if (Rem < -MaxNudgeQpc) Rem = -MaxNudgeQpc;
+        (VOID)InterlockedExchange64(&g_AgxwExtVsyncNextDueQpc, StoredDue + Rem);
+    }
+    KeReleaseSpinLock(&g_AgxwExtVsyncScheduleLock, OldIrql);
+    UNREFERENCED_PARAMETER(Adapter);
 }
 
 static VOID AgxwExtVsyncTimerCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
@@ -318,11 +445,10 @@ static VOID AgxwExtVsyncTimerCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Conte
         Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);
     }
     if (Period > 0) {
-        AgxwExtArmVsyncTimer(Adapter, Period);
+        AgxwExtVsyncArmNextTick(Adapter, Period);
     }
     if (InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) != 0 &&
-        InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) != 0 &&
-        InterlockedCompareExchange(&Adapter->ExtPipe.InPresent, 0, 0) == 0) {
+        InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) != 0) {
         KeSetEvent(&Adapter->ExtPipe.VsyncEvent, IO_NO_INCREMENT, FALSE);
     }
     ExReleaseRundownProtection(&Adapter->ExtPipe.VsyncRundown);
@@ -802,11 +928,13 @@ static VOID AgxwExtProcessFlipSlot(
         }
     }
     if (NT_SUCCESS(St) && ExtHandle != NULL) {
+        LONGLONG PresentT0 = AgxwQpcAnyIrql();
         (VOID)InterlockedExchange(&Adapter->ExtPipe.InPresent, 1);
         St = ExtIf.PresentSurface(
             ExtIf.Context, ExtHandle, View.Width, View.Height, Stride,
             ExtFmt, HdrActive, &FlipQpc, &SwapId);
         (VOID)InterlockedExchange(&Adapter->ExtPipe.InPresent, 0);
+        LONGLONG PresentT1 = AgxwQpcAnyIrql();
         if (NT_SUCCESS(St)) {
             Adapter->ExtPipe.CurrentExtHandle = ExtHandle;
             Adapter->ExtPipe.ActiveMpoState = Mpo;
@@ -821,36 +949,47 @@ static VOID AgxwExtProcessFlipSlot(
                 ActiveSnapSlot->Iova = 0u;
             }
         }
+        AgxwExtUnlockSurfaces(Adapter);
+        if (NT_SUCCESS(St)) {
+            LONG Period = InterlockedCompareExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0, 0);
+            if (Period <= 0) {
+                Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);
+            }
+            LONGLONG EffectivePa;
+            const LONG64 Freq = AgxwExtVsyncQpcFrequency();
+            (VOID)InterlockedExchangePointer(&Adapter->ExtPipe.DisplayedAllocation, View.Allocation);
+            if (PrimaryAddress.QuadPart != 0) {
+                (VOID)InterlockedExchange64(&Adapter->ExtPipe.DisplayedAddress, PrimaryAddress.QuadPart);
+            }
+            EffectivePa = (PrimaryAddress.QuadPart != 0)
+                              ? PrimaryAddress.QuadPart
+                              : InterlockedCompareExchange64(&Adapter->ExtPipe.DisplayedAddress, 0, 0);
+            (VOID)InterlockedExchange64(&Adapter->ExtPipe.LastHwQpc, (LONG64)FlipQpc);
+            (VOID)InterlockedIncrement64(&Adapter->ExtPipe.FlipCount);
+            if (Slot->FlipImmediate) {
+                AgxwExtDeliverVsync(
+                    Adapter,
+                    (Mpo.Kind == AGXW_DISPLAY_MPO3) ? Mpo.PresentId : 0u,
+                    EffectivePa,
+                    FALSE);
+                if (Mpo.Kind == AGXW_DISPLAY_MPO3 && Mpo.PresentId != 0u) {
+                    MpoNotified = TRUE;
+                }
+            } else {
+                if (Mpo.Kind == AGXW_DISPLAY_MPO3 && Mpo.PresentId != 0u) {
+                    AgxwExtLatchPendingPresentId(Adapter, Mpo.PresentId);
+                    MpoNotified = TRUE;
+                }
+                if (Period > 0 && FlipQpc != 0u && Freq > 0 &&
+                    PresentT1 > PresentT0 &&
+                    (PresentT1 - PresentT0) >= (Freq / 1000ll)) {
+                    AgxwExtVsyncNudgePhase(Adapter, (LONGLONG)FlipQpc, Period);
+                }
+            }
+        }
+        goto Done;
     }
     AgxwExtUnlockSurfaces(Adapter);
-    }
-
-    if (NT_SUCCESS(St) && ExtHandle != NULL) {
-        LONG Period = InterlockedCompareExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0, 0);
-        if (Period <= 0) {
-            Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);
-        }
-        LONGLONG EffectivePa;
-        (VOID)InterlockedExchangePointer(&Adapter->ExtPipe.DisplayedAllocation, View.Allocation);
-        if (PrimaryAddress.QuadPart != 0) {
-            (VOID)InterlockedExchange64(&Adapter->ExtPipe.DisplayedAddress, PrimaryAddress.QuadPart);
-        }
-        EffectivePa = (PrimaryAddress.QuadPart != 0)
-                          ? PrimaryAddress.QuadPart
-                          : InterlockedCompareExchange64(&Adapter->ExtPipe.DisplayedAddress, 0, 0);
-        (VOID)InterlockedExchange64(&Adapter->ExtPipe.LastHwQpc, (LONG64)FlipQpc);
-        (VOID)InterlockedIncrement64(&Adapter->ExtPipe.FlipCount);
-        if (Period > 0) {
-            AgxwExtArmVsyncTimer(Adapter, Period);
-        }
-        AgxwExtDeliverVsync(
-            Adapter,
-            (Mpo.Kind == AGXW_DISPLAY_MPO3) ? Mpo.PresentId : 0u,
-            EffectivePa,
-            TRUE);
-        if (Mpo.Kind == AGXW_DISPLAY_MPO3 && Mpo.PresentId != 0u) {
-            MpoNotified = TRUE;
-        }
     }
 
 Done:
@@ -960,19 +1099,56 @@ static VOID AgxwExtServiceRemoval(_Inout_ PAGXW_ADAPTER Adapter)
     (VOID)KeSetEvent(&Adapter->DisplayApertureRemovalEvent, IO_NO_INCREMENT, FALSE);
 }
 
-static VOID AgxwExtWorkerThreadMain(_In_ PVOID StartContext)
+static VOID AgxwExtVsyncWorkerThreadMain(_In_ PVOID StartContext)
 {
     PAGXW_ADAPTER Adapter = (PAGXW_ADAPTER)StartContext;
-    PVOID Events[3];
+    PVOID Events[2];
+    GROUP_AFFINITY PrevAffinity;
+    BOOLEAN PinnedPerf;
 
-    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    PinnedPerf = AgxwPinCurrentThreadToPerfCores(&PrevAffinity);
+    (VOID)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 8);
     Events[0] = &Adapter->ExtPipe.StopEvent;
-    Events[1] = &Adapter->ExtPipe.FlipEvent;
-    Events[2] = &Adapter->ExtPipe.VsyncEvent;
+    Events[1] = &Adapter->ExtPipe.VsyncEvent;
 
     for (;;) {
         NTSTATUS WaitSt = KeWaitForMultipleObjects(
-            3, Events, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+            2, Events, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+        if (WaitSt == STATUS_WAIT_0 ||
+            InterlockedCompareExchange(&Adapter->ExtPipe.Stopping, 0, 0) != 0) {
+            break;
+        }
+        if (WaitSt == STATUS_WAIT_1) {
+            LONG64 PendingPid = InterlockedExchange64(
+                &Adapter->ExtPipe.PendingMpo3PresentId, 0);
+            AgxwExtDeliverVsync(
+                Adapter,
+                (PendingPid > 0) ? (ULONG64)PendingPid : 0u,
+                InterlockedCompareExchange64(&Adapter->ExtPipe.DisplayedAddress, 0, 0),
+                TRUE);
+        }
+    }
+    if (PinnedPerf) {
+        KeRevertToUserGroupAffinityThread(&PrevAffinity);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID AgxwExtWorkerThreadMain(_In_ PVOID StartContext)
+{
+    PAGXW_ADAPTER Adapter = (PAGXW_ADAPTER)StartContext;
+    PVOID Events[2];
+    GROUP_AFFINITY PrevAffinity;
+    BOOLEAN PinnedPerf;
+
+    PinnedPerf = AgxwPinCurrentThreadToPerfCores(&PrevAffinity);
+    (VOID)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 8);
+    Events[0] = &Adapter->ExtPipe.StopEvent;
+    Events[1] = &Adapter->ExtPipe.FlipEvent;
+
+    for (;;) {
+        NTSTATUS WaitSt = KeWaitForMultipleObjects(
+            2, Events, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
         if (WaitSt == STATUS_WAIT_0 ||
             InterlockedCompareExchange(&Adapter->ExtPipe.Stopping, 0, 0) != 0) {
             break;
@@ -1029,7 +1205,7 @@ static VOID AgxwExtWorkerThreadMain(_In_ PVOID StartContext)
                                 Adapter, (ULONG64)DroppedPid,
                                 InterlockedCompareExchange64(
                                     &Adapter->ExtPipe.DisplayedAddress, 0, 0),
-                                TRUE);
+                                FALSE);
                             continue;
                         }
                         AgxwExtServiceRemoval(Adapter);
@@ -1046,18 +1222,10 @@ static VOID AgxwExtWorkerThreadMain(_In_ PVOID StartContext)
                     }
                 }
             }
-        } else if (WaitSt == STATUS_WAIT_2) {
-            LONG64 PendingPid = InterlockedExchange64(
-                &Adapter->ExtPipe.PendingMpo3PresentId, 0);
-            if (PendingPid > 0 ||
-                InterlockedCompareExchange(&Adapter->ExtPipe.InPresent, 0, 0) == 0) {
-                AgxwExtDeliverVsync(
-                    Adapter,
-                    (PendingPid > 0) ? (ULONG64)PendingPid : 0u,
-                    InterlockedCompareExchange64(&Adapter->ExtPipe.DisplayedAddress, 0, 0),
-                    FALSE);
-            }
         }
+    }
+    if (PinnedPerf) {
+        KeRevertToUserGroupAffinityThread(&PrevAffinity);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1079,21 +1247,29 @@ static VOID AgxwExtOnStateChanged(
     if (Period100ns == 0u) {
         Period100ns = 50000u; /* 200 Hz default until commit sets exact period */
     }
-    InterlockedExchange(&Adapter->ExtPipe.Period100ns, (LONG)Period100ns);
-    InterlockedExchange(&Adapter->ExtPipe.Active, Active ? 1 : 0);
-    if (!Active) {
-        if (Adapter->ExtPipe.VsyncTimer != NULL) {
-            (VOID)ExCancelTimer(Adapter->ExtPipe.VsyncTimer, NULL);
+    {
+        LONG PrevPeriod = InterlockedExchange(&Adapter->ExtPipe.Period100ns, (LONG)Period100ns);
+        InterlockedExchange(&Adapter->ExtPipe.Active, Active ? 1 : 0);
+        if (!Active) {
+            if (Adapter->ExtPipe.VsyncTimer != NULL) {
+                (VOID)ExCancelTimer(Adapter->ExtPipe.VsyncTimer, NULL);
+            }
+            (VOID)InterlockedExchange64(&g_AgxwExtVsyncNextDueQpc, 0);
+            (VOID)InterlockedExchange(&g_AgxwExtVsyncArmedPeriod100ns, 0);
+            Adapter->ExtPipe.CurrentExtHandle = NULL;
+            (VOID)InterlockedExchangePointer(&Adapter->ExtPipe.DisplayedAllocation, NULL);
+            (VOID)InterlockedExchangePointer(&Adapter->ExtPipe.PendingBltAllocation, NULL);
+            if (!Connected) {
+                InterlockedExchange(&Adapter->ExtPipe.NeedInvalidateHandles, 1);
+                KeSetEvent(&Adapter->ExtPipe.FlipEvent, IO_NO_INCREMENT, FALSE);
+            }
+        } else {
+            if (PrevPeriod != (LONG)Period100ns) {
+                (VOID)InterlockedExchange64(&g_AgxwExtVsyncNextDueQpc, 0);
+                (VOID)InterlockedExchange(&g_AgxwExtVsyncArmedPeriod100ns, 0);
+            }
+            AgxwExtDisplaySyncVsyncTimer(Adapter);
         }
-        Adapter->ExtPipe.CurrentExtHandle = NULL;
-        (VOID)InterlockedExchangePointer(&Adapter->ExtPipe.DisplayedAllocation, NULL);
-        (VOID)InterlockedExchangePointer(&Adapter->ExtPipe.PendingBltAllocation, NULL);
-        if (!Connected) {
-            InterlockedExchange(&Adapter->ExtPipe.NeedInvalidateHandles, 1);
-            KeSetEvent(&Adapter->ExtPipe.FlipEvent, IO_NO_INCREMENT, FALSE);
-        }
-    } else {
-        AgxwExtDisplaySyncVsyncTimer(Adapter);
     }
 }
 
@@ -1111,9 +1287,15 @@ VOID AgxwExtDisplaySyncVsyncTimer(_Inout_ PAGXW_ADAPTER Adapter)
             Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);
         }
         if (Period <= 0) Period = 50000;
-        AgxwExtArmVsyncTimer(Adapter, Period);
+        if (InterlockedCompareExchange64(&g_AgxwExtVsyncNextDueQpc, 0, 0) == 0 ||
+            InterlockedCompareExchange(&g_AgxwExtVsyncArmedPeriod100ns, 0, 0) != Period) {
+            (VOID)InterlockedExchange(&g_AgxwExtVsyncArmedPeriod100ns, Period);
+            AgxwExtVsyncArmFromNow(Adapter, Period);
+        }
     } else {
         (VOID)ExCancelTimer(Adapter->ExtPipe.VsyncTimer, NULL);
+        (VOID)InterlockedExchange64(&g_AgxwExtVsyncNextDueQpc, 0);
+        (VOID)InterlockedExchange(&g_AgxwExtVsyncArmedPeriod100ns, 0);
     }
 }
 
@@ -1139,6 +1321,8 @@ NTSTATUS AgxwExtControlVsync(
             if (Adapter->ExtPipe.VsyncTimer != NULL) {
                 (VOID)ExCancelTimer(Adapter->ExtPipe.VsyncTimer, NULL);
             }
+            (VOID)InterlockedExchange64(&g_AgxwExtVsyncNextDueQpc, 0);
+            (VOID)InterlockedExchange(&g_AgxwExtVsyncArmedPeriod100ns, 0);
             return STATUS_SUCCESS;
         }
         if (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
@@ -1241,6 +1425,7 @@ NTSTATUS AgxwExtSetVidPnSourceAddress(
     Slot->View = View;
     Slot->PrimaryAddress = Args->PrimaryAddress;
     Slot->Generation = (ULONG64)Gen;
+    Slot->FlipImmediate = Args->Flags.FlipImmediate ? TRUE : FALSE;
     if (MpoState != NULL) {
         Slot->MpoState = *MpoState;
     } else {
@@ -1323,6 +1508,9 @@ NTSTATUS AgxwExtDisplayStart(_Inout_ PAGXW_ADAPTER Adapter)
     KeInitializeEvent(&Adapter->ExtPipe.FlipEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Adapter->ExtPipe.VsyncEvent, SynchronizationEvent, FALSE);
     KeInitializeDpc(&Adapter->ExtPipe.FlipKickDpc, AgxwExtFlipKickDpc, Adapter);
+    KeInitializeSpinLock(&g_AgxwExtVsyncScheduleLock);
+    (VOID)InterlockedExchange64(&g_AgxwExtVsyncNextDueQpc, 0);
+    (VOID)InterlockedExchange(&g_AgxwExtVsyncArmedPeriod100ns, 0);
     ExInitializeRundownProtection(&Adapter->ExtPipe.VsyncRundown);
     InterlockedExchange(&Adapter->ExtPipe.Period100ns, 50000);
     Adapter->ExtPipe.VsyncTimer = ExAllocateTimer(
@@ -1345,6 +1533,43 @@ NTSTATUS AgxwExtDisplayStart(_Inout_ PAGXW_ADAPTER Adapter)
     if (!NT_SUCCESS(St)) {
         Adapter->ExtPipe.WorkerThread = NULL;
         return St;
+    }
+    {
+        HANDLE VsyncHandle = NULL;
+        NTSTATUS Vst = PsCreateSystemThread(
+            &VsyncHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+            AgxwExtVsyncWorkerThreadMain, Adapter);
+        if (!NT_SUCCESS(Vst)) {
+            InterlockedExchange(&Adapter->ExtPipe.Stopping, 1);
+            KeSetEvent(&Adapter->ExtPipe.StopEvent, IO_NO_INCREMENT, FALSE);
+            (VOID)KeWaitForSingleObject(
+                Adapter->ExtPipe.WorkerThread, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(Adapter->ExtPipe.WorkerThread);
+            Adapter->ExtPipe.WorkerThread = NULL;
+            if (Adapter->ExtPipe.VsyncTimer != NULL) {
+                (VOID)ExDeleteTimer(Adapter->ExtPipe.VsyncTimer, TRUE, TRUE, NULL);
+                Adapter->ExtPipe.VsyncTimer = NULL;
+            }
+            return Vst;
+        }
+        Vst = ObReferenceObjectByHandle(
+            VsyncHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
+            (PVOID *)&Adapter->ExtPipe.VsyncWorkerThread, NULL);
+        ZwClose(VsyncHandle);
+        if (!NT_SUCCESS(Vst)) {
+            Adapter->ExtPipe.VsyncWorkerThread = NULL;
+            InterlockedExchange(&Adapter->ExtPipe.Stopping, 1);
+            KeSetEvent(&Adapter->ExtPipe.StopEvent, IO_NO_INCREMENT, FALSE);
+            (VOID)KeWaitForSingleObject(
+                Adapter->ExtPipe.WorkerThread, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(Adapter->ExtPipe.WorkerThread);
+            Adapter->ExtPipe.WorkerThread = NULL;
+            if (Adapter->ExtPipe.VsyncTimer != NULL) {
+                (VOID)ExDeleteTimer(Adapter->ExtPipe.VsyncTimer, TRUE, TRUE, NULL);
+                Adapter->ExtPipe.VsyncTimer = NULL;
+            }
+            return Vst;
+        }
     }
     Adapter->ExtPipe.Started = TRUE;
     AppleDisplayLibraryRegisterExtStateCallback(
@@ -1386,7 +1611,15 @@ VOID AgxwExtDisplayQuiesce(_Inout_ PAGXW_ADAPTER Adapter)
     if (Adapter->ExtPipe.VsyncTimer != NULL) {
         (VOID)ExCancelTimer(Adapter->ExtPipe.VsyncTimer, NULL);
     }
+    (VOID)InterlockedExchange64(&g_AgxwExtVsyncNextDueQpc, 0);
+    (VOID)InterlockedExchange(&g_AgxwExtVsyncArmedPeriod100ns, 0);
     KeSetEvent(&Adapter->ExtPipe.StopEvent, IO_NO_INCREMENT, FALSE);
+    if (Adapter->ExtPipe.VsyncWorkerThread != NULL) {
+        (VOID)KeWaitForSingleObject(
+            Adapter->ExtPipe.VsyncWorkerThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(Adapter->ExtPipe.VsyncWorkerThread);
+        Adapter->ExtPipe.VsyncWorkerThread = NULL;
+    }
     if (Adapter->ExtPipe.WorkerThread != NULL) {
         (VOID)KeWaitForSingleObject(
             Adapter->ExtPipe.WorkerThread, Executive, KernelMode, FALSE, NULL);

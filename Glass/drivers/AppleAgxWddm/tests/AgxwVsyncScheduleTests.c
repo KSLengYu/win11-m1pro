@@ -115,6 +115,21 @@ int main(void)
         callback(&m, m.stored + (int64_t)((i * 37) % 3000));
     check(m.stored == due0 + INT64_C(10000) * PERIOD, "no drift over 10000 late ticks");
 
+    /* 200.01 Hz external display (Period = 49997): zero drift over 10000 late ticks. */
+    {
+        const int64_t ext_period = INT64_C(49997);
+        int64_t ext_stored = due0;
+        for (int i = 0; i < 10000; i++) {
+            int64_t ext_next = 0;
+            int64_t now = ext_stored + (int64_t)((i * 29) % 2500);
+            check(agxw_vsync_callback_next_due(ext_stored, now, ext_period, &ext_next) == 1,
+                  "200Hz callback arms");
+            ext_stored = ext_next;
+        }
+        check(ext_stored == due0 + INT64_C(10000) * ext_period,
+              "no drift over 10000 late 200.01Hz ticks");
+    }
+
     (void)FREQ;
     if (failures != 0)
         return 1;

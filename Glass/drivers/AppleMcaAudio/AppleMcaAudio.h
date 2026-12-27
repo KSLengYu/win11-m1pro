@@ -563,6 +563,8 @@ typedef struct _NTASI_MCA_ADAPTER {
     ULONG               SenseBlockFrames;
     ULONG               SenseBlocksSubmitted;
     BOOLEAN             SafetyArmed;
+    WDFWORKITEM         SenseDrainWorkItem;
+    volatile LONG       SenseDrainQueued;
 
     /* CS42L84 state, owned by AppleMcaJack.c. */
     WDFWAITLOCK         JackLock;
@@ -753,8 +755,10 @@ ULONG    AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
 
 NTSTATUS AppleMcaSenseStart(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaSenseStop(PNTASI_MCA_ADAPTER Adapter);
-/* Called from the capture timer with CaptureLock held. */
-VOID     AppleMcaSenseDrainLocked(PNTASI_MCA_ADAPTER Adapter);
+/* Called from the capture timer with CaptureLock held; returns TRUE if ADMAC has reports. */
+BOOLEAN  AppleMcaSenseHasPendingReportLocked(PNTASI_MCA_ADAPTER Adapter);
+/* Called from the PASSIVE_LEVEL sense work item without holding CaptureLock. */
+VOID     AppleMcaSenseDrainPassive(PNTASI_MCA_ADAPTER Adapter);
 
 /* ---- headphone render (AppleMcaDma.c, cluster 2 TXA / ADMAC ch 8) ------- */
 

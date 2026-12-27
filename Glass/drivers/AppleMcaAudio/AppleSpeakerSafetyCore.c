@@ -25,7 +25,7 @@ static uint64_t ntasi_fx_abs_u64(ntasi_fx_t v, bool *negative)
     return (uint64_t)v;
 }
 
-ntasi_fx_t ntasi_fx_mul(ntasi_fx_t a, ntasi_fx_t b)
+static inline ntasi_fx_t ntasi_fx_mul_fast(ntasi_fx_t a, ntasi_fx_t b)
 {
     bool na = false;
     bool nb = false;
@@ -33,6 +33,12 @@ ntasi_fx_t ntasi_fx_mul(ntasi_fx_t a, ntasi_fx_t b)
     uint64_t ub = ntasi_fx_abs_u64(b, &nb);
     bool neg = (na != nb);
 
+#if defined(__SIZEOF_INT128__)
+    __extension__ typedef unsigned __int128 ntasi_u128_t;
+    ntasi_u128_t prod = (ntasi_u128_t)ua * (ntasi_u128_t)ub;
+    uint64_t res_lo = (uint64_t)(prod >> 32);
+    uint64_t res_hi = (uint64_t)(prod >> 96);
+#else
     uint64_t a_lo = ua & 0xffffffffu;
     uint64_t a_hi = ua >> 32;
     uint64_t b_lo = ub & 0xffffffffu;
@@ -50,11 +56,17 @@ ntasi_fx_t ntasi_fx_mul(ntasi_fx_t a, ntasi_fx_t b)
     /* The Q31.32 product is the 128-bit value shifted right by 32. */
     uint64_t res_lo = (lo >> 32) | (hi << 32);
     uint64_t res_hi = hi >> 32;
+#endif
 
     if (res_hi != 0u || res_lo > (uint64_t)INT64_MAX) {
         return neg ? NTASI_FX_MIN : NTASI_FX_MAX;
     }
     return neg ? -(ntasi_fx_t)res_lo : (ntasi_fx_t)res_lo;
+}
+
+ntasi_fx_t ntasi_fx_mul(ntasi_fx_t a, ntasi_fx_t b)
+{
+    return ntasi_fx_mul_fast(a, b);
 }
 
 /* (hi:lo) / d, assuming hi < d so the quotient fits in 64 bits. */
@@ -500,15 +512,15 @@ ntasi_spksafe_run_block(struct ntasi_spksafe_speaker_state *state,
         ntasi_fx_t t_magnet_target;
 
         /* sample / 32768 * scale, without losing the low bits. */
-        v = ntasi_fx_mul(ntasi_fx_from_int((int64_t)frame[cfg->vs_chan]), vs_scale) >> 15;
-        i = ntasi_fx_mul(ntasi_fx_from_int((int64_t)frame[cfg->is_chan]), is_scale) >> 15;
-        p = ntasi_fx_mul(v, i);
+        v = ntasi_fx_mul_fast(ntasi_fx_from_int((int64_t)frame[cfg->vs_chan]), vs_scale) >> 15;
+        i = ntasi_fx_mul_fast(ntasi_fx_from_int((int64_t)frame[cfg->is_chan]), is_scale) >> 15;
+        p = ntasi_fx_mul_fast(v, i);
 
-        t_coil_target = state->t_magnet + ntasi_fx_mul(p, tr_coil);
-        t_magnet_target = t_ambient + ntasi_fx_mul(p, tr_magnet);
+        t_coil_target = state->t_magnet + ntasi_fx_mul_fast(p, tr_coil);
+        t_magnet_target = t_ambient + ntasi_fx_mul_fast(p, tr_magnet);
 
-        state->t_coil += ntasi_fx_mul(alpha_coil, t_coil_target - state->t_coil);
-        state->t_magnet += ntasi_fx_mul(alpha_magnet, t_magnet_target - state->t_magnet);
+        state->t_coil += ntasi_fx_mul_fast(alpha_coil, t_coil_target - state->t_coil);
+        state->t_magnet += ntasi_fx_mul_fast(alpha_magnet, t_magnet_target - state->t_magnet);
 
         /*
          * speakersafetyd panics here and lets the kernel re-clamp.  We keep

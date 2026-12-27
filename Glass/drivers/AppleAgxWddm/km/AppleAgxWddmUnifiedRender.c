@@ -10564,6 +10564,35 @@ static BOOLEAN AgxwG17rNextReportableLocked(AGXW_G17R_STATE *St,
     for (;;)
     {
         UINT completed = (UINT)InterlockedCompareExchange(&adapter->LastCompletedFence, 0, 0);
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+        if (adapter->HwSchEnabled && St->Fences.count != 0u)
+        {
+            const struct agxw_vm_g17_fence *hf =
+                &St->Fences.entries[St->Fences.head];
+            if (AgxwHwQueueHasTag(adapter, hf->fence))
+            {
+                if (hf->state == AGXW_VM_G17_FENCE_RETIRED ||
+                    hf->state == AGXW_VM_G17_FENCE_FAULTED)
+                {
+                    *HeadOut = *hf;
+                    if (hf->state == AGXW_VM_G17_FENCE_RETIRED)
+                    {
+                        for (uint32_t k = 1u; k < St->Fences.count; k++)
+                        {
+                            const struct agxw_vm_g17_fence *e =
+                                &St->Fences.entries[(St->Fences.head + k) % AGXW_VM_G17_FENCES];
+                            if (e->state != AGXW_VM_G17_FENCE_RETIRED ||
+                                !AgxwHwQueueHasTag(adapter, e->fence))
+                                break;
+                            *HeadOut = *e;
+                        }
+                    }
+                    return TRUE;
+                }
+                return FALSE;
+            }
+        }
+#endif
         uint32_t report = agxw_vm_g17_fence_report(&St->Fences, completed, HeadOut);
         if (report == AGXW_VM_G17_REPORT_DROP || report == AGXW_VM_G17_REPORT_STALE)
         {
@@ -10593,6 +10622,10 @@ static BOOLEAN AgxwG17rNextReportableLocked(AGXW_G17R_STATE *St,
                         !agxw_vm_g17_fence_newer(e->fence, HeadOut->fence) ||
                         !agxw_vm_g17_fence_newer(e->fence, completed))
                         break;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+                    if (adapter->HwSchEnabled && AgxwHwQueueHasTag(adapter, e->fence))
+                        break;
+#endif
                     *HeadOut = *e;
                 }
             }
@@ -10641,6 +10674,90 @@ static BOOLEAN AgxwG17rNotifyHeads(AGXW_G17R_STATE *St, BOOLEAN HasInitialHead,
             n.context_fault = true;
             n.fault_va = St->G15ContextFaultVa;
         }
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+        if (adapter->HwSchEnabled && AgxwHwQueueHasTag(adapter, head.fence))
+        {
+            AGXW_HWQ_COMPLETION_TAG hwqTags[32];
+            ULONG hwqTagCount = 0u;
+            BOOLEAN needPop = FALSE;
+
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&adapter->DeviceLock);
+            if (St->Fences.count != 0u)
+            {
+                while (St->Fences.count != 0u && hwqTagCount < 32u)
+                {
+                    const struct agxw_vm_g17_fence *cur =
+                        &St->Fences.entries[St->Fences.head];
+                    const UINT curFence = cur->fence;
+                    if (n.succeeded)
+                    {
+                        if (cur->state != AGXW_VM_G17_FENCE_RETIRED ||
+                            !AgxwHwQueueHasTag(adapter, curFence))
+                            break;
+                        if (curFence != head.fence &&
+                            !agxw_vm_g17_fence_newer(head.fence, curFence))
+                            break;
+                    }
+                    else if (curFence != head.fence)
+                    {
+                        break;
+                    }
+                    (VOID)AgxwHwQueueTagRemove(adapter, curFence, &hwqTags[hwqTagCount]);
+                    hwqTagCount++;
+                    (VOID)agxw_vm_g17_fence_pop(&St->Fences, curFence);
+                    needPop = TRUE;
+                    if (curFence == head.fence)
+                        break;
+                }
+                if (needPop)
+                {
+                    AgxwG17rSyncOutstanding(St);
+                    AgxwG17rSyncHeadNotifyLocked(St);
+                    popped = TRUE;
+                    if (St->Fences.count == 0u)
+                        (VOID)InterlockedExchange(&St->JournalDirty, 1);
+                }
+            }
+            if (needPop)
+                nextHasHead = AgxwG17rNextReportableLocked(St, &nextHead, &popped);
+            ExReleasePushLockExclusive(&adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+
+            if (hwqTagCount != 0u)
+            {
+                if (n.succeeded)
+                {
+                    for (ULONG ti = 0u; ti < hwqTagCount; ti++)
+                    {
+                        AgxwHwQueueCompleteTag(
+                            adapter, &hwqTags[ti],
+                            (ti + 1u == hwqTagCount) ? TRUE : FALSE);
+                    }
+                    AgxwG17rNoteNotify(St, STATUS_SUCCESS, TRUE, TRUE, FALSE);
+                }
+                else
+                {
+                    AGXW_HWQ_COMPLETION_TAG *ft = &hwqTags[0];
+                    if (ft->HwQueue != NULL && ft->HwQueue->Magic == AGXW_HWQUEUE_MAGIC)
+                    {
+                        (VOID)AgxwCompletionNotifyHwQueuePageFault(
+                            adapter, ft->HwQueue->RuntimeHandle,
+                            ft->ProgressFenceId, n.fault_va,
+                            ft->NodeOrdinal, n.context_fault ? TRUE : FALSE);
+                        (VOID)AgxwCompletionQueueDpc(adapter);
+                        (VOID)InterlockedDecrement(&ft->HwQueue->InFlightCount);
+                    }
+                    AgxwG17rNoteNotify(St, STATUS_SUCCESS, TRUE, TRUE, TRUE);
+                }
+                AgxwHwSchedPublishDiag(adapter, FALSE);
+            }
+            haveHead = nextHasHead;
+            if (haveHead)
+                head = nextHead;
+            continue;
+        }
+#endif
         /* The same check again where it is atomic with LastCompletedFence:
          * a legacy terminal may have landed since the snapshot above.
          * Wave 4: when ExTryToAcquireFastMutex loses a transient collision with

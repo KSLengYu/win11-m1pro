@@ -115,6 +115,8 @@ typedef struct TRITON_DEVICE {
      * DxgkDdiPresent / DxgkDdiSetVidPnSourceAddress. NULL until created:
      * present is then unavailable but rendering still works. */
     HANDLE                                           hKMContext;
+    HANDLE                                           hKMHwQueue;
+    BOOL                                             HwSchEnabled;
     PFNDDXGIDDI_PRESENTCB                            pfnPresentCb;
     PFNDDXGIDDI_PRESENT_MULTIPLANE_OVERLAYCB         pfnPresentMpoCb;
 

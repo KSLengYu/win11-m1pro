@@ -1212,6 +1212,79 @@ typedef struct _AGXW_VIDEO_NODE_STATE {
     LONGLONG QpcFrequency;
 } AGXW_VIDEO_NODE_STATE, *PAGXW_VIDEO_NODE_STATE;
 
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+#define AGXW_CONTEXT_HWQUEUE_SUPPORTED_FLAG UINT32_C(0x10)
+#define AGXW_HWQUEUE_MAGIC UINT32_C(0x51574841) /* 'AHWQ' */
+#define AGXW_HWQUEUE_POOL_TAG 'QWHG'
+#define AGXW_HWQUEUE_MAX_PENDING_SIGNALS 128u
+#define AGXW_HWQ_FENCE_TAG_SLOTS 256u
+#define AGXW_HWQ_SYNTHETIC_FENCE_BASE UINT32_C(0x40000000)
+#define AGXW_HWQ_RING_CAPACITY 256u
+#define AGXW_HWQ_RING_INLINE_PRIV 2048u
+#define AGXW_HWQ_RING_MAX_PRIV 65536u
+#define AGXW_HWQ_RING_POOL_TAG 'RWHG'
+#define AGXW_HWQ_PRIV_POOL_TAG 'PWHG'
+
+struct _AGXW_ADAPTER;
+struct _AGXW_CONTEXT;
+
+typedef struct _AGXW_HWQUEUE_PENDING_SIGNAL {
+    UINT64 AfterProgressFenceId;
+    UINT64 SignalValue;
+    PVOID SignalCpuVa;
+    BOOLEAN AttachToNextSubmit;
+    BOOLEAN Active;
+} AGXW_HWQUEUE_PENDING_SIGNAL, *PAGXW_HWQUEUE_PENDING_SIGNAL;
+
+typedef struct _AGXW_HWQUEUE {
+    ULONG Magic;
+    struct _AGXW_ADAPTER *Adapter;
+    struct _AGXW_CONTEXT *Context;
+    HANDLE RuntimeHandle;
+    D3DKMT_HANDLE ProgressFenceHandle;
+    PVOID ReadOnlyProgressFenceCpuVa;
+    PVOID LastWritableFenceCpuVa;
+    UINT64 ProgressFenceGpuVa;
+    UINT64 LastSubmittedFenceId;
+    UINT64 LastSignaledFenceId;
+    volatile LONG InFlightCount;
+    BOOLEAN Destroying;
+    D3DDDI_CREATEHWQUEUEFLAGS Flags;
+    KSPIN_LOCK PendingLock;
+    AGXW_HWQUEUE_PENDING_SIGNAL PendingSignals[AGXW_HWQUEUE_MAX_PENDING_SIGNALS];
+} AGXW_HWQUEUE, *PAGXW_HWQUEUE;
+
+typedef struct _AGXW_HWQ_COMPLETION_TAG {
+    UINT32 FenceId;
+    BOOLEAN Active;
+    PAGXW_HWQUEUE HwQueue;
+    UINT64 ProgressFenceId;
+    PVOID ProgressFenceCpuVa;
+    UINT NodeOrdinal;
+} AGXW_HWQ_COMPLETION_TAG, *PAGXW_HWQ_COMPLETION_TAG;
+
+typedef struct _AGXW_SCHEDULING_LOG_STATE {
+    KSPIN_LOCK Lock;
+    DXGK_SCHEDULING_LOG_BUFFER *BufferCpuVa;
+    UINT64 BufferGpuVa;
+    UINT NumberOfEntries;
+    UINT InterruptEntry;
+} AGXW_SCHEDULING_LOG_STATE, *PAGXW_SCHEDULING_LOG_STATE;
+
+typedef struct _AGXW_HWQ_RING_ITEM {
+    PAGXW_HWQUEUE HwQueue;
+    UINT64 ProgressFenceId;
+    D3DGPU_VIRTUAL_ADDRESS DmaBufferVirtualAddress;
+    UINT DmaBufferSize;
+    UINT DmaBufferPrivateDataSize;
+    DXGK_SUBMITCOMMANDFLAGS Flags;
+    D3DGPU_VIRTUAL_ADDRESS ProgressFenceGpuVa;
+    PVOID ProgressFenceCpuVa;
+    PVOID HeapPriv;
+    UCHAR InlinePriv[AGXW_HWQ_RING_INLINE_PRIV];
+} AGXW_HWQ_RING_ITEM, *PAGXW_HWQ_RING_ITEM;
+#endif
+
 typedef struct _AGXW_ADAPTER {
     /* --- dxgkrnl linkage --- */
     DEVICE_OBJECT *PhysicalDeviceObject;
@@ -4530,6 +4603,46 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DisplayDetectControlCount;
     volatile LONG QueryConnectionChangeCount;
     volatile LONG HdrMetadataCount;
+    /* WDDM 2.7 HAGS state and counters. */
+    BOOLEAN HwSchEnabled;
+    DXGKARG_SETUPPRIORITYBANDS PriorityBands;
+    AGXW_SCHEDULING_LOG_STATE SchedulingLog[AGXW_NODE_COUNT];
+    KSPIN_LOCK HwQueueTagLock;
+    EX_PUSH_LOCK HwQueueSubmitLock;
+    AGXW_HWQ_COMPLETION_TAG HwQueueFenceTags[AGXW_HWQ_FENCE_TAG_SLOTS];
+    volatile LONG HwQueueSyntheticFenceSeq;
+    volatile LONG HwQueueActiveCount;
+    volatile LONG HwQueueCreateCount;
+    volatile LONG HwQueueSubmitCount;
+    volatile LONG HwQueueFenceSignalCount;
+    volatile LONG SignalMonitoredFenceCount;
+    volatile LONG PresentToHwQueueCount;
+    volatile LONG SetupPriorityBandsCount;
+    volatile LONG SetSchedLogCount;
+    volatile LONG SuspendContextCount;
+    volatile LONG ResumeContextCount;
+    volatile LONG NotifyFocusPresentCount;
+    volatile LONG ResetHwEngineCount;
+    volatile LONG ResumeHwEngineCount;
+    volatile LONG HwQueueDispatchIrqlCount;
+    volatile LONG HwQueueRefusedCount;
+    LONGLONG HwQueueDiagLastTick;
+    KSPIN_LOCK HwQueueRingLock;
+    KEVENT HwQueueWorkerWakeEvent;
+    PKTHREAD HwQueueWorkerThread;
+    PAGXW_HWQ_RING_ITEM HwQueueRing;
+    UINT HwQueueRingHead;
+    UINT HwQueueRingTail;
+    UINT HwQueueRingCount;
+    volatile LONG HwQueueWorkerRunning;
+    volatile LONG HwQueueWorkerStop;
+    volatile LONG HwQueuePathACount;
+    volatile LONG HwQueuePathBCount;
+    volatile LONG HwQueueRingFullCount;
+    volatile LONG HwQueueNotifyRetryCount;
+    volatile LONG HwQueueNotifyFailCount;
+    volatile LONG HwQueueFirstDiagFlushed;
+    volatile LONG HwQueueDiagDirty;
 #endif
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
@@ -5273,6 +5386,17 @@ typedef struct _AGXW_CONTEXT {
     struct _AGXW_FENCE_DEPENDENCY_SUBMIT *FenceDependencyHead;
     struct _AGXW_FENCE_DEPENDENCY_SUBMIT *FenceDependencyTail;
     BOOLEAN FenceDependencyActive;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    BOOLEAN HwQueueSupported;
+    BOOLEAN Suspended;
+    volatile LONG HwQueueCount;
+    DXGK_SCHEDULING_PRIORITY_BAND PriorityBand;
+    INT RealtimeBandPriorityLevel;
+    INT InProcessPriority;
+    UINT64 Quantum;
+    UINT64 GracePeriodSamePriority;
+    UINT64 GracePeriodLowerPriority;
+#endif
 } AGXW_CONTEXT, *PAGXW_CONTEXT;
 
 /*
@@ -6804,6 +6928,109 @@ NTSTATUS AgxwCreatePeriodicFrameNotification(
     _Inout_ DXGKARG_CREATEPERIODICFRAMENOTIFICATION *Args);
 NTSTATUS AgxwDestroyPeriodicFrameNotification(
     _In_ CONST DXGKARG_DESTROYPERIODICFRAMENOTIFICATION *Args);
+/* WDDM 2.4 / 2.5 HAGS DDIs. */
+NTSTATUS AgxwSetSchedulingLogBuffer(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_SETSCHEDULINGLOGBUFFER *Args);
+NTSTATUS AgxwSetupPriorityBands(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_SETUPPRIORITYBANDS *Args);
+NTSTATUS AgxwNotifyFocusPresent(_In_ CONST HANDLE hAdapter);
+NTSTATUS AgxwSetContextSchedulingProperties(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_SETCONTEXTSCHEDULINGPROPERTIES *Args);
+NTSTATUS AgxwSuspendContext(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_SUSPENDCONTEXT *Args);
+NTSTATUS AgxwResumeContext(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_RESUMECONTEXT *Args);
+NTSTATUS AgxwResumeHwEngine(
+    _In_ CONST HANDLE hAdapter,
+    _Inout_ DXGKARG_RESUMEHWENGINE *Args);
+NTSTATUS AgxwSignalMonitoredFence(
+    _In_ CONST HANDLE hContext,
+    _Inout_ DXGKARG_SIGNALMONITOREDFENCE *Args);
+NTSTATUS AgxwPresentToHwQueue(
+    _In_ CONST HANDLE hHwQueue,
+    _Inout_ DXGKARG_PRESENT *Args);
+/* HAGS internal helpers (AppleAgxWddmHwSched.c / Submit.c / Completion.c). */
+VOID AgxwHwSchedInitAdapter(_Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwHwSchedStartWorker(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwHwSchedStopWorker(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwHwSchedPublishDiag(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN Force);
+VOID AgxwHwQueueNotifyMonitoredFencePassive(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ UINT NodeOrdinal);
+VOID AgxwHwQueueExecuteItemPassive(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_HWQ_RING_ITEM Item);
+VOID AgxwHwSchedLogContextState(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ UINT NodeOrdinal,
+    _In_ HANDLE hKmdContext,
+    _In_ DXGK_SCHEDULING_LOG_CONTEXT_STATE NewState);
+VOID AgxwHwQueueWriteFenceMonotonic(
+    _Inout_opt_ PVOID FenceCpuVa,
+    _In_ UINT64 FenceId);
+BOOLEAN AgxwHwQueueHasTag(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ UINT32 FenceId);
+BOOLEAN AgxwHwQueueTagInsert(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ UINT32 FenceId,
+    _In_ PAGXW_HWQUEUE HwQueue,
+    _In_ UINT64 ProgressFenceId,
+    _In_opt_ PVOID ProgressFenceCpuVa,
+    _In_ UINT NodeOrdinal);
+BOOLEAN AgxwHwQueueTagRemove(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ UINT32 FenceId,
+    _Out_opt_ AGXW_HWQ_COMPLETION_TAG *OutTag);
+VOID AgxwHwQueueCompleteTag(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const AGXW_HWQ_COMPLETION_TAG *Tag,
+    _In_ BOOLEAN NotifyInterrupt);
+VOID AgxwHwQueueSignalFences(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_HWQUEUE HwQueue,
+    _In_ UINT64 ProgressFenceId,
+    _In_opt_ PVOID ProgressFenceCpuVa,
+    _In_ UINT NodeOrdinal);
+NTSTATUS AgxwSubmitCommandToHwQueueImpl(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_SUBMITCOMMANDTOHWQUEUE *Args);
+NTSTATUS AgxwSubmitCddPresentExecute(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_CONTEXT Context,
+    _In_ UINT FlagsValue,
+    _In_ UINT NodeOrdinal,
+    _In_ UINT EngineOrdinal,
+    _In_ UINT DmaBufferSize,
+    _In_ UINT DmaBufferUmdPrivateDataSize,
+    _In_ UINT DmaBufferPrivateDataSize,
+    _In_opt_ PVOID pDmaBufferPrivateData,
+    _Out_ BOOLEAN *Handled);
+NTSTATUS AgxwCompletionNotifyMonitoredFence(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ UINT NodeOrdinal,
+    _In_ UINT EngineOrdinal);
+NTSTATUS AgxwCompletionNotifySuspendContext(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE RuntimeContextHandle,
+    _In_ UINT64 ContextSuspendFence);
+NTSTATUS AgxwCompletionNotifyHwQueuePageFault(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE RuntimeHwQueueHandle,
+    _In_ UINT64 FaultedFenceId,
+    _In_ UINT64 FaultedVirtualAddress,
+    _In_ UINT NodeOrdinal,
+    _In_ BOOLEAN ContextFault);
+NTSTATUS AgxwCompletionNotifySchedLog(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ UINT NodeOrdinal,
+    _In_ UINT EngineOrdinal);
+VOID AgxwUnifiedNoteShown(_Inout_ PAGXW_ADAPTER Adapter);
 #endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
 
 /* AppleAgxWddmRender.c -- UTM-style classic command-to-DMA translation.

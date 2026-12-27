@@ -220,12 +220,18 @@ static BOOLEAN AgxwSubmitCddContextValid(
            Context->Device->GdiDevice;
 }
 
-static NTSTATUS AgxwSubmitCddPresentPacket(
+static NTSTATUS AgxwSubmitCddPresentCore(
     _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    _In_ PAGXW_CONTEXT context,
+    _In_ UINT FlagsValue,
+    _In_ UINT NodeOrdinal,
+    _In_ UINT EngineOrdinal,
+    _In_ UINT DmaBufferSize,
+    _In_ UINT DmaBufferUmdPrivateDataSize,
+    _In_ UINT DmaBufferPrivateDataSize,
+    _In_opt_ PVOID pDmaBufferPrivateData,
     _Out_ BOOLEAN *Handled)
 {
-    PAGXW_CONTEXT context;
     PAGXW_CDD_DMA_PRIVATE record;
     AGXW_DISPLAY_ALLOCATION_VIEW destination_view;
     BOOLEAN execute_record = FALSE;
@@ -235,62 +241,34 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
     BOOLEAN failure_recorded = FALSE;
     BOOLEAN referenced = FALSE;
     BOOLEAN diagnostic = FALSE;
-    NTSTATUS status;
     NTSTATUS execute_status = STATUS_INVALID_PARAMETER;
 
     if (Handled != NULL)
         *Handled = FALSE;
-    if (Adapter == NULL || Submit == NULL || Handled == NULL ||
-        !Submit->Flags.Present)
+    if (Adapter == NULL || Handled == NULL ||
+        (FlagsValue & AGXW_SUBMIT_FLAG_PRESENT) == 0u)
         return STATUS_INVALID_PARAMETER;
-    context = (PAGXW_CONTEXT)Submit->hContext;
     if (!AgxwSubmitCddContextValid(Adapter, context))
         return STATUS_INVALID_PARAMETER;
     *Handled = TRUE;
 
-    /* A failed Present build leaves the current GDI DMA pool empty. Dxgmms2
-     * still submits that zero-length rollover token before retrying Present
-     * with a fresh buffer. It is scheduler-owned work with no GPU access and
-     * must retire normally; returning INVALID_PARAMETER here is an immediate
-     * VIDEO_SCHEDULER_INTERNAL_ERROR (0x119/arg1=2). */
-    /* CLASSIFY BY THE RECORD, NOT BY THE DMA LENGTH.
-     *
-     * The rollover test used to run FIRST and keyed purely on
-     * DmaBufferSize == 0, before the private record was ever examined -- and
-     * it is the ONLY exit in this function that touches neither the executed
-     * counter nor the failure counter.  A CPU-only CDD present legitimately
-     * carries a zero-length DMA buffer (DXGKARG_SUBMITCOMMANDVIRTUAL has only
-     * DmaBufferVirtualAddress and DmaBufferSize; there are no GPU commands to
-     * describe), so every such present was swallowed in complete silence.
-     *
-     * MEASURED 0.1.596/0.1.597 on a live desktop: CDD_PRESENT entry=8 blt=8
-     * accepted=8 with executed=0 AND failures=0, copy=0/0, and every content
-     * counter still at its RtlZeroMemory value because the samplers live
-     * inside the copy loop that never ran.  LEGACY_SUBMIT entries=0 proved the
-     * packets arrive here on the virtual path rather than the legacy one.  The
-     * user-visible symptom was a desktop that rendered in patches: the blts
-     * that happened to carry a marker-sized buffer executed, the rest -- the
-     * majority -- were dropped.
-     *
-     * A rollover token is DEFINED by carrying no executable record, so test
-     * for that instead.  The State CAS below is already one-shot, so a token
-     * that reuses a stale private buffer cannot re-run a finished blt. */
+    /* Classify by the private record rather than DMA length. */
     if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
-               (Submit->Flags.Value &
+               (FlagsValue &
                 ~(UINT32_C(0x2) | UINT32_C(0x80))) == 0u &&
-               Submit->NodeOrdinal == AGXW_NODE_3D &&
-               Submit->EngineOrdinal == 0u &&
-               (Submit->DmaBufferSize == sizeof(AGXW_CDD_DMA_MARKER) ||
-                Submit->DmaBufferSize == 0u) &&
-               (Submit->DmaBufferUmdPrivateDataSize == 0u ||
-                Submit->DmaBufferUmdPrivateDataSize ==
+               NodeOrdinal == AGXW_NODE_3D &&
+               EngineOrdinal == 0u &&
+               (DmaBufferSize == sizeof(AGXW_CDD_DMA_MARKER) ||
+                DmaBufferSize == 0u) &&
+               (DmaBufferUmdPrivateDataSize == 0u ||
+                DmaBufferUmdPrivateDataSize ==
                     sizeof(AGXW_CDD_DMA_PRIVATE)) &&
-               Submit->DmaBufferPrivateDataSize ==
+               DmaBufferPrivateDataSize ==
                    sizeof(AGXW_CDD_DMA_PRIVATE) &&
-               Submit->pDmaBufferPrivateData != NULL) {
+               pDmaBufferPrivateData != NULL) {
         record_packet = TRUE;
         record = (PAGXW_CDD_DMA_PRIVATE)
-            Submit->pDmaBufferPrivateData;
+            pDmaBufferPrivateData;
         if (AgxwSubmitCddPrivateRecordValid(record)) {
             LONG state = InterlockedCompareExchange(
                 &record->State, 0, 0);
@@ -306,31 +284,19 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                            &record->State, AGXW_CDD_DMA_STATE_FAILED,
                            AGXW_CDD_DMA_STATE_BUILT) ==
                            AGXW_CDD_DMA_STATE_BUILT) {
-                /* Windows uses this bounded copy as a transition after it
-                 * withdraws a direct primary.  The executor now preflights
-                 * the shape, uses a small number of large aperture batches,
-                 * and drops work that exceeds its mapping or time budget;
-                 * admit the packet so Windows can establish the next direct
-                 * presentation chain without reviving the per-row path. */
                 execute_record = TRUE;
             }
         }
-        /* Nothing executable in it: this really is the zero-length rollover
-         * token dxgmms2 emits after a failed Present build.  Retire it exactly
-         * as before -- returning INVALID_PARAMETER here is an immediate
-         * VIDEO_SCHEDULER_INTERNAL_ERROR (0x119/arg1=2). */
         if (!record_terminal && !execute_record && !failure_recorded &&
-            Submit->DmaBufferSize == 0u) {
+            DmaBufferSize == 0u) {
             record_packet = FALSE;
             rollover_packet = TRUE;
         }
     } else if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
-               Submit->Flags.Value == UINT32_C(0x2) &&
-               Submit->NodeOrdinal == AGXW_NODE_3D &&
-               Submit->EngineOrdinal == 0u &&
-               Submit->DmaBufferSize == 0u) {
-        /* Rollover token whose private area is absent or the wrong size, so
-         * the record branch above could not have looked at it. */
+               FlagsValue == UINT32_C(0x2) &&
+               NodeOrdinal == AGXW_NODE_3D &&
+               EngineOrdinal == 0u &&
+               DmaBufferSize == 0u) {
         rollover_packet = TRUE;
     }
 
@@ -626,6 +592,50 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
         (VOID)InterlockedExchange(
             &Adapter->CddPresentLastStatus, (LONG)execute_status);
     }
+    return STATUS_SUCCESS;
+}
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+NTSTATUS AgxwSubmitCddPresentExecute(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_CONTEXT Context,
+    _In_ UINT FlagsValue,
+    _In_ UINT NodeOrdinal,
+    _In_ UINT EngineOrdinal,
+    _In_ UINT DmaBufferSize,
+    _In_ UINT DmaBufferUmdPrivateDataSize,
+    _In_ UINT DmaBufferPrivateDataSize,
+    _In_opt_ PVOID pDmaBufferPrivateData,
+    _Out_ BOOLEAN *Handled)
+{
+    return AgxwSubmitCddPresentCore(
+        Adapter, Context, FlagsValue, NodeOrdinal, EngineOrdinal,
+        DmaBufferSize, DmaBufferUmdPrivateDataSize, DmaBufferPrivateDataSize,
+        pDmaBufferPrivateData, Handled);
+}
+#endif
+
+static NTSTATUS AgxwSubmitCddPresentPacket(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    _Out_ BOOLEAN *Handled)
+{
+    PAGXW_CONTEXT context;
+    NTSTATUS status;
+
+    if (Handled != NULL)
+        *Handled = FALSE;
+    if (Adapter == NULL || Submit == NULL || Handled == NULL ||
+        !Submit->Flags.Present)
+        return STATUS_INVALID_PARAMETER;
+    context = (PAGXW_CONTEXT)Submit->hContext;
+    status = AgxwSubmitCddPresentCore(
+        Adapter, context, Submit->Flags.Value, Submit->NodeOrdinal,
+        Submit->EngineOrdinal, Submit->DmaBufferSize,
+        Submit->DmaBufferUmdPrivateDataSize, Submit->DmaBufferPrivateDataSize,
+        Submit->pDmaBufferPrivateData, Handled);
+    if (!*Handled)
+        return status;
 
     /* The Present allocation references retain the GDI context through this
      * callback. Revalidate its adapter/device ownership under DeviceLock and
@@ -3462,3 +3472,244 @@ NTSTATUS AgxwSubmitCommandVirtual(
     return AgxwSubmitVirtualAnswer(
         adapter, pSubmitCommand, predecessor, status);
 }
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+/* Runs strictly at PASSIVE_LEVEL on AgxwHwQueueWorkerThread. */
+VOID AgxwHwQueueExecuteItemPassive(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_HWQ_RING_ITEM Item)
+{
+    PAGXW_HWQUEUE hwq;
+    PAGXW_CONTEXT context;
+    UINT nodeOrdinal = AGXW_NODE_3D;
+    PVOID privPtr;
+    DXGKARG_SUBMITCOMMANDVIRTUAL virt;
+    BOOLEAN cddHandled = FALSE;
+    UINT32 synthFence = 0u;
+    BOOLEAN tagInserted = FALSE;
+    ULONG admission_epoch = 0u;
+    ULONG slotWait;
+    NTSTATUS status;
+
+    if (Adapter == NULL || Item == NULL || Item->HwQueue == NULL)
+        return;
+    hwq = Item->HwQueue;
+    if (hwq->Magic != AGXW_HWQUEUE_MAGIC || hwq->Adapter != Adapter ||
+        hwq->Context == NULL || hwq->Context->Magic != AGXW_CONTEXT_MAGIC) {
+        return;
+    }
+    context = hwq->Context;
+    nodeOrdinal = context->NodeOrdinal;
+    privPtr = Item->HeapPriv != NULL
+                  ? Item->HeapPriv
+                  : (Item->DmaBufferPrivateDataSize != 0u
+                         ? Item->InlinePriv
+                         : NULL);
+
+    /* Path A: CDD Present, Paging, ContextSwitch, NullRendering, empty DMA,
+     * or user-context Present (no GPU work). Execute CDD if GDI Present, then
+     * signal the progress fence monotonically. */
+    if (Item->Flags.Present && AgxwSubmitCddContextValid(Adapter, context)) {
+        (VOID)AgxwSubmitCddPresentExecute(
+            Adapter, context, Item->Flags.Value, nodeOrdinal, 0u,
+            Item->DmaBufferSize, Item->DmaBufferPrivateDataSize,
+            Item->DmaBufferPrivateDataSize, privPtr, &cddHandled);
+        (VOID)InterlockedIncrement(&Adapter->HwQueuePathACount);
+        AgxwHwQueueSignalFences(
+            Adapter, hwq, Item->ProgressFenceId,
+            Item->ProgressFenceCpuVa, nodeOrdinal);
+        (VOID)InterlockedDecrement(&hwq->InFlightCount);
+        return;
+    }
+    if (Item->Flags.Paging || Item->Flags.ContextSwitch ||
+        Item->Flags.NullRendering || Item->DmaBufferSize == 0u ||
+        (Item->Flags.Present &&
+         agxw_submit_user_present_classify(
+             (uint32_t)Item->Flags.Value, 0,
+             (uint64_t)Item->DmaBufferSize) != AGXW_USER_PRESENT_NOT_OURS) ||
+        hwq->Destroying || !AgxwSubmitDrainGateAcquire(Adapter)) {
+        (VOID)InterlockedIncrement(&Adapter->HwQueuePathACount);
+        AgxwHwQueueSignalFences(
+            Adapter, hwq, Item->ProgressFenceId,
+            Item->ProgressFenceCpuVa, nodeOrdinal);
+        (VOID)InterlockedDecrement(&hwq->InFlightCount);
+        return;
+    }
+
+    /* Path B: Real GPU render/compute submission on Node 0. */
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->HwQueueSubmitLock);
+    synthFence = (UINT32)InterlockedIncrement(&Adapter->HwQueueSyntheticFenceSeq);
+    if (synthFence == 0u || synthFence < AGXW_HWQ_SYNTHETIC_FENCE_BASE) {
+        synthFence = AGXW_HWQ_SYNTHETIC_FENCE_BASE + 1u;
+        (VOID)InterlockedExchange(
+            &Adapter->HwQueueSyntheticFenceSeq, (LONG)synthFence);
+    }
+    for (slotWait = 0u; slotWait < 200u; slotWait++) {
+        if (AgxwHwQueueTagInsert(
+                Adapter, synthFence, hwq, Item->ProgressFenceId,
+                Item->ProgressFenceCpuVa, nodeOrdinal)) {
+            tagInserted = TRUE;
+            break;
+        }
+        LARGE_INTEGER delay;
+        delay.QuadPart = -10000LL; /* 1 ms */
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    if (!tagInserted) {
+        ExReleasePushLockExclusive(&Adapter->HwQueueSubmitLock);
+        KeLeaveCriticalRegion();
+        (VOID)InterlockedIncrement(&Adapter->HwQueueRefusedCount);
+        AgxwSubmitDrainGateRelease(Adapter);
+        AgxwHwQueueSignalFences(
+            Adapter, hwq, Item->ProgressFenceId,
+            Item->ProgressFenceCpuVa, nodeOrdinal);
+        (VOID)InterlockedDecrement(&hwq->InFlightCount);
+        return;
+    }
+
+    (VOID)InterlockedIncrement(&Adapter->HwQueuePathBCount);
+    AgxwHwSchedLogContextState(
+        Adapter, nodeOrdinal, (HANDLE)context,
+        DXGK_SCHEDULING_LOG_CONTEXT_STATE_RUNNING);
+
+    RtlZeroMemory(&virt, sizeof(virt));
+    virt.hContext = (HANDLE)context;
+    virt.DmaBufferVirtualAddress = Item->DmaBufferVirtualAddress;
+    virt.DmaBufferSize = Item->DmaBufferSize;
+    virt.pDmaBufferPrivateData = privPtr;
+    virt.DmaBufferPrivateDataSize = Item->DmaBufferPrivateDataSize;
+    virt.DmaBufferUmdPrivateDataSize = Item->DmaBufferPrivateDataSize;
+    virt.SubmissionFenceId = synthFence;
+    virt.NodeOrdinal = nodeOrdinal;
+    virt.EngineOrdinal = 0u;
+    virt.Flags.Value = 0u;
+
+    if (AgxwSubmitPreemptAdmissionAcquire(Adapter, &admission_epoch)) {
+        status = AgxwSubmitCommandVirtualAdmitted(
+            Adapter, &virt, admission_epoch);
+        AgxwSubmitPreemptAdmissionRelease(Adapter);
+    } else {
+        AgxwSubmitPreemptAdmissionReleaseNoWake(Adapter);
+        status = STATUS_DEVICE_BUSY;
+    }
+
+    if (!NT_SUCCESS(status)) {
+        (VOID)AgxwHwQueueTagRemove(Adapter, synthFence, NULL);
+        ExReleasePushLockExclusive(&Adapter->HwQueueSubmitLock);
+        KeLeaveCriticalRegion();
+        (VOID)InterlockedIncrement(&Adapter->HwQueueRefusedCount);
+        AgxwSubmitDrainGateRelease(Adapter);
+        AgxwHwQueueSignalFences(
+            Adapter, hwq, Item->ProgressFenceId,
+            Item->ProgressFenceCpuVa, nodeOrdinal);
+        (VOID)InterlockedDecrement(&hwq->InFlightCount);
+        return;
+    }
+
+    ExReleasePushLockExclusive(&Adapter->HwQueueSubmitLock);
+    KeLeaveCriticalRegion();
+    AgxwSubmitDrainGateRelease(Adapter);
+    (VOID)InterlockedExchange(&Adapter->HwQueueDiagDirty, 1);
+}
+
+/* Any-IRQL (<= DISPATCH_LEVEL) fast enqueue into HwQueueRing. */
+_Use_decl_annotations_
+NTSTATUS AgxwSubmitCommandToHwQueueImpl(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_SUBMITCOMMANDTOHWQUEUE *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    PAGXW_HWQUEUE hwq;
+    PVOID heapPriv = NULL;
+    UINT copySize = 0u;
+    ULONG retry;
+    BOOLEAN enqueued = FALSE;
+
+    if (adapter == NULL || Args == NULL || Args->hHwQueue == NULL)
+        return STATUS_INVALID_PARAMETER;
+    hwq = (PAGXW_HWQUEUE)Args->hHwQueue;
+    if (hwq->Magic != AGXW_HWQUEUE_MAGIC || hwq->Adapter != adapter ||
+        hwq->Context == NULL || hwq->Context->Magic != AGXW_CONTEXT_MAGIC) {
+        return STATUS_INVALID_HANDLE;
+    }
+    if (Args->HwQueueProgressFenceId > hwq->LastSubmittedFenceId)
+        hwq->LastSubmittedFenceId = Args->HwQueueProgressFenceId;
+    if (Args->HwQueueProgressFenceCpuVa != NULL)
+        hwq->LastWritableFenceCpuVa = Args->HwQueueProgressFenceCpuVa;
+    (VOID)InterlockedIncrement(&adapter->HwQueueSubmitCount);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        (VOID)InterlockedIncrement(&adapter->HwQueueDispatchIrqlCount);
+    (VOID)InterlockedExchange(&adapter->HwQueueDiagDirty, 1);
+
+    if (Args->pDmaBufferPrivateData != NULL &&
+        Args->DmaBufferPrivateDataSize > 0u) {
+        copySize = Args->DmaBufferPrivateDataSize;
+        if (copySize > AGXW_HWQ_RING_MAX_PRIV)
+            copySize = AGXW_HWQ_RING_MAX_PRIV;
+        if (copySize > AGXW_HWQ_RING_INLINE_PRIV) {
+            heapPriv = ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, copySize, AGXW_HWQ_PRIV_POOL_TAG);
+            if (heapPriv != NULL) {
+                RtlCopyMemory(heapPriv, Args->pDmaBufferPrivateData, copySize);
+            } else {
+                copySize = 0u;
+            }
+        }
+    }
+
+    for (retry = 0u; retry < 200u; retry++) {
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&adapter->HwQueueRingLock, &oldIrql);
+        if (adapter->HwQueueRing != NULL &&
+            adapter->HwQueueRingCount < AGXW_HWQ_RING_CAPACITY) {
+            PAGXW_HWQ_RING_ITEM slot =
+                &adapter->HwQueueRing[adapter->HwQueueRingTail];
+            slot->HwQueue = hwq;
+            slot->ProgressFenceId = Args->HwQueueProgressFenceId;
+            slot->DmaBufferVirtualAddress = Args->DmaBufferVirtualAddress;
+            slot->DmaBufferSize = Args->DmaBufferSize;
+            slot->DmaBufferPrivateDataSize = copySize;
+            slot->Flags = Args->Flags;
+            slot->ProgressFenceGpuVa = Args->HwQueueProgressFenceGpuVa;
+            slot->ProgressFenceCpuVa = Args->HwQueueProgressFenceCpuVa;
+            slot->HeapPriv = heapPriv;
+            if (heapPriv == NULL && copySize != 0u) {
+                RtlCopyMemory(slot->InlinePriv, Args->pDmaBufferPrivateData,
+                              copySize);
+            }
+            adapter->HwQueueRingTail =
+                (adapter->HwQueueRingTail + 1u) & (AGXW_HWQ_RING_CAPACITY - 1u);
+            adapter->HwQueueRingCount++;
+            (VOID)InterlockedIncrement(&hwq->InFlightCount);
+            KeReleaseSpinLock(&adapter->HwQueueRingLock, oldIrql);
+            heapPriv = NULL;
+            enqueued = TRUE;
+            KeSetEvent(&adapter->HwQueueWorkerWakeEvent, IO_NO_INCREMENT, FALSE);
+            break;
+        }
+        KeReleaseSpinLock(&adapter->HwQueueRingLock, oldIrql);
+        (VOID)InterlockedIncrement(&adapter->HwQueueRingFullCount);
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+            break;
+        {
+            LARGE_INTEGER delay;
+            delay.QuadPart = -10000LL; /* 1 ms */
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
+    }
+
+    if (heapPriv != NULL)
+        ExFreePoolWithTag(heapPriv, AGXW_HWQ_PRIV_POOL_TAG);
+
+    if (!enqueued) {
+        (VOID)InterlockedIncrement(&adapter->HwQueueRefusedCount);
+        AgxwHwQueueWriteFenceMonotonic(
+            Args->HwQueueProgressFenceCpuVa, Args->HwQueueProgressFenceId);
+        KeSetEvent(&adapter->HwQueueWorkerWakeEvent, IO_NO_INCREMENT, FALSE);
+        (VOID)AgxwCompletionQueueDpc(adapter);
+    }
+    return STATUS_SUCCESS;
+}
+#endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */

@@ -813,6 +813,24 @@ NTSTATUS AgxwCompletionNotifySchedulerEx(
         (!Notification->succeeded &&
          Notification->fault == NTASI_AGX_QUEUE_FAULT_NONE))
         return STATUS_INVALID_PARAMETER;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    if (Adapter->HwSchEnabled &&
+        AgxwHwQueueHasTag(Adapter, Notification->submission_fence_id)) {
+        AGXW_HWQ_COMPLETION_TAG tag;
+        if (AgxwHwQueueTagRemove(
+                Adapter, Notification->submission_fence_id, &tag)) {
+            if (!Notification->succeeded && tag.HwQueue != NULL &&
+                tag.HwQueue->RuntimeHandle != NULL) {
+                (VOID)AgxwCompletionNotifyHwQueuePageFault(
+                    Adapter, tag.HwQueue->RuntimeHandle, tag.ProgressFenceId,
+                    (UINT64)Notification->fault_va, tag.NodeOrdinal,
+                    Notification->context_fault ? TRUE : FALSE);
+            }
+            AgxwHwQueueCompleteTag(Adapter, &tag, TRUE);
+        }
+        return STATUS_SUCCESS;
+    }
+#endif
     RtlZeroMemory(&data, sizeof(data));
     if (Notification->succeeded) {
         data.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
@@ -868,6 +886,93 @@ NTSTATUS AgxwCompletionNotifySchedulerEx(
         return status;
     }
 }
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+_Use_decl_annotations_
+NTSTATUS AgxwCompletionNotifyMonitoredFence(
+    PAGXW_ADAPTER Adapter,
+    UINT NodeOrdinal,
+    UINT EngineOrdinal)
+{
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA data;
+
+    if (Adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&data, sizeof(data));
+    data.InterruptType = DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED;
+    data.MonitoredFenceSignaled.NodeOrdinal = NodeOrdinal;
+    data.MonitoredFenceSignaled.EngineOrdinal = EngineOrdinal;
+    return AgxwCompletionSynchronize(Adapter, &data, NULL);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwCompletionNotifySuspendContext(
+    PAGXW_ADAPTER Adapter,
+    HANDLE RuntimeContextHandle,
+    UINT64 ContextSuspendFence)
+{
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA data;
+
+    if (Adapter == NULL || RuntimeContextHandle == NULL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&data, sizeof(data));
+    data.InterruptType = DXGK_INTERRUPT_SUSPEND_CONTEXT_COMPLETED;
+    /* RuntimeContextHandle is OS VIDSCH_CONTEXT*, NOT our KMD context! */
+    data.SuspendContextCompleted.hContext = RuntimeContextHandle;
+    data.SuspendContextCompleted.ContextSuspendFence = ContextSuspendFence;
+    return AgxwCompletionSynchronize(Adapter, &data, NULL);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwCompletionNotifyHwQueuePageFault(
+    PAGXW_ADAPTER Adapter,
+    HANDLE RuntimeHwQueueHandle,
+    UINT64 FaultedFenceId,
+    UINT64 FaultedVirtualAddress,
+    UINT NodeOrdinal,
+    BOOLEAN ContextFault)
+{
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA data;
+
+    if (Adapter == NULL || RuntimeHwQueueHandle == NULL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&data, sizeof(data));
+    data.InterruptType = DXGK_INTERRUPT_HWQUEUE_PAGE_FAULTED;
+    /* RuntimeHwQueueHandle is OS VIDSCH_HW_QUEUE*, NOT our KMD hwq! */
+    data.HwQueuePageFaulted.FaultedFenceId = FaultedFenceId;
+    data.HwQueuePageFaulted.FaultedVirtualAddress =
+        (D3DGPU_VIRTUAL_ADDRESS)FaultedVirtualAddress;
+    data.HwQueuePageFaulted.FaultedHwQueue = RuntimeHwQueueHandle;
+    data.HwQueuePageFaulted.NodeOrdinal = NodeOrdinal;
+    data.HwQueuePageFaulted.EngineOrdinal = 0u;
+    data.HwQueuePageFaulted.FaultedPipelineStage =
+        DXGK_RENDER_PIPELINE_STAGE_UNKNOWN;
+    data.HwQueuePageFaulted.FaultedBindTableEntry =
+        DXGK_BIND_TABLE_ENTRY_UNKNOWN;
+    if (ContextFault) {
+        data.HwQueuePageFaulted.PageFaultFlags =
+            DXGK_PAGE_FAULT_FENCE_INVALID;
+    }
+    return AgxwCompletionSynchronize(Adapter, &data, NULL);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwCompletionNotifySchedLog(
+    PAGXW_ADAPTER Adapter,
+    UINT NodeOrdinal,
+    UINT EngineOrdinal)
+{
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA data;
+
+    if (Adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&data, sizeof(data));
+    data.InterruptType = DXGK_INTERRUPT_SCHEDULING_LOG_INTERRUPT;
+    data.SchedulingLogInterrupt.NodeOrdinal = NodeOrdinal;
+    data.SchedulingLogInterrupt.EngineOrdinal = EngineOrdinal;
+    return AgxwCompletionSynchronize(Adapter, &data, NULL);
+}
+#endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
 
 static BOOLEAN AgxwCompletionArmDeferredWithDelay(
     PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping, LONGLONG Delay100ns);
@@ -4190,6 +4295,15 @@ static NTSTATUS AgxwLegacyNotificationTry(
     if (Adapter == NULL ||
         (Packed & AGXW_SCHEDULER_NOTIFICATION_VALID) == 0u)
         return STATUS_INVALID_PARAMETER;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    if (Adapter->HwSchEnabled && AgxwHwQueueHasTag(Adapter, fence_id)) {
+        AGXW_HWQ_COMPLETION_TAG tag;
+        if (AgxwHwQueueTagRemove(Adapter, fence_id, &tag)) {
+            AgxwHwQueueCompleteTag(Adapter, &tag, TRUE);
+        }
+        return STATUS_SUCCESS;
+    }
+#endif
     RtlZeroMemory(&data, sizeof(data));
     if ((Packed & AGXW_SCHEDULER_NOTIFICATION_FAULT) == 0u) {
         data.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;

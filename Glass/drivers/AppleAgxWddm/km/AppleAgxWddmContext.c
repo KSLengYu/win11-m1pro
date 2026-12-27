@@ -303,6 +303,13 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
         return STATUS_GRAPHICS_DRIVER_MISMATCH;
     }
     adapter = device->Adapter;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    UINT allowed_hwq = adapter->HwSchEnabled
+                           ? AGXW_CONTEXT_HWQUEUE_SUPPORTED_FLAG
+                           : 0u;
+#else
+    UINT allowed_hwq = 0u;
+#endif
     if (pCreateContext->Flags.SystemContext) {
         /* Dxgkrnl owns two SystemContext shapes: the adapter-global paging
          * context on its system paging device, and the paging context it
@@ -318,7 +325,7 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
          * interlock (Honeykrisp device open) in an unsignaled CPU wait.
          * Admit the exact kernel-owned shape on both device classes. */
         if ((pCreateContext->Flags.Value &
-             ~(0x1u | AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG)) != 0u ||
+             ~(0x1u | AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG | allowed_hwq)) != 0u ||
             pCreateContext->NodeOrdinal >= AGXW_NODE_COUNT ||
             pCreateContext->EngineAffinity != 1u ||
             pCreateContext->pPrivateDriverData != NULL ||
@@ -357,6 +364,12 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
         context->Device = device;
         context->RuntimeHandle = runtime_handle;
         context->SystemContext = TRUE;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+        context->HwQueueSupported =
+            (pCreateContext->Flags.Value & AGXW_CONTEXT_HWQUEUE_SUPPORTED_FLAG) != 0u
+                ? TRUE
+                : FALSE;
+#endif
         context->NodeOrdinal = pCreateContext->NodeOrdinal;
         context->IsVideoNodeContext =
             (pCreateContext->NodeOrdinal != AGXW_NODE_3D) ? TRUE : FALSE;
@@ -450,10 +463,10 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
      * below. */
     if (!device->SystemDevice &&
         ((pCreateContext->Flags.Value &
-          ~AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG) == 0u ||
+          ~(AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG | allowed_hwq)) == 0u ||
          (device->GdiDevice && pCreateContext->Flags.GdiContext &&
           (pCreateContext->Flags.Value &
-           ~AGXW_CONTEXT_GDI_ALLOWED_FLAGS) == 0u)) &&
+           ~(AGXW_CONTEXT_GDI_ALLOWED_FLAGS | allowed_hwq)) == 0u)) &&
         pCreateContext->NodeOrdinal == AGXW_NODE_3D &&
         pCreateContext->EngineAffinity == 1u &&
         pCreateContext->pPrivateDriverData == NULL &&
@@ -492,6 +505,12 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
         context->Device = device;
         context->RuntimeHandle = runtime_handle;
         context->InternalContext = TRUE;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+        context->HwQueueSupported =
+            (pCreateContext->Flags.Value & AGXW_CONTEXT_HWQUEUE_SUPPORTED_FLAG) != 0u
+                ? TRUE
+                : FALSE;
+#endif
         context->GdiContext =
             pCreateContext->Flags.GdiContext ? TRUE : FALSE;
         device->InternalContextCount++;
@@ -553,7 +572,7 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
     }
     if (pCreateContext->NodeOrdinal != AGXW_NODE_3D ||
         pCreateContext->EngineAffinity != 1u ||
-        pCreateContext->Flags.Value !=
+        (pCreateContext->Flags.Value & ~allowed_hwq) !=
             AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG) {
         AgxwTraceCreateContext(adapter, 10u,
                                STATUS_GRAPHICS_DRIVER_MISMATCH,
@@ -621,7 +640,8 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
     description.vm_id = device->VmId;
     description.node_ordinal = pCreateContext->NodeOrdinal;
     description.engine_affinity = pCreateContext->EngineAffinity;
-    description.create_flags = pCreateContext->Flags.Value;
+    /* agxw_context_description_valid requires exact VIRTUAL_ADDRESSING flag. */
+    description.create_flags = pCreateContext->Flags.Value & ~allowed_hwq;
     description.priority = private_data->priority;
     description.private_flags = private_data->flags;
 
@@ -659,6 +679,12 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
         context->RuntimeHandle = runtime_handle;
         context->ContextId = context_id;
         context->Generation = generation;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+        context->HwQueueSupported =
+            (pCreateContext->Flags.Value & AGXW_CONTEXT_HWQUEUE_SUPPORTED_FLAG) != 0u
+                ? TRUE
+                : FALSE;
+#endif
         if ((private_data->flags &
              AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK) != 0u) {
             AgxwFillLightweightContextInfo(&context_info);
@@ -738,6 +764,10 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
      * anchor while the dependency pump still owns a deep-copied submit. */
     if (!AgxwSubmitFenceDependencyContextIdle(adapter, context))
         return STATUS_DEVICE_BUSY;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    if (InterlockedCompareExchange(&context->HwQueueCount, 0, 0) != 0)
+        return STATUS_DEVICE_BUSY;
+#endif
 
     if (context->SystemContext) {
         AgxwContextLock(adapter);

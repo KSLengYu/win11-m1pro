@@ -814,6 +814,13 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
         dc.hContext = p->hKMContext;
         if (p->presentLockInit)
             EnterCriticalSection(&p->kmCtxLock);
+        if (p->hKMHwQueue && p->KTCallbacks.pfnDestroyHwQueueCb) {
+            D3DDDICB_DESTROYHWQUEUE dhq;
+            memset(&dhq, 0, sizeof(dhq));
+            dhq.hHwQueue = p->hKMHwQueue;
+            p->KTCallbacks.pfnDestroyHwQueueCb(p->hRTDevice.handle, &dhq);
+            p->hKMHwQueue = NULL;
+        }
         p->KTCallbacks.pfnDestroyContextCb(p->hRTDevice.handle, &dc);
         p->hKMContext = NULL;
         if (p->presentLockInit)

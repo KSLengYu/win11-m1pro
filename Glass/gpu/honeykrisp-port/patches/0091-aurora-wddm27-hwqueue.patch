@@ -1,0 +1,1145 @@
+diff --git a/src/aurora/lib/agx_d3dkmt.c b/src/aurora/lib/agx_d3dkmt.c
+index 69947c6..8a7c55b 100644
+--- a/src/aurora/lib/agx_d3dkmt.c
++++ b/src/aurora/lib/agx_d3dkmt.c
+@@ -91,6 +91,22 @@ agx_d3dkmt_load(struct agx_d3dkmt_fns *fns)
+    LOAD(QueryClockCalibration, "D3DKMTQueryClockCalibration");
+    LOAD(Escape, "D3DKMTEscape");
+ 
++#define LOAD_OPT(field, name)                                                  \
++   do {                                                                        \
++      FARPROC _p = GetProcAddress(gdi32, name);                                \
++      if (_p != NULL)                                                          \
++         *(FARPROC *)(void *)&fns->field = _p;                                 \
++   } while (0)
++
++   LOAD_OPT(CreateHwQueue, "D3DKMTCreateHwQueue");
++   LOAD_OPT(DestroyHwQueue, "D3DKMTDestroyHwQueue");
++   LOAD_OPT(SubmitCommandToHwQueue, "D3DKMTSubmitCommandToHwQueue");
++   LOAD_OPT(SubmitWaitForSyncObjectsToHwQueue,
++            "D3DKMTSubmitWaitForSyncObjectsToHwQueue");
++   LOAD_OPT(SubmitSignalSyncObjectsToHwQueue,
++            "D3DKMTSubmitSignalSyncObjectsToHwQueue");
++
++#undef LOAD_OPT
+ #undef LOAD
+ 
+    return true;
+diff --git a/src/aurora/lib/agx_d3dkmt.h b/src/aurora/lib/agx_d3dkmt.h
+index 9c777fb..7abb708 100644
+--- a/src/aurora/lib/agx_d3dkmt.h
++++ b/src/aurora/lib/agx_d3dkmt.h
+@@ -116,6 +116,13 @@ struct agx_kmt_closeadapter { /* D3DKMT_CLOSEADAPTER */
+ /* KMTQUERYADAPTERINFOTYPE, d3dkmthk.h. Only the values this port uses. */
+ #define AGX_KMT_QAITYPE_UMDRIVERPRIVATE 0
+ #define AGX_KMT_QAITYPE_ADAPTERTYPE     15
++#define AGX_KMT_QAITYPE_WDDM_2_7_CAPS   70
++
++struct agx_kmt_wddm_2_7_caps { /* D3DKMT_WDDM_2_7_CAPS */
++   uint32_t Value;
++};
++#define AGX_KMT_WDDM27_HWSCH_SUPPORTED (1u << 0)
++#define AGX_KMT_WDDM27_HWSCH_ENABLED   (1u << 1)
+ 
+ struct agx_kmt_queryadapterinfo { /* D3DKMT_QUERYADAPTERINFO */
+    agx_kmt_handle hAdapter;
+@@ -454,6 +461,7 @@ struct agx_kmt_freegpuva { /* D3DKMT_FREEGPUVIRTUALADDRESS */
+ #define AGX_KMT_CREATECONTEXT_NULLRENDERING       (1u << 0)
+ #define AGX_KMT_CREATECONTEXT_DISABLEGPUTIMEOUT   (1u << 2)
+ #define AGX_KMT_CREATECONTEXT_SYNCHRONIZATIONONLY (1u << 3)
++#define AGX_KMT_CREATECONTEXT_HWQUEUE_SUPPORTED   (1u << 4)
+ 
+ struct agx_kmt_createcontextvirtual { /* D3DKMT_CREATECONTEXTVIRTUAL */
+    agx_kmt_handle hDevice;
+@@ -485,6 +493,48 @@ struct agx_kmt_submitcommand { /* D3DKMT_SUBMITCOMMAND */
+    agx_kmt_handle *HistoryBufferArray;
+ };
+ 
++struct agx_kmt_createhwqueue { /* D3DKMT_CREATEHWQUEUE */
++   agx_kmt_handle hHwContext;
++   uint32_t Flags;
++   uint32_t PrivateDriverDataSize;
++   void *pPrivateDriverData;
++   agx_kmt_handle hHwQueue;
++   agx_kmt_handle hHwQueueProgressFence;
++   void *HwQueueProgressFenceCPUVirtualAddress;
++   agx_kmt_gpuva HwQueueProgressFenceGPUVirtualAddress;
++};
++
++struct agx_kmt_destroyhwqueue { /* D3DKMT_DESTROYHWQUEUE */
++   agx_kmt_handle hHwQueue;
++};
++
++struct agx_kmt_submitcommandtohwqueue { /* D3DKMT_SUBMITCOMMANDTOHWQUEUE */
++   agx_kmt_handle hHwQueue;
++   uint64_t HwQueueProgressFenceId;
++   agx_kmt_gpuva CommandBuffer;
++   uint32_t CommandLength;
++   uint32_t PrivateDriverDataSize;
++   void *pPrivateDriverData;
++   uint32_t NumPrimaries;
++   const agx_kmt_handle *WrittenPrimaries;
++};
++
++struct agx_kmt_submitwaittohwqueue { /* D3DKMT_SUBMITWAITFORSYNCOBJECTSTOHWQUEUE */
++   agx_kmt_handle hHwQueue;
++   uint32_t ObjectCount;
++   const agx_kmt_handle *ObjectHandleArray;
++   const uint64_t *FenceValueArray;
++};
++
++struct agx_kmt_submitsignaltohwqueue { /* D3DKMT_SUBMITSIGNALSYNCOBJECTSTOHWQUEUE */
++   uint32_t Flags;
++   uint32_t BroadcastHwQueueCount;
++   const agx_kmt_handle *BroadcastHwQueueArray;
++   uint32_t ObjectCount;
++   const agx_kmt_handle *ObjectHandleArray;
++   const uint64_t *FenceValueArray;
++};
++
+ /* -------------------------------------------------------------------------
+  * Synchronization objects (monitored fences).
+  * ------------------------------------------------------------------------- */
+@@ -670,6 +720,18 @@ struct agx_d3dkmt_fns {
+    agx_kmt_status(AGX_KMT_API *SubmitCommand)(
+       const struct agx_kmt_submitcommand *);
+ 
++   /* Optional WDDM 2.7 HAGS HwQueue thunks (NULL if OS/bridge lacks them). */
++   agx_kmt_status(AGX_KMT_API *CreateHwQueue)(
++      struct agx_kmt_createhwqueue *);
++   agx_kmt_status(AGX_KMT_API *DestroyHwQueue)(
++      const struct agx_kmt_destroyhwqueue *);
++   agx_kmt_status(AGX_KMT_API *SubmitCommandToHwQueue)(
++      const struct agx_kmt_submitcommandtohwqueue *);
++   agx_kmt_status(AGX_KMT_API *SubmitWaitForSyncObjectsToHwQueue)(
++      const struct agx_kmt_submitwaittohwqueue *);
++   agx_kmt_status(AGX_KMT_API *SubmitSignalSyncObjectsToHwQueue)(
++      const struct agx_kmt_submitsignaltohwqueue *);
++
+    agx_kmt_status(AGX_KMT_API *CreateSynchronizationObject2)(
+       struct agx_kmt_createsyncobj2 *);
+    agx_kmt_status(AGX_KMT_API *DestroySynchronizationObject)(
+diff --git a/src/aurora/lib/agx_d3dkmt_bridge.c b/src/aurora/lib/agx_d3dkmt_bridge.c
+index 9ed3b09..612c2f3 100644
+--- a/src/aurora/lib/agx_d3dkmt_bridge.c
++++ b/src/aurora/lib/agx_d3dkmt_bridge.c
+@@ -1409,6 +1409,157 @@ impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
+    return BRIDGE_INVOKE(s, p, cb->pfnWaitForSynchronizationObjectFromGpuCb(dev, &c));
+ }
+ 
++static agx_kmt_status
++impl_create_hwqueue(unsigned s, struct agx_kmt_createhwqueue *a)
++{
++   PROVIDER(s);
++   if (cb->pfnCreateHwQueueCb == NULL)
++      return AGXW_STATUS_NOT_IMPLEMENTED;
++   AcquireSRWLockShared(&g_ctx_lock[s]);
++   agxw_ddi_handle hctx =
++      (agxw_ddi_handle)agxw_bridge_ctx_lookup(p, a->hHwContext);
++   ReleaseSRWLockShared(&g_ctx_lock[s]);
++   if (hctx == NULL)
++      return AGXW_STATUS_INVALID_PARAMETER;
++
++   struct agxw_ddi_createhwqueue c = {
++      .hHwContext = hctx,
++      .Flags = a->Flags,
++      .PrivateDriverDataSize = a->PrivateDriverDataSize,
++      .pPrivateDriverData = a->pPrivateDriverData,
++   };
++   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnCreateHwQueueCb(dev, &c));
++   if (!AGX_KMT_SUCCESS(st))
++      return st;
++
++   AcquireSRWLockExclusive(&g_ctx_lock[s]);
++   uint32_t token = agxw_bridge_hwq_alloc(p, c.hHwQueue);
++   ReleaseSRWLockExclusive(&g_ctx_lock[s]);
++   if (token == 0) {
++      if (cb->pfnDestroyHwQueueCb != NULL) {
++         struct agxw_ddi_destroyhwqueue d = {.hHwQueue = c.hHwQueue};
++         (void)BRIDGE_INVOKE(s, p, cb->pfnDestroyHwQueueCb(dev, &d));
++      }
++      return AGXW_STATUS_INSUFFICIENT_RESOURCES;
++   }
++   a->hHwQueue = token;
++   a->hHwQueueProgressFence = c.hHwQueueProgressFence;
++   a->HwQueueProgressFenceCPUVirtualAddress =
++      c.HwQueueProgressFenceCPUVirtualAddress;
++   a->HwQueueProgressFenceGPUVirtualAddress =
++      c.HwQueueProgressFenceGPUVirtualAddress;
++   return st;
++}
++
++static agx_kmt_status
++impl_destroy_hwqueue(unsigned s, const struct agx_kmt_destroyhwqueue *a)
++{
++   PROVIDER(s);
++   if (cb->pfnDestroyHwQueueCb == NULL)
++      return AGXW_STATUS_NOT_IMPLEMENTED;
++   AcquireSRWLockShared(&g_ctx_lock[s]);
++   agxw_ddi_handle hhwq =
++      (agxw_ddi_handle)agxw_bridge_hwq_lookup(p, a->hHwQueue);
++   ReleaseSRWLockShared(&g_ctx_lock[s]);
++   if (hhwq == NULL)
++      return AGXW_STATUS_INVALID_PARAMETER;
++
++   struct agxw_ddi_destroyhwqueue c = {.hHwQueue = hhwq};
++   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnDestroyHwQueueCb(dev, &c));
++   AcquireSRWLockExclusive(&g_ctx_lock[s]);
++   agxw_bridge_hwq_free(p, a->hHwQueue);
++   ReleaseSRWLockExclusive(&g_ctx_lock[s]);
++   return st;
++}
++
++static agx_kmt_status
++impl_submit_command_to_hwqueue(unsigned s,
++                               const struct agx_kmt_submitcommandtohwqueue *a)
++{
++   PROVIDER(s);
++   if (cb->pfnSubmitCommandToHwQueueCb == NULL)
++      return AGXW_STATUS_NOT_IMPLEMENTED;
++   AcquireSRWLockShared(&g_ctx_lock[s]);
++   agxw_ddi_handle hhwq =
++      (agxw_ddi_handle)agxw_bridge_hwq_lookup(p, a->hHwQueue);
++   ReleaseSRWLockShared(&g_ctx_lock[s]);
++   if (hhwq == NULL)
++      return AGXW_STATUS_INVALID_PARAMETER;
++
++   struct agxw_ddi_submitcommandtohwqueue c = {
++      .hHwQueue = hhwq,
++      .HwQueueProgressFenceId = a->HwQueueProgressFenceId,
++      .Commands = a->CommandBuffer,
++      .CommandLength = a->CommandLength,
++      .Flags = 0,
++      .PrivateDriverDataSize = a->PrivateDriverDataSize,
++      .pPrivateDriverData = a->pPrivateDriverData,
++      .NumPrimaries = a->NumPrimaries,
++      .WrittenPrimaries = a->WrittenPrimaries,
++   };
++   return BRIDGE_INVOKE(s, p, cb->pfnSubmitCommandToHwQueueCb(dev, &c));
++}
++
++static agx_kmt_status
++impl_submit_wait_to_hwqueue(unsigned s,
++                            const struct agx_kmt_submitwaittohwqueue *a)
++{
++   PROVIDER(s);
++   if (cb->pfnSubmitWaitForSyncObjectsToHwQueueCb == NULL)
++      return AGXW_STATUS_NOT_IMPLEMENTED;
++   AcquireSRWLockShared(&g_ctx_lock[s]);
++   agxw_ddi_handle hhwq =
++      (agxw_ddi_handle)agxw_bridge_hwq_lookup(p, a->hHwQueue);
++   ReleaseSRWLockShared(&g_ctx_lock[s]);
++   if (hhwq == NULL)
++      return AGXW_STATUS_INVALID_PARAMETER;
++
++   struct agxw_ddi_submitwaittohwqueue c = {
++      .hHwQueue = hhwq,
++      .ObjectCount = a->ObjectCount,
++      .ObjectHandleArray = a->ObjectHandleArray,
++      .FenceValueArray = a->FenceValueArray,
++   };
++   return BRIDGE_INVOKE(s, p,
++                        cb->pfnSubmitWaitForSyncObjectsToHwQueueCb(dev, &c));
++}
++
++static agx_kmt_status
++impl_submit_signal_to_hwqueue(unsigned s,
++                              const struct agx_kmt_submitsignaltohwqueue *a)
++{
++   PROVIDER(s);
++   if (cb->pfnSubmitSignalSyncObjectsToHwQueueCb == NULL)
++      return AGXW_STATUS_NOT_IMPLEMENTED;
++   if (a->BroadcastHwQueueCount == 0 ||
++       a->BroadcastHwQueueCount > AGX_KMT_MAX_BROADCAST_CONTEXT ||
++       a->BroadcastHwQueueArray == NULL)
++      return AGXW_STATUS_INVALID_PARAMETER;
++
++   agxw_ddi_handle hwqs[AGX_KMT_MAX_BROADCAST_CONTEXT];
++   AcquireSRWLockShared(&g_ctx_lock[s]);
++   for (uint32_t i = 0; i < a->BroadcastHwQueueCount; ++i) {
++      hwqs[i] =
++         (agxw_ddi_handle)agxw_bridge_hwq_lookup(p, a->BroadcastHwQueueArray[i]);
++      if (hwqs[i] == NULL) {
++         ReleaseSRWLockShared(&g_ctx_lock[s]);
++         return AGXW_STATUS_INVALID_PARAMETER;
++      }
++   }
++   ReleaseSRWLockShared(&g_ctx_lock[s]);
++
++   struct agxw_ddi_submitsignaltohwqueue c = {
++      .Flags = a->Flags,
++      .BroadcastHwQueueCount = a->BroadcastHwQueueCount,
++      .BroadcastHwQueueArray = hwqs,
++      .ObjectCount = a->ObjectCount,
++      .ObjectHandleArray = a->ObjectHandleArray,
++      .FenceValueArray = a->FenceValueArray,
++   };
++   return BRIDGE_INVOKE(s, p,
++                        cb->pfnSubmitSignalSyncObjectsToHwQueueCb(dev, &c));
++}
++
+ /* -------------------------------------------------------------------------
+  * Per-slot thunk pool. GEN(N) defines one distinct forwarding function per
+  * device-scope op, each binding the constant slot N; INST(N) installs slot N's
+@@ -1520,6 +1671,31 @@ impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
+       const struct agx_kmt_waitsyncfromgpu *a)                                \
+    {                                                                           \
+       return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_wait_from_gpu((N), a)));                                       \
++   }                                                                           \
++   static agx_kmt_status AGX_KMT_API bt_chq_##N(                              \
++      struct agx_kmt_createhwqueue *a)                                        \
++   {                                                                           \
++      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_create_hwqueue((N), a)));                                      \
++   }                                                                           \
++   static agx_kmt_status AGX_KMT_API bt_dhq_##N(                              \
++      const struct agx_kmt_destroyhwqueue *a)                                 \
++   {                                                                           \
++      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_destroy_hwqueue((N), a)));                                     \
++   }                                                                           \
++   static agx_kmt_status AGX_KMT_API bt_schq_##N(                             \
++      const struct agx_kmt_submitcommandtohwqueue *a)                         \
++   {                                                                           \
++      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_submit_command_to_hwqueue((N), a)));                           \
++   }                                                                           \
++   static agx_kmt_status AGX_KMT_API bt_whq_##N(                              \
++      const struct agx_kmt_submitwaittohwqueue *a)                            \
++   {                                                                           \
++      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_submit_wait_to_hwqueue((N), a)));                              \
++   }                                                                           \
++   static agx_kmt_status AGX_KMT_API bt_shq_##N(                              \
++      const struct agx_kmt_submitsignaltohwqueue *a)                          \
++   {                                                                           \
++      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_submit_signal_to_hwqueue((N), a)));                            \
+    }
+ 
+ #define GEN_ESCAPE(N) \
+@@ -1551,6 +1727,19 @@ impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
+       f->WaitForSynchronizationObjectFromCpu = bt_wcpu_##N;                    \
+       f->SignalSynchronizationObjectFromGpu = bt_sgpu_##N;                     \
+       f->WaitForSynchronizationObjectFromGpu = bt_wgpu_##N;                    \
++      if (has_hwq) {                                                           \
++         f->CreateHwQueue = bt_chq_##N;                                        \
++         f->DestroyHwQueue = bt_dhq_##N;                                       \
++         f->SubmitCommandToHwQueue = bt_schq_##N;                              \
++         f->SubmitWaitForSyncObjectsToHwQueue = bt_whq_##N;                    \
++         f->SubmitSignalSyncObjectsToHwQueue = bt_shq_##N;                     \
++      } else {                                                                 \
++         f->CreateHwQueue = NULL;                                              \
++         f->DestroyHwQueue = NULL;                                             \
++         f->SubmitCommandToHwQueue = NULL;                                     \
++         f->SubmitWaitForSyncObjectsToHwQueue = NULL;                          \
++         f->SubmitSignalSyncObjectsToHwQueue = NULL;                           \
++      }                                                                        \
+       break;
+ 
+ /* Every slot 0..AGXW_BRIDGE_MAX_DEVICES-1. Keep this list's length equal to
+@@ -1595,7 +1784,7 @@ reject_share_objects(uint32_t count, const agx_kmt_handle *handles,
+ }
+ 
+ static void
+-install_slot(struct agx_d3dkmt_fns *f, unsigned slot)
++install_slot(struct agx_d3dkmt_fns *f, unsigned slot, bool has_hwq)
+ {
+    f->CreateDevice = reject_create_device;
+    f->DestroyDevice = reject_destroy_device;
+@@ -1901,7 +2090,13 @@ agx_d3dkmt_bridge_install_common(struct agx_d3dkmt_winsys *ws,
+    memset(&g_diag[slot], 0, sizeof(g_diag[slot]));
+    ReleaseSRWLockExclusive(&g_diag_lock[slot]);
+ 
+-   install_slot(&ws->fns, (unsigned)slot);
++   const bool has_hwq =
++      callbacks->pfnCreateHwQueueCb != NULL &&
++      callbacks->pfnDestroyHwQueueCb != NULL &&
++      callbacks->pfnSubmitCommandToHwQueueCb != NULL &&
++      callbacks->pfnSubmitWaitForSyncObjectsToHwQueueCb != NULL &&
++      callbacks->pfnSubmitSignalSyncObjectsToHwQueueCb != NULL;
++   install_slot(&ws->fns, (unsigned)slot, has_hwq);
+    ws->device = agxw_bridge_sentinel_for_slot((unsigned)slot);
+    ws->device_lease_held = false;
+ 
+diff --git a/src/aurora/lib/agx_d3dkmt_priv.h b/src/aurora/lib/agx_d3dkmt_priv.h
+index d99e7c3..a2714e0 100644
+--- a/src/aurora/lib/agx_d3dkmt_priv.h
++++ b/src/aurora/lib/agx_d3dkmt_priv.h
+@@ -68,6 +68,10 @@ struct agx_d3dkmt_deferred_sig {
+ 
+ struct agx_d3dkmt_ctx {
+    agx_kmt_handle hContext; /* 0 = free slot */
++   agx_kmt_handle hHwQueue;
++   agx_kmt_handle hwq_progress_fence;
++   const volatile uint64_t *hwq_progress_cpu;
++   uint64_t hwq_progress_next;
+ 
+    /* Per-context completion fence. Owned by the winsys and separate from
+     * anything Honeykrisp signals, so staging reuse never depends on the
+@@ -146,6 +150,7 @@ struct agx_d3dkmt_winsys {
+     * its monitored fence alive for the device lifetime. Fence N is the value
+     * the update waits for; successful completion signals N + 1. */
+    agx_kmt_handle va_context;
++   agx_kmt_handle va_hwq;
+    agx_kmt_handle va_fence;
+    const volatile uint64_t *va_fence_cpu;
+    uint64_t va_fence_next;
+@@ -205,6 +210,8 @@ struct agx_d3dkmt_winsys {
+    /* Lazily created SynchronizationOnly context used to implement DRM
+     * syncobj transfer as a GPU-side wait-then-signal. */
+    agx_kmt_handle xfer_ctx;
++   agx_kmt_handle xfer_hwq;
++   bool hw_sch_enabled;
+ 
+    /* The user GPU VA window, reserved at VM_CREATE time. Up to two ranges:
+     * CONTRACT.md SS4.2 puts a 16 KiB kernel/firmware carve-out page in the
+diff --git a/src/aurora/lib/agx_device_d3dkmt.c b/src/aurora/lib/agx_device_d3dkmt.c
+index a552d8f..61f1adc 100644
+--- a/src/aurora/lib/agx_device_d3dkmt.c
++++ b/src/aurora/lib/agx_device_d3dkmt.c
+@@ -872,6 +872,27 @@ d3dkmt_wait_pending_va(struct agx_d3dkmt_winsys *ws)
+  * outstanding paging and VA fences instead, so the submitting thread never
+  * blocks on VidMm; if the kernel refuses the GPU wait, fall back to the CPU
+  * waits. */
++static agx_kmt_handle
++d3dkmt_hwq_for_hcontext(struct agx_d3dkmt_winsys *ws, agx_kmt_handle hContext)
++{
++   if (hContext == 0)
++      return 0;
++   if (hContext == ws->va_context)
++      return ws->va_hwq;
++   if (hContext == ws->xfer_ctx)
++      return ws->xfer_hwq;
++   simple_mtx_lock(&ws->lock);
++   for (uint32_t i = 0; i < ws->ctx_capacity; ++i) {
++      if (ws->ctxs[i].hContext == hContext) {
++         agx_kmt_handle hq = ws->ctxs[i].hHwQueue;
++         simple_mtx_unlock(&ws->lock);
++         return hq;
++      }
++   }
++   simple_mtx_unlock(&ws->lock);
++   return 0;
++}
++
+ static int
+ d3dkmt_sync_residency_for_submit(struct agx_d3dkmt_winsys *ws,
+                                  agx_kmt_handle hContext)
+@@ -898,13 +919,27 @@ d3dkmt_sync_residency_for_submit(struct agx_d3dkmt_winsys *ws,
+    if (n == 0)
+       return 0;
+ 
+-   struct agx_kmt_waitsyncfromgpu wait = {
+-      .hContext = hContext,
+-      .ObjectCount = n,
+-      .ObjectHandleArray = objs,
+-      .MonitoredFenceValueArray = vals,
+-   };
+-   agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
++   agx_kmt_status st;
++   if (ws->hw_sch_enabled) {
++      agx_kmt_handle hq = d3dkmt_hwq_for_hcontext(ws, hContext);
++      if (hq == 0)
++         return agx_d3dkmt_fail(-1073741811 /* STATUS_INVALID_PARAMETER */);
++      struct agx_kmt_submitwaittohwqueue wait = {
++         .hHwQueue = hq,
++         .ObjectCount = n,
++         .ObjectHandleArray = objs,
++         .FenceValueArray = vals,
++      };
++      st = ws->fns.SubmitWaitForSyncObjectsToHwQueue(&wait);
++   } else {
++      struct agx_kmt_waitsyncfromgpu wait = {
++         .hContext = hContext,
++         .ObjectCount = n,
++         .ObjectHandleArray = objs,
++         .MonitoredFenceValueArray = vals,
++      };
++      st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
++   }
+    if (AGX_KMT_SUCCESS(st)) {
+       if (unlikely(agx_perfstats_on)) {
+          for (uint32_t i = 0; i < n; ++i)
+@@ -1963,6 +1998,7 @@ d3dkmt_va_update_init(struct agx_d3dkmt_winsys *ws)
+       .hDevice = ws->device,
+       .NodeOrdinal = ws->policy.node_ordinal,
+       .EngineAffinity = 1,
++      .Flags = ws->hw_sch_enabled ? AGX_KMT_CREATECONTEXT_HWQUEUE_SUPPORTED : 0u,
+       .pPrivateDriverData = &priv,
+       .PrivateDriverDataSize = sizeof(priv),
+    };
+@@ -1973,6 +2009,21 @@ d3dkmt_va_update_init(struct agx_d3dkmt_winsys *ws)
+       return agx_d3dkmt_fail(st);
+    }
+ 
++   if (ws->hw_sch_enabled) {
++      struct agx_kmt_createhwqueue chq = {
++         .hHwContext = create.hContext,
++      };
++      agx_kmt_status hq_st = ws->fns.CreateHwQueue(&chq);
++      if (!AGX_KMT_SUCCESS(hq_st)) {
++         struct agx_kmt_destroycontext dc = {.hContext = create.hContext};
++         ws->fns.DestroyContext(&dc);
++         struct agx_kmt_destroysyncobj d = {.hSyncObject = fence.hSyncObject};
++         ws->fns.DestroySynchronizationObject(&d);
++         return agx_d3dkmt_fail(hq_st);
++      }
++      ws->va_hwq = chq.hHwQueue;
++   }
++
+    ws->va_context = create.hContext;
+    ws->va_fence = fence.hSyncObject;
+    ws->va_fence_cpu =
+@@ -4575,6 +4626,8 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
+    signal_values[n_out] = retire;
+    const uint32_t n_sig = n_out + 1;
+    const agx_kmt_handle hContext = ctx->hContext;
++   const agx_kmt_handle hHwQueue = ctx->hHwQueue;
++   uint64_t hwq_fence_id = ws->hw_sch_enabled ? ++ctx->hwq_progress_next : 0u;
+    d3dkmt_explicit_dirty_commit_locked(ws, NULL, 0, 0);
+    simple_mtx_unlock(&ws->lock);
+ 
+@@ -4688,13 +4741,24 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
+       goto out;
+ 
+    if (n_wait > 0) {
+-      struct agx_kmt_waitsyncfromgpu wait = {
+-         .hContext = hContext,
+-         .ObjectCount = n_wait,
+-         .ObjectHandleArray = waits,
+-         .MonitoredFenceValueArray = wait_values,
+-      };
+-      agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
++      agx_kmt_status st;
++      if (ws->hw_sch_enabled && hHwQueue != 0) {
++         struct agx_kmt_submitwaittohwqueue wait = {
++            .hHwQueue = hHwQueue,
++            .ObjectCount = n_wait,
++            .ObjectHandleArray = waits,
++            .FenceValueArray = wait_values,
++         };
++         st = ws->fns.SubmitWaitForSyncObjectsToHwQueue(&wait);
++      } else {
++         struct agx_kmt_waitsyncfromgpu wait = {
++            .hContext = hContext,
++            .ObjectCount = n_wait,
++            .ObjectHandleArray = waits,
++            .MonitoredFenceValueArray = wait_values,
++         };
++         st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
++      }
+       if (!AGX_KMT_SUCCESS(st)) {
+          d3dkmt_log_flushed("agxw-v6: defer-flush gpu-wait failed status=0x%08x objects=%u ctx=0x%x\n",
+                             (unsigned)st, n_wait, (unsigned)hContext);
+@@ -4704,22 +4768,36 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
+       }
+    }
+ 
+-   struct agx_kmt_submitcommand cmd = {
+-      .Commands = staging->va->addr + staging_offset,
+-      .CommandLength = (uint32_t)sizeof(struct agxw_dma_header) + cmdbuf_size,
+-      .pPrivateDriverData = priv,
+-      .PrivateDriverDataSize = priv_size,
+-      .BroadcastContextCount = 1,
+-      .BroadcastContext = {hContext},
+-   };
+-   agx_kmt_status st = ws->fns.SubmitCommand(&cmd);
++   agx_kmt_status st;
++   uint32_t cmd_len = (uint32_t)sizeof(struct agxw_dma_header) + cmdbuf_size;
++   if (ws->hw_sch_enabled && hHwQueue != 0) {
++      struct agx_kmt_submitcommandtohwqueue cmd = {
++         .hHwQueue = hHwQueue,
++         .HwQueueProgressFenceId = hwq_fence_id,
++         .CommandBuffer = staging->va->addr + staging_offset,
++         .CommandLength = cmd_len,
++         .PrivateDriverDataSize = priv_size,
++         .pPrivateDriverData = priv,
++      };
++      st = ws->fns.SubmitCommandToHwQueue(&cmd);
++   } else {
++      struct agx_kmt_submitcommand cmd = {
++         .Commands = staging->va->addr + staging_offset,
++         .CommandLength = cmd_len,
++         .pPrivateDriverData = priv,
++         .PrivateDriverDataSize = priv_size,
++         .BroadcastContextCount = 1,
++         .BroadcastContext = {hContext},
++      };
++      st = ws->fns.SubmitCommand(&cmd);
++   }
+    AGX_PERF_INC(submits);
+    if (!AGX_KMT_SUCCESS(st)) {
+       const struct agxw_submit_private_v6 *v6p = (const void *)priv;
+       d3dkmt_log_flushed("agxw-v6: defer-flush SubmitCommand failed status=0x%08x ctx=0x%x "
+                          "cmdLen=%u privLen=%u reads=%u writes=%u\n",
+-                         (unsigned)st, (unsigned)hContext, cmd.CommandLength,
+-                         cmd.PrivateDriverDataSize, v6p->read_range_count,
++                         (unsigned)st, (unsigned)hContext, cmd_len,
++                         priv_size, v6p->read_range_count,
+                          dev->primary_write_contract ? v6p->primary_write_range_count : 0u);
+       ret = agx_d3dkmt_fail(st);
+       agx_d3dkmt_mark_device_lost(ws, ctx);
+@@ -4727,13 +4805,24 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
+    }
+    d3dkmt_wb_sync_commit(dev, wb_syncs, wb_sync_count);
+ 
+-   struct agx_kmt_signalsyncfromgpu signal = {
+-      .hContext = hContext,
+-      .ObjectCount = n_sig,
+-      .ObjectHandleArray = signals,
+-      .MonitoredFenceValueArray = signal_values,
+-   };
+-   st = ws->fns.SignalSynchronizationObjectFromGpu(&signal);
++   if (ws->hw_sch_enabled && hHwQueue != 0) {
++      struct agx_kmt_submitsignaltohwqueue signal = {
++         .BroadcastHwQueueCount = 1,
++         .BroadcastHwQueueArray = &hHwQueue,
++         .ObjectCount = n_sig,
++         .ObjectHandleArray = signals,
++         .FenceValueArray = signal_values,
++      };
++      st = ws->fns.SubmitSignalSyncObjectsToHwQueue(&signal);
++   } else {
++      struct agx_kmt_signalsyncfromgpu signal = {
++         .hContext = hContext,
++         .ObjectCount = n_sig,
++         .ObjectHandleArray = signals,
++         .MonitoredFenceValueArray = signal_values,
++      };
++      st = ws->fns.SignalSynchronizationObjectFromGpu(&signal);
++   }
+    if (!AGX_KMT_SUCCESS(st)) {
+       d3dkmt_log_flushed("agxw-v6: defer-flush gpu-signal failed status=0x%08x objects=%u ctx=0x%x\n",
+                          (unsigned)st, n_sig, (unsigned)hContext);
+@@ -5736,13 +5825,24 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+       goto out;
+ 
+    if (n_wait > 0) {
+-      struct agx_kmt_waitsyncfromgpu wait = {
+-         .hContext = ctx->hContext,
+-         .ObjectCount = n_wait,
+-         .ObjectHandleArray = waits,
+-         .MonitoredFenceValueArray = wait_values,
+-      };
+-      agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
++      agx_kmt_status st;
++      if (ws->hw_sch_enabled && ctx->hHwQueue != 0) {
++         struct agx_kmt_submitwaittohwqueue wait = {
++            .hHwQueue = ctx->hHwQueue,
++            .ObjectCount = n_wait,
++            .ObjectHandleArray = waits,
++            .FenceValueArray = wait_values,
++         };
++         st = ws->fns.SubmitWaitForSyncObjectsToHwQueue(&wait);
++      } else {
++         struct agx_kmt_waitsyncfromgpu wait = {
++            .hContext = ctx->hContext,
++            .ObjectCount = n_wait,
++            .ObjectHandleArray = waits,
++            .MonitoredFenceValueArray = wait_values,
++         };
++         st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
++      }
+       if (!AGX_KMT_SUCCESS(st)) {
+          if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_GPU_WAIT))
+             d3dkmt_log_flushed("agxw-v6: refused kind=gpu-wait status=0x%08x objects=%u\n",
+@@ -5753,17 +5853,34 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+       }
+    }
+ 
+-   struct agx_kmt_submitcommand cmd = {
+-      .Commands = staging->va->addr + staging_offset,
+-      .CommandLength =
+-         (uint32_t)sizeof(struct agxw_dma_header) + submit->cmdbuf_size,
+-      .pPrivateDriverData = priv,
+-      .PrivateDriverDataSize = priv_size,
+-      .BroadcastContextCount = 1,
+-      .BroadcastContext = {ctx->hContext},
+-   };
+-
+-   agx_kmt_status st = ws->fns.SubmitCommand(&cmd);
++   agx_kmt_status st;
++   uint32_t direct_cmd_len =
++      (uint32_t)sizeof(struct agxw_dma_header) + submit->cmdbuf_size;
++   if (ws->hw_sch_enabled && ctx->hHwQueue != 0) {
++      uint64_t hwq_fence_id;
++      simple_mtx_lock(&ws->lock);
++      hwq_fence_id = ++ctx->hwq_progress_next;
++      simple_mtx_unlock(&ws->lock);
++      struct agx_kmt_submitcommandtohwqueue cmd = {
++         .hHwQueue = ctx->hHwQueue,
++         .HwQueueProgressFenceId = hwq_fence_id,
++         .CommandBuffer = staging->va->addr + staging_offset,
++         .CommandLength = direct_cmd_len,
++         .PrivateDriverDataSize = priv_size,
++         .pPrivateDriverData = priv,
++      };
++      st = ws->fns.SubmitCommandToHwQueue(&cmd);
++   } else {
++      struct agx_kmt_submitcommand cmd = {
++         .Commands = staging->va->addr + staging_offset,
++         .CommandLength = direct_cmd_len,
++         .pPrivateDriverData = priv,
++         .PrivateDriverDataSize = priv_size,
++         .BroadcastContextCount = 1,
++         .BroadcastContext = {ctx->hContext},
++      };
++      st = ws->fns.SubmitCommand(&cmd);
++   }
+    AGX_PERF_INC(submits);
+    if (ws->v6_log) {
+       const uint32_t n = __atomic_add_fetch(&ws->v6_submits, 1u, __ATOMIC_RELAXED);
+@@ -5795,8 +5912,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+       const struct agxw_submit_private_v6 *v6p = (const void *)priv;
+       d3dkmt_log_flushed("agxw-v6: direct SubmitCommand failed status=0x%08x ctx=0x%x "
+                          "cmdLen=%u privLen=%u reads=%u writes=%u\n",
+-                         (unsigned)st, (unsigned)ctx->hContext, cmd.CommandLength,
+-                         cmd.PrivateDriverDataSize, v6p->read_range_count,
++                         (unsigned)st, (unsigned)ctx->hContext, direct_cmd_len,
++                         priv_size, v6p->read_range_count,
+                          dev->primary_write_contract ? v6p->primary_write_range_count : 0u);
+       ret = agx_d3dkmt_fail(st);
+       agx_d3dkmt_mark_device_lost(ws, ctx);
+@@ -5804,13 +5921,25 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+    }
+    d3dkmt_wb_sync_commit(dev, wb_syncs, wb_sync_count);
+ 
+-   struct agx_kmt_signalsyncfromgpu signal = {
+-      .hContext = ctx->hContext,
+-      .ObjectCount = n_sig,
+-      .ObjectHandleArray = signals,
+-      .MonitoredFenceValueArray = signal_values,
+-   };
+-   st = ws->fns.SignalSynchronizationObjectFromGpu(&signal);
++   if (ws->hw_sch_enabled && ctx->hHwQueue != 0) {
++      agx_kmt_handle hq = ctx->hHwQueue;
++      struct agx_kmt_submitsignaltohwqueue signal = {
++         .BroadcastHwQueueCount = 1,
++         .BroadcastHwQueueArray = &hq,
++         .ObjectCount = n_sig,
++         .ObjectHandleArray = signals,
++         .FenceValueArray = signal_values,
++      };
++      st = ws->fns.SubmitSignalSyncObjectsToHwQueue(&signal);
++   } else {
++      struct agx_kmt_signalsyncfromgpu signal = {
++         .hContext = ctx->hContext,
++         .ObjectCount = n_sig,
++         .ObjectHandleArray = signals,
++         .MonitoredFenceValueArray = signal_values,
++      };
++      st = ws->fns.SignalSynchronizationObjectFromGpu(&signal);
++   }
+    if (!AGX_KMT_SUCCESS(st)) {
+       if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_SIGNAL))
+          d3dkmt_log_flushed("agxw-v6: refused kind=signal status=0x%08x objects=%u\n",
+@@ -6322,6 +6451,7 @@ d3dkmt_proc_boot_holder_get_or_create(
+       .hDevice = h->device,
+       .NodeOrdinal = h->node_ordinal,
+       .EngineAffinity = 1,
++      .Flags = ws->hw_sch_enabled ? AGX_KMT_CREATECONTEXT_HWQUEUE_SUPPORTED : 0u,
+       .pPrivateDriverData = &priv,
+       .PrivateDriverDataSize = sizeof(priv),
+    };
+@@ -6917,6 +7047,7 @@ d3dkmt_queue_create(struct agx_device *dev, struct drm_asahi_queue_create *q)
+       .hDevice = ws->device,
+       .NodeOrdinal = ws->policy.node_ordinal,
+       .EngineAffinity = 1,
++      .Flags = ws->hw_sch_enabled ? AGX_KMT_CREATECONTEXT_HWQUEUE_SUPPORTED : 0u,
+       .pPrivateDriverData = &priv,
+       .PrivateDriverDataSize = sizeof(priv),
+    };
+@@ -6929,6 +7060,26 @@ d3dkmt_queue_create(struct agx_device *dev, struct drm_asahi_queue_create *q)
+       goto out;
+    }
+ 
++   if (ws->hw_sch_enabled) {
++      struct agx_kmt_createhwqueue chq = {
++         .hHwContext = create.hContext,
++      };
++      agx_kmt_status hq_st = ws->fns.CreateHwQueue(&chq);
++      if (!AGX_KMT_SUCCESS(hq_st)) {
++         struct agx_kmt_destroycontext dc = {.hContext = create.hContext};
++         ws->fns.DestroyContext(&dc);
++         struct agx_kmt_destroysyncobj d = {.hSyncObject = fence.hSyncObject};
++         ws->fns.DestroySynchronizationObject(&d);
++         ret = agx_d3dkmt_fail(hq_st);
++         goto out;
++      }
++      ctx->hHwQueue = chq.hHwQueue;
++      ctx->hwq_progress_fence = chq.hHwQueueProgressFence;
++      ctx->hwq_progress_cpu =
++         (const volatile uint64_t *)chq.HwQueueProgressFenceCPUVirtualAddress;
++      ctx->hwq_progress_next = 0;
++   }
++
+    ctx->hContext = create.hContext;
+    ctx->fence = fence.hSyncObject;
+    ctx->fence_shared = fence_shared;
+@@ -7027,6 +7178,10 @@ d3dkmt_queue_destroy(struct agx_device *dev, struct drm_asahi_queue_destroy *q)
+    memset(ctx, 0, sizeof(*ctx));
+    simple_mtx_unlock(&ws->lock);
+ 
++   if (local.hHwQueue != 0 && ws->fns.DestroyHwQueue != NULL) {
++      struct agx_kmt_destroyhwqueue dhq = {.hHwQueue = local.hHwQueue};
++      (void)ws->fns.DestroyHwQueue(&dhq);
++   }
+    struct agx_kmt_destroycontext destroy = {.hContext = local.hContext};
+    agx_kmt_status destroy_status = ws->fns.DestroyContext(&destroy);
+    if (enum_log_enabled())
+@@ -7622,6 +7777,29 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
+    ws->paging_fence_cpu =
+       (const volatile uint64_t *)pq.FenceValueCPUVirtualAddress;
+ 
++   {
++      struct agx_kmt_wddm_2_7_caps w27 = {0};
++      struct agx_kmt_queryadapterinfo wq = {
++         .hAdapter = ws->adapter,
++         .Type = AGX_KMT_QAITYPE_WDDM_2_7_CAPS,
++         .pPrivateDriverData = &w27,
++         .PrivateDriverDataSize = sizeof(w27),
++      };
++      agx_kmt_status wst = ws->fns.QueryAdapterInfo(&wq);
++      ws->hw_sch_enabled =
++         AGX_KMT_SUCCESS(wst) &&
++         (w27.Value & AGX_KMT_WDDM27_HWSCH_ENABLED) != 0u &&
++         ws->fns.CreateHwQueue != NULL &&
++         ws->fns.DestroyHwQueue != NULL &&
++         ws->fns.SubmitCommandToHwQueue != NULL &&
++         ws->fns.SubmitWaitForSyncObjectsToHwQueue != NULL &&
++         ws->fns.SubmitSignalSyncObjectsToHwQueue != NULL;
++      if (enum_log_enabled())
++         d3dkmt_log_flushed(
++            "NTAGX_ENUM hw_sch st=0x%08x raw=0x%x enabled=%u\n",
++            (unsigned)wst, w27.Value, ws->hw_sch_enabled ? 1u : 0u);
++   }
++
+    simple_mtx_init(&ws->lock, mtx_plain);
+    simple_mtx_init(&ws->explicit_dirty_lock, mtx_plain);
+    InitializeSRWLock(&ws->sync_avail_lock);
+@@ -7708,6 +7886,11 @@ agx_d3dkmt_close_device(struct agx_device *dev)
+ 
+    /* Adapter teardown is the forced-retirement boundary for a transfer
+     * context or render context whose completion became unknowable. */
++   if (ws->xfer_hwq != 0 && ws->fns.DestroyHwQueue != NULL) {
++      struct agx_kmt_destroyhwqueue dhq = {.hHwQueue = ws->xfer_hwq};
++      (void)ws->fns.DestroyHwQueue(&dhq);
++      ws->xfer_hwq = 0;
++   }
+    if (ws->xfer_ctx != 0) {
+       struct agx_kmt_destroycontext dc = {.hContext = ws->xfer_ctx};
+       agx_kmt_status status = ws->fns.DestroyContext(&dc);
+@@ -7722,6 +7905,10 @@ agx_d3dkmt_close_device(struct agx_device *dev)
+       if (ws->ctxs[i].hContext == 0)
+          continue;
+ 
++      if (ws->ctxs[i].hHwQueue != 0 && ws->fns.DestroyHwQueue != NULL) {
++         struct agx_kmt_destroyhwqueue dhq = {.hHwQueue = ws->ctxs[i].hHwQueue};
++         (void)ws->fns.DestroyHwQueue(&dhq);
++      }
+       struct agx_kmt_destroycontext dc = {.hContext = ws->ctxs[i].hContext};
+       agx_kmt_status status = ws->fns.DestroyContext(&dc);
+       if (enum_log_enabled())
+@@ -7746,6 +7933,11 @@ agx_d3dkmt_close_device(struct agx_device *dev)
+    ws->wb_track_cap = 0;
+    free(ws->ctxs);
+ 
++   if (ws->va_hwq != 0 && ws->fns.DestroyHwQueue != NULL) {
++      struct agx_kmt_destroyhwqueue dhq = {.hHwQueue = ws->va_hwq};
++      (void)ws->fns.DestroyHwQueue(&dhq);
++      ws->va_hwq = 0;
++   }
+    if (ws->va_context != 0) {
+       struct agx_kmt_destroycontext dc = {.hContext = ws->va_context};
+       ws->fns.DestroyContext(&dc);
+diff --git a/src/aurora/lib/agx_sync_d3dkmt.c b/src/aurora/lib/agx_sync_d3dkmt.c
+index 2ca876f..ebe0f6f 100644
+--- a/src/aurora/lib/agx_sync_d3dkmt.c
++++ b/src/aurora/lib/agx_sync_d3dkmt.c
+@@ -1197,6 +1197,7 @@ xfer_context(struct agx_d3dkmt_winsys *ws)
+       .hDevice = ws->device,
+       .NodeOrdinal = ws->policy.node_ordinal,
+       .EngineAffinity = 1,
++      .Flags = ws->hw_sch_enabled ? AGX_KMT_CREATECONTEXT_HWQUEUE_SUPPORTED : 0u,
+       .pPrivateDriverData = &priv,
+       .PrivateDriverDataSize = sizeof(priv),
+    };
+@@ -1207,6 +1208,20 @@ xfer_context(struct agx_d3dkmt_winsys *ws)
+       return 0;
+    }
+ 
++   if (ws->hw_sch_enabled) {
++      struct agx_kmt_createhwqueue chq = {
++         .hHwContext = create.hContext,
++      };
++      agx_kmt_status hq_st = ws->fns.CreateHwQueue(&chq);
++      if (!AGX_KMT_SUCCESS(hq_st)) {
++         struct agx_kmt_destroycontext dc = {.hContext = create.hContext};
++         ws->fns.DestroyContext(&dc);
++         agx_d3dkmt_fail(hq_st);
++         return 0;
++      }
++      ws->xfer_hwq = chq.hHwQueue;
++   }
++
+    ws->xfer_ctx = create.hContext;
+    return ws->xfer_ctx;
+ }
+@@ -1270,16 +1285,26 @@ d3dkmt_syncobj_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+       return -1;
+    }
+ 
++   agx_kmt_status st;
+    const agx_kmt_handle src_arr[1] = {src_kmt};
+    const uint64_t src_vals[1] = {src_value};
+-   struct agx_kmt_waitsyncfromgpu wait = {
+-      .hContext = ctx,
+-      .ObjectCount = 1,
+-      .ObjectHandleArray = src_arr,
+-      .MonitoredFenceValueArray = src_vals,
+-   };
+-
+-   agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
++   if (ws->hw_sch_enabled && ws->xfer_hwq != 0) {
++      struct agx_kmt_submitwaittohwqueue wait = {
++         .hHwQueue = ws->xfer_hwq,
++         .ObjectCount = 1,
++         .ObjectHandleArray = src_arr,
++         .FenceValueArray = src_vals,
++      };
++      st = ws->fns.SubmitWaitForSyncObjectsToHwQueue(&wait);
++   } else {
++      struct agx_kmt_waitsyncfromgpu wait = {
++         .hContext = ctx,
++         .ObjectCount = 1,
++         .ObjectHandleArray = src_arr,
++         .MonitoredFenceValueArray = src_vals,
++      };
++      st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
++   }
+    if (!AGX_KMT_SUCCESS(st)) {
+       int ret = agx_d3dkmt_fail(st);
+       agx_d3dkmt_mark_device_lost(ws, NULL);
+@@ -1288,14 +1313,25 @@ d3dkmt_syncobj_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+ 
+    const agx_kmt_handle dst_arr[1] = {dst_kmt};
+    const uint64_t dst_vals[1] = {dst_value};
+-   struct agx_kmt_signalsyncfromgpu signal = {
+-      .hContext = ctx,
+-      .ObjectCount = 1,
+-      .ObjectHandleArray = dst_arr,
+-      .MonitoredFenceValueArray = dst_vals,
+-   };
+-
+-   st = ws->fns.SignalSynchronizationObjectFromGpu(&signal);
++   if (ws->hw_sch_enabled && ws->xfer_hwq != 0) {
++      agx_kmt_handle hq = ws->xfer_hwq;
++      struct agx_kmt_submitsignaltohwqueue signal = {
++         .BroadcastHwQueueCount = 1,
++         .BroadcastHwQueueArray = &hq,
++         .ObjectCount = 1,
++         .ObjectHandleArray = dst_arr,
++         .FenceValueArray = dst_vals,
++      };
++      st = ws->fns.SubmitSignalSyncObjectsToHwQueue(&signal);
++   } else {
++      struct agx_kmt_signalsyncfromgpu signal = {
++         .hContext = ctx,
++         .ObjectCount = 1,
++         .ObjectHandleArray = dst_arr,
++         .MonitoredFenceValueArray = dst_vals,
++      };
++      st = ws->fns.SignalSynchronizationObjectFromGpu(&signal);
++   }
+    if (!AGX_KMT_SUCCESS(st)) {
+       int ret = agx_d3dkmt_fail(st);
+       agx_d3dkmt_mark_device_lost(ws, NULL);
+diff --git a/src/aurora/lib/agxw_bridge_core.c b/src/aurora/lib/agxw_bridge_core.c
+index b43267f..1a08cd1 100644
+--- a/src/aurora/lib/agxw_bridge_core.c
++++ b/src/aurora/lib/agxw_bridge_core.c
+@@ -124,6 +124,58 @@ agxw_bridge_ctx_count(const struct agxw_bridge_provider_core *p)
+    return n;
+ }
+ 
++uint32_t
++agxw_bridge_hwq_alloc(struct agxw_bridge_provider_core *p, void *handle)
++{
++   if (p == NULL || handle == NULL)
++      return 0;
++
++   for (unsigned i = 0; i < AGXW_BRIDGE_MAX_CONTEXTS; ++i) {
++      if (!p->hwq[i].in_use) {
++         p->hwq_seq = (p->hwq_seq + 1u) & AGXW_BRIDGE_HWQ_TOKEN_SEQ_MASK;
++         if (p->hwq_seq == 0)
++            p->hwq_seq = 1;
++         uint32_t token =
++            AGXW_BRIDGE_HWQ_TOKEN_MARKER |
++            ((uint32_t)(p->slot & 0xFFu) << AGXW_BRIDGE_HWQ_TOKEN_SLOT_SHIFT) |
++            (p->hwq_seq & AGXW_BRIDGE_HWQ_TOKEN_SEQ_MASK);
++         p->hwq[i].token = token;
++         p->hwq[i].handle = handle;
++         p->hwq[i].in_use = true;
++         return token;
++      }
++   }
++   return 0;
++}
++
++void *
++agxw_bridge_hwq_lookup(const struct agxw_bridge_provider_core *p,
++                       uint32_t token)
++{
++   if (p == NULL || token == 0)
++      return NULL;
++   for (unsigned i = 0; i < AGXW_BRIDGE_MAX_CONTEXTS; ++i)
++      if (p->hwq[i].in_use && p->hwq[i].token == token)
++         return p->hwq[i].handle;
++   return NULL;
++}
++
++bool
++agxw_bridge_hwq_free(struct agxw_bridge_provider_core *p, uint32_t token)
++{
++   if (p == NULL || token == 0)
++      return false;
++   for (unsigned i = 0; i < AGXW_BRIDGE_MAX_CONTEXTS; ++i) {
++      if (p->hwq[i].in_use && p->hwq[i].token == token) {
++         p->hwq[i].in_use = false;
++         p->hwq[i].handle = NULL;
++         p->hwq[i].token = 0;
++         return true;
++      }
++   }
++   return false;
++}
++
+ uint32_t
+ agxw_bridge_resource_alloc(struct agxw_bridge_provider_core *p,
+                            void *hRTResource, uint32_t hKMResource,
+diff --git a/src/aurora/lib/agxw_bridge_core.h b/src/aurora/lib/agxw_bridge_core.h
+index 3accba2..8329194 100644
+--- a/src/aurora/lib/agxw_bridge_core.h
++++ b/src/aurora/lib/agxw_bridge_core.h
+@@ -52,6 +52,10 @@
+ #define AGXW_BRIDGE_CTX_TOKEN_SLOT_SHIFT 20u
+ #define AGXW_BRIDGE_CTX_TOKEN_SEQ_MASK 0x000FFFFFu
+ 
++#define AGXW_BRIDGE_HWQ_TOKEN_MARKER 0xE0000000u
++#define AGXW_BRIDGE_HWQ_TOKEN_SLOT_SHIFT 20u
++#define AGXW_BRIDGE_HWQ_TOKEN_SEQ_MASK 0x000FFFFFu
++
+ /* The callback consumes a pointer-width hRTResource, while the D3DKMT winsys
+  * records a 32-bit hResource.  The callback may legitimately return no
+  * hKMResource, so bridge-owned tokens keep those handle domains distinct. */
+@@ -120,8 +124,10 @@ struct agxw_bridge_provider_core {
+     * the core never dereferences it. */
+    const void *in_flight;
+    uint32_t ctx_seq; /* monotonic token source within this provider */
++   uint32_t hwq_seq;
+    uint32_t resource_seq;
+    struct agxw_bridge_ctx_slot ctx[AGXW_BRIDGE_MAX_CONTEXTS];
++   struct agxw_bridge_ctx_slot hwq[AGXW_BRIDGE_MAX_CONTEXTS];
+    struct agxw_bridge_resource_slot *resources;
+    uint32_t resource_capacity;
+ };
+@@ -172,6 +178,12 @@ bool agxw_bridge_ctx_free(struct agxw_bridge_provider_core *p, uint32_t token);
+ /* Count of live contexts in a provider (diagnostic / test). */
+ unsigned agxw_bridge_ctx_count(const struct agxw_bridge_provider_core *p);
+ 
++uint32_t agxw_bridge_hwq_alloc(struct agxw_bridge_provider_core *p,
++                               void *handle);
++void *agxw_bridge_hwq_lookup(const struct agxw_bridge_provider_core *p,
++                             uint32_t token);
++bool agxw_bridge_hwq_free(struct agxw_bridge_provider_core *p, uint32_t token);
++
+ /* Per-provider resource-token table (caller holds the resource lock). */
+ uint32_t agxw_bridge_resource_alloc(struct agxw_bridge_provider_core *p,
+                                     void *hRTResource,
+diff --git a/src/aurora/lib/agxw_bridge_ddi.h b/src/aurora/lib/agxw_bridge_ddi.h
+index a0f9781..cac6949 100644
+--- a/src/aurora/lib/agxw_bridge_ddi.h
++++ b/src/aurora/lib/agxw_bridge_ddi.h
+@@ -307,8 +307,61 @@ typedef agx_kmt_status(AGXW_DDI_API *pfn_agxw_createcontextvirtual)(
+    agxw_ddi_handle, struct agxw_ddi_createcontextvirtual *);
+ typedef agx_kmt_status(AGXW_DDI_API *pfn_agxw_submitcommand)(
+    agxw_ddi_handle, const struct agxw_ddi_submitcommand *);
++struct agxw_ddi_createhwqueue { /* D3DDDICB_CREATEHWQUEUE */
++   agxw_ddi_handle hHwContext;
++   uint32_t Flags;
++   uint32_t PrivateDriverDataSize;
++   void *pPrivateDriverData;
++   agxw_ddi_handle hHwQueue;
++   agx_kmt_handle hHwQueueProgressFence;
++   void *HwQueueProgressFenceCPUVirtualAddress;
++   agx_kmt_gpuva HwQueueProgressFenceGPUVirtualAddress;
++};
++
++struct agxw_ddi_destroyhwqueue { /* D3DDDICB_DESTROYHWQUEUE */
++   agxw_ddi_handle hHwQueue;
++};
++
++struct agxw_ddi_submitcommandtohwqueue { /* D3DDDICB_SUBMITCOMMANDTOHWQUEUE */
++   agxw_ddi_handle hHwQueue;
++   uint64_t HwQueueProgressFenceId;
++   agx_kmt_gpuva Commands;
++   uint32_t CommandLength;
++   uint32_t Flags;
++   uint32_t PrivateDriverDataSize;
++   void *pPrivateDriverData;
++   uint32_t NumPrimaries;
++   const agx_kmt_handle *WrittenPrimaries;
++};
++
++struct agxw_ddi_submitwaittohwqueue { /* D3DDDICB_SUBMITWAITFORSYNCOBJECTSTOHWQUEUE */
++   agxw_ddi_handle hHwQueue;
++   uint32_t ObjectCount;
++   const agx_kmt_handle *ObjectHandleArray;
++   const uint64_t *FenceValueArray;
++};
++
++struct agxw_ddi_submitsignaltohwqueue { /* D3DDDICB_SUBMITSIGNALSYNCOBJECTSTOHWQUEUE */
++   uint32_t Flags;
++   uint32_t BroadcastHwQueueCount;
++   const agxw_ddi_handle *BroadcastHwQueueArray;
++   uint32_t ObjectCount;
++   const agx_kmt_handle *ObjectHandleArray;
++   const uint64_t *FenceValueArray;
++};
++
+ typedef agx_kmt_status(AGXW_DDI_API *pfn_agxw_deallocate2)(
+    agxw_ddi_handle, struct agxw_ddi_deallocate2 *);
++typedef agx_kmt_status(AGXW_DDI_API *pfn_agxw_createhwqueue)(
++   agxw_ddi_handle, struct agxw_ddi_createhwqueue *);
++typedef agx_kmt_status(AGXW_DDI_API *pfn_agxw_destroyhwqueue)(
++   agxw_ddi_handle, struct agxw_ddi_destroyhwqueue *);
++typedef agx_kmt_status(AGXW_DDI_API *pfn_agxw_submitcommandtohwqueue)(
++   agxw_ddi_handle, const struct agxw_ddi_submitcommandtohwqueue *);
++typedef agx_kmt_status(AGXW_DDI_API *pfn_agxw_submitwaittohwqueue)(
++   agxw_ddi_handle, const struct agxw_ddi_submitwaittohwqueue *);
++typedef agx_kmt_status(AGXW_DDI_API *pfn_agxw_submitsignaltohwqueue)(
++   agxw_ddi_handle, const struct agxw_ddi_submitsignaltohwqueue *);
+ 
+ struct agxw_ddi_devicecallbacks { /* D3DDDI_DEVICECALLBACKS (prefix) */
+    pfn_agxw_allocate pfnAllocateCb;
+@@ -358,8 +411,22 @@ struct agxw_ddi_devicecallbacks { /* D3DDDI_DEVICECALLBACKS (prefix) */
+    pfn_agxw_createcontextvirtual pfnCreateContextVirtualCb;
+    pfn_agxw_submitcommand pfnSubmitCommandCb;
+    pfn_agxw_deallocate2 pfnDeallocate2Cb;
+-   /* Members past pfnDeallocate2Cb exist in the real table but are never read
+-    * by this bridge, so they are intentionally omitted. */
++   /* WDDM 2.0..2.2 slots through pfnSubmitSignalSyncObjectsToHwQueueCb. */
++   void *pfnSignalSynchronizationObjectFromGpu2Cb;
++   void *pfnReclaimAllocations2Cb;
++   void *pfnGetResourcePresentPrivateDriverDataCb;
++   void *pfnUpdateAllocationPropertyCb;
++   void *pfnOfferAllocations2Cb;
++   void *pfnReclaimAllocations3Cb;
++   void *pfnAcquireResourceCb;
++   void *pfnReleaseResourceCb;
++   void *pfnCreateHwContextCb;
++   void *pfnDestroyHwContextCb;
++   pfn_agxw_createhwqueue pfnCreateHwQueueCb;
++   pfn_agxw_destroyhwqueue pfnDestroyHwQueueCb;
++   pfn_agxw_submitcommandtohwqueue pfnSubmitCommandToHwQueueCb;
++   pfn_agxw_submitwaittohwqueue pfnSubmitWaitForSyncObjectsToHwQueueCb;
++   pfn_agxw_submitsignaltohwqueue pfnSubmitSignalSyncObjectsToHwQueueCb;
+ };
+ 
+ #ifdef __cplusplus

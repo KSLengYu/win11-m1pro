@@ -1756,6 +1756,23 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         AgxwUnifiedStartFailedAfterArm(adapter, Unified);
         return STATUS_INVALID_DEVICE_STATE;
     }
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    AgxwHwSchedInitAdapter(adapter);
+    if (adapter->DxgkInterfaceSize >= RTL_SIZEOF_THROUGH_FIELD(
+            DXGKRNL_INTERFACE, DxgkCbIsFeatureEnabled) &&
+        adapter->DxgkInterface.DxgkCbIsFeatureEnabled != NULL &&
+        adapter->DxgkInterface.DeviceHandle != NULL) {
+        DXGKARGCB_ISFEATUREENABLED feat;
+        RtlZeroMemory(&feat, sizeof(feat));
+        feat.DeviceHandle = adapter->DxgkInterface.DeviceHandle;
+        feat.FeatureId = DXGK_FEATURE_HWSCH;
+        if (NT_SUCCESS(adapter->DxgkInterface.DxgkCbIsFeatureEnabled(&feat)) &&
+            feat.Enabled) {
+            adapter->HwSchEnabled = TRUE;
+        }
+    }
+    AgxwHwSchedPublishDiag(adapter, TRUE);
+#endif
 
     if (Unified) {
         adapter->G17PrimaryWriteContract = TRUE;
@@ -1923,6 +1940,11 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     if (!Unified || adapter->J813FirstDrawLift)
         AgxwG17SessionStartPrewarm(adapter);
     AgxwVideoNodesStart(adapter);
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    if (adapter->HwSchEnabled) {
+        (VOID)AgxwHwSchedStartWorker(adapter);
+    }
+#endif
     AgxwPublishHardwareInformation(adapter);
     *NumberOfVideoPresentSources = Unified ? displaySources : 0;
     *NumberOfChildren = Unified ? displayChildren : 0;
@@ -2136,6 +2158,23 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         }
         return STATUS_INVALID_DEVICE_STATE;
     }
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    AgxwHwSchedInitAdapter(adapter);
+    if (adapter->DxgkInterfaceSize >= RTL_SIZEOF_THROUGH_FIELD(
+            DXGKRNL_INTERFACE, DxgkCbIsFeatureEnabled) &&
+        adapter->DxgkInterface.DxgkCbIsFeatureEnabled != NULL &&
+        adapter->DxgkInterface.DeviceHandle != NULL) {
+        DXGKARGCB_ISFEATUREENABLED feat;
+        RtlZeroMemory(&feat, sizeof(feat));
+        feat.DeviceHandle = adapter->DxgkInterface.DeviceHandle;
+        feat.FeatureId = DXGK_FEATURE_HWSCH;
+        if (NT_SUCCESS(adapter->DxgkInterface.DxgkCbIsFeatureEnabled(&feat)) &&
+            feat.Enabled) {
+            adapter->HwSchEnabled = TRUE;
+        }
+    }
+    AgxwHwSchedPublishDiag(adapter, TRUE);
+#endif
 
     if (adapter->StartPolicy.touch_hardware) {
         int result;
@@ -2497,6 +2536,11 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         *NumberOfVideoPresentSources = displaySources;
         *NumberOfChildren = displayChildren;
         AgxwVideoNodesStart(adapter);
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+        if (adapter->HwSchEnabled) {
+            (VOID)AgxwHwSchedStartWorker(adapter);
+        }
+#endif
         AgxwPublishHardwareInformation(adapter);
         adapter->Probe.start_completed = 1;
         agxw_full_start_result_capture(
@@ -3020,6 +3064,9 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
     }
     status = AgxwCloseAndDrainSubmissions(Adapter);
     if (!NT_SUCCESS(status)) goto Done;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    AgxwHwSchedStopWorker(Adapter);
+#endif
     AgxwVideoNodesStop(Adapter);
     if (Adapter->J813UnifiedStopStage == 0u) {
         /* Keep the normal service pump alive while accepted work retires.
@@ -3253,6 +3300,9 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
         AgxwReopenSubmissionsAfterReversibleStopFailure(adapter);
         return status;
     }
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    AgxwHwSchedStopWorker(adapter);
+#endif
     AgxwVideoNodesStop(adapter);
     if (adapter != NULL && adapter->DisplayStarted) {
         status = AppleDisplayLibraryStopDevice(&adapter->Display);
@@ -3954,7 +4004,7 @@ static NTSTATUS AgxwSetVidPnSourceVisibility(
 
 /* M1 (ruling 5): the adapter has shown something; from here a Stop runs the
  * full unified stop. */
-static VOID AgxwUnifiedNoteShown(PAGXW_ADAPTER Adapter)
+VOID AgxwUnifiedNoteShown(PAGXW_ADAPTER Adapter)
 {
     if (Adapter != NULL && !Adapter->J813UnifiedShown) {
         Adapter->J813UnifiedShown = TRUE;
@@ -5694,10 +5744,11 @@ _Use_decl_annotations_
 static NTSTATUS AgxwGetNodeMetadata(const PVOID hAdapter, UINT NodeOrdinal,
                                     DXGKARG_GETNODEMETADATA *pGetNodeMetadata)
 {
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+
     if (pGetNodeMetadata == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    AGXW_UNUSED(hAdapter);
 
     NodeOrdinal &= 0xFFFFu;
     RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
@@ -5707,6 +5758,11 @@ static NTSTATUS AgxwGetNodeMetadata(const PVOID hAdapter, UINT NodeOrdinal,
     switch (NodeOrdinal) {
     case AGXW_NODE_3D:
         pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+        if (adapter != NULL && adapter->HwSchEnabled) {
+            pGetNodeMetadata->Flags.ContextSchedulingSupported = 1u;
+        }
+#endif
         RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"AGX 3D/Compute",
                       sizeof(L"AGX 3D/Compute"));
         return STATUS_SUCCESS;
@@ -6132,6 +6188,9 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
         AgxwReopenSubmissionsAfterReversibleStopFailure(adapter);
         return status;
     }
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    AgxwHwSchedStopWorker(adapter);
+#endif
     AgxwVideoNodesStop(adapter);
     status = AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(
         &adapter->Display, TargetId, DisplayInfo);
@@ -6456,6 +6515,22 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         AgxwSetTargetAdjustedColorimetry;
 #endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_7 || APPLE_DISPLAY_USE_WDDM22_TIMINGS */
 #endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_4)
+    init.DxgkDdiSetSchedulingLogBuffer = AgxwSetSchedulingLogBuffer;
+    init.DxgkDdiSetupPriorityBands = AgxwSetupPriorityBands;
+    init.DxgkDdiNotifyFocusPresent = AgxwNotifyFocusPresent;
+    init.DxgkDdiSetContextSchedulingProperties =
+        AgxwSetContextSchedulingProperties;
+    init.DxgkDdiSuspendContext = AgxwSuspendContext;
+    init.DxgkDdiResumeContext = AgxwResumeContext;
+    init.DxgkDdiResumeHwEngine = AgxwResumeHwEngine;
+#endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_4 */
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_5)
+    init.DxgkDdiSignalMonitoredFence = AgxwSignalMonitoredFence;
+    init.DxgkDdiPresentToHwQueue = AgxwPresentToHwQueue;
+#endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_5 */
 
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7) || \
     ((DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_5) && APPLE_DISPLAY_USE_WDDM22_TIMINGS)

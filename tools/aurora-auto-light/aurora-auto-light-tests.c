@@ -159,6 +159,59 @@ int main(void)
     check(out.screenChanged == 0, "leaves screen untouched when lid closed");
     check(out.kbdChanged == 1 && out.kbdTarget == 0, "turns off kbd when lid closed");
 
+    /* 7. Night / manual override mode */
+    memset(&st, 0, sizeof(st));
+    memset(&in, 0, sizeof(in));
+    in.alsValid = 1;
+    in.lux = 500.0f; /* bright room, would normally push screen high */
+    in.screenValid = 1;
+    in.currentScreenPct = 58;
+    in.kbdValid = 1;
+    in.currentKbd = 120;
+    in.kbdMax = 255u;
+    in.enableScreen = 1;
+    in.enableKbd = 1;
+    in.manualMode = 1;
+    in.manualScreenPct = 0;
+    in.manualKbdLevel = 0;
+    aurora_auto_light_step(&st, &in, &out);
+    check(out.screenChanged == 1 && out.screenTargetPct == 0, "night-on forces screen to 0%");
+    check(out.kbdChanged == 1 && out.kbdTarget == 0, "night-on forces kbd to 0");
+    check(out.biasChanged == 0, "night-on does not pollute manual bias");
+
+    /* Already at 0/0: stays quiet */
+    in.currentScreenPct = 0;
+    in.currentKbd = 0;
+    aurora_auto_light_step(&st, &in, &out);
+    check(out.screenChanged == 0 && out.kbdChanged == 0, "night-on steady at 0/0");
+
+    /* Manual mid values + clamping */
+    in.manualScreenPct = 150;
+    in.manualKbdLevel = 300;
+    aurora_auto_light_step(&st, &in, &out);
+    check(out.screenTargetPct == 100 && out.screenChanged == 1, "manual screen clamps to 100%");
+    check(out.kbdTarget == 255 && out.kbdChanged == 1, "manual kbd clamps to kbdMax");
+
+    /* Manual mode with lid closed still zeros kbd while keeping screen */
+    in.hingeValid = 1;
+    in.hingeCentiDeg = 500u;
+    in.manualScreenPct = 12;
+    in.manualKbdLevel = 80;
+    in.currentScreenPct = 0;
+    in.currentKbd = 80;
+    aurora_auto_light_step(&st, &in, &out);
+    check(out.lidClosed == 1, "manual mode detects lid closed");
+    check(out.screenTargetPct == 12 && out.screenChanged == 1, "manual screen applies with lid closed");
+    check(out.kbdTarget == 0 && out.kbdChanged == 1, "lid closed forces kbd off in manual mode");
+
+    /* Returning to AUTO resumes ALS curve */
+    in.hingeValid = 0;
+    in.manualMode = 0;
+    in.currentScreenPct = 0;
+    in.snap = 1;
+    aurora_auto_light_step(&st, &in, &out);
+    check(out.screenTargetPct > 50 && out.screenChanged == 1, "AUTO mode resumes ALS curve");
+
     printf("aurora-auto-light-tests: %d/%d passed (%d failed)\n", g_Run - g_Fail, g_Run, g_Fail);
     return g_Fail == 0 ? 0 : 1;
 }

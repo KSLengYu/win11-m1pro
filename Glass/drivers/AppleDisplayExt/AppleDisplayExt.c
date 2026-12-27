@@ -5257,8 +5257,23 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.LastError = -201;
             return STATUS_IO_TIMEOUT;
         }
-        /* Settle 300 ms so all core + auxiliary AFK service OPEN handshakes complete */
-        DispExtPumpForMs(Head, 300u);
+        /* Settle up to 300 ms, exiting early after >= 50 ms once core + aux services announce */
+        {
+            ULONGLONG StartMs = DispExtNowMs();
+            ULONGLONG EndMs = StartMs + 300ULL;
+            do {
+                DispExtPumpOnce(Head);
+                DispExtDrainAllRx(Head);
+                if (Head->IbootAnnounced && Head->DpavAnnounced && Head->AvAudioAnnounced &&
+                    (DispExtNowMs() - StartMs) >= 50ULL) {
+                    break;
+                }
+                if (DispExtNowMs() >= EndMs) {
+                    break;
+                }
+                DispExtSleepMs(1u);
+            } while (DispExtNowMs() < EndMs);
+        }
         /* Match Linux iomfb_iboot.c: power off fresh iBoot session right after discovery
          * so the pipe does not scan out a null surface before boot SET_SURFACE. */
         if (Head->IbootAnnounced) {
@@ -6183,7 +6198,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
     ULONGLONG LinkDownSinceMs = 0ULL;
 
     /* Short initial delay so AppleTypeC is up first */
-    DispExtSleepMs(250u);
+    DispExtSleepMs(100u);
 
     KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
     (VOID)DispExtBringupPipeline(Ctx);
@@ -6359,7 +6374,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
             }
             if (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) == 0 &&
                 !NT_SUCCESS(DispExtBringupPipeline(Ctx))) {
-                Ctx->RetryBackoffUntilMs = DispExtNowMs() + 5000ULL;
+                Ctx->RetryBackoffUntilMs = DispExtNowMs() + ((Ctx->ActiveHead == NULL) ? 500ULL : 5000ULL);
             }
         } else if (Ctx->ActiveHead != NULL && Ctx->ActiveHead->State == APPLE_DISPEXT_STATE_ERROR) {
             if (Ctx->ConsecCrashRecoveries < 3u && DispExtNowMs() >= Ctx->CrashRecoverAfterMs) {
@@ -6367,7 +6382,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
                 Ctx->ConsecCrashRecoveries++;
                 Ctx->CrashLog.RecoveryCount++;
                 if (!NT_SUCCESS(DispExtBringupPipeline(Ctx))) {
-                    Ctx->RetryBackoffUntilMs = DispExtNowMs() + 5000ULL;
+                    Ctx->RetryBackoffUntilMs = DispExtNowMs() + ((Ctx->ActiveHead == NULL) ? 500ULL : 5000ULL);
                 } else {
                     Ctx->RetryBackoffUntilMs = 0ULL;
                 }
@@ -6386,7 +6401,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
                 } else if (DispExtNowMs() >= Ctx->RetryBackoffUntilMs) {
                     DispExtSleepMs(5u);
                     if (!NT_SUCCESS(DispExtBringupPipeline(Ctx))) {
-                        Ctx->RetryBackoffUntilMs = DispExtNowMs() + 5000ULL;
+                        Ctx->RetryBackoffUntilMs = DispExtNowMs() + ((Ctx->ActiveHead == NULL) ? 500ULL : 5000ULL);
                     } else {
                         Ctx->RetryBackoffUntilMs = 0ULL;
                     }

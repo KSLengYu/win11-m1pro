@@ -771,7 +771,7 @@ static VOID AgxwExtProcessFlipSlot(
         (VOID)InterlockedExchange64(&Adapter->ExtPipe.LastHwQpc, (LONG64)FlipQpc);
         (VOID)InterlockedIncrement64(&Adapter->ExtPipe.FlipCount);
         if (Period > 0) {
-            AgxwExtArmVsyncTimer(Adapter, Period + 7500);
+            AgxwExtArmVsyncTimer(Adapter, Period);
         }
         AgxwExtDeliverVsync(
             Adapter,

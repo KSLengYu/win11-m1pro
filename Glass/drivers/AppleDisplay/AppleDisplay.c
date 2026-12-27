@@ -4231,7 +4231,7 @@ static VOID AppleDisplayExtAttachWorkRoutine(_In_ PVOID Context)
 ReArm:
     if (AppleDisplayExtGet(Device)->AttachTimer != NULL && !Device->ScanoutQuiescing) {
         LARGE_INTEGER Due;
-        Due.QuadPart = -(2000LL * 10000LL);
+        Due.QuadPart = -(500LL * 10000LL);
         (VOID)ExSetTimer(AppleDisplayExtGet(Device)->AttachTimer, Due.QuadPart, 0, NULL);
     }
     ExReleaseRundownProtection(&AppleDisplayExtGet(Device)->HotplugRundown);
@@ -4326,7 +4326,7 @@ static VOID AppleDisplayExtStartAttach(_Inout_ PAPPLE_DISPLAY_DEVICE Device)
     }
     if (AppleDisplayExtGet(Device)->AttachTimer != NULL) {
         LARGE_INTEGER Due;
-        Due.QuadPart = -(500LL * 10000LL);
+        Due.QuadPart = -(200LL * 10000LL);
         (VOID)ExSetTimer(AppleDisplayExtGet(Device)->AttachTimer, Due.QuadPart, 0, NULL);
     }
 }

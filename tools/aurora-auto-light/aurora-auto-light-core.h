@@ -62,6 +62,10 @@ typedef struct _AURORA_AUTO_LIGHT_INPUT {
     int      snap; /* If non-zero, skip max-step clamp (for one-shot CLI). */
     int      onBattery;
     int      dcOffsetPct;
+
+    int      manualMode;       /* Non-zero bypasses ALS curves (night / fixed manual). */
+    int      manualScreenPct;  /* Clamped to 0..100 when manualMode != 0. */
+    int      manualKbdLevel;   /* Clamped to 0..kbdMax when manualMode != 0. */
 } AURORA_AUTO_LIGHT_INPUT;
 
 typedef struct _AURORA_AUTO_LIGHT_OUTPUT {
@@ -122,6 +126,32 @@ static inline void aurora_auto_light_step(AURORA_AUTO_LIGHT_STATE *st,
     out->biasChanged = 0;
     out->kbdTarget = in->currentKbd;
     out->kbdChanged = 0;
+
+    if (in->manualMode) {
+        if (in->hingeValid && in->hingeCentiDeg < AURORA_AL_LID_CLOSED_CENTIDEG) {
+            out->lidClosed = 1;
+        }
+        if (in->enableScreen && in->screenValid) {
+            int desired = aurora_al_clamp_int(in->manualScreenPct, 0, AURORA_AL_SCREEN_MAX_PCT);
+            out->rawScreenTargetPct = desired;
+            out->screenTargetPct = desired;
+            out->screenChanged = (desired != in->currentScreenPct);
+            st->lastAppliedScreenPct = desired;
+            st->hasAppliedScreen = 1;
+        }
+        if (in->enableKbd && in->kbdValid) {
+            int kbdMax = (in->kbdMax > 0u) ? (int)in->kbdMax : 255;
+            int lvl = out->lidClosed ? 0 : aurora_al_clamp_int(in->manualKbdLevel, 0, kbdMax);
+            st->prevKbdOn = (lvl > 0) ? 1 : 0;
+            out->kbdTarget = lvl;
+            if (!st->hasAppliedKbd || lvl != in->currentKbd) {
+                out->kbdChanged = (lvl != in->currentKbd);
+                st->lastAppliedKbd = lvl;
+                st->hasAppliedKbd = 1;
+            }
+        }
+        return;
+    }
 
     if (in->hingeValid && in->hingeCentiDeg < AURORA_AL_LID_CLOSED_CENTIDEG) {
         out->lidClosed = 1;

@@ -11,6 +11,10 @@
  *   status
  *   once [--dry-run] [--no-screen] [--no-kbd]
  *   run [--interval-ms N] [--no-screen] [--no-kbd]
+ *   night-on
+ *   night-off
+ *   set-screen <0..100>
+ *   set-kbd <0..255>
  *   reset-bias
  *   --service
  *   install-service
@@ -192,10 +196,17 @@ static int WriteKbdBacklight(int level, uint32_t maxLevel)
     return ok ? 1 : 0;
 }
 
-static void LoadConfigFromRegistry(int *manualBiasOut, int *dcOffsetOut)
+typedef struct _AURORA_AL_MANUAL_CFG {
+    int manualMode;
+    int manualScreenPct;
+    int manualKbdLevel;
+} AURORA_AL_MANUAL_CFG;
+
+static void LoadConfigFromRegistry(int *manualBiasOut, int *dcOffsetOut, AURORA_AL_MANUAL_CFG *manualOut)
 {
     int bias = 0;
     int dcOffset = AURORA_AL_DC_OFFSET_DEFAULT;
+    AURORA_AL_MANUAL_CFG manual = { 0, 0, 0 };
     HKEY hKey = NULL;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, REG_CONFIG_PATHW, 0u, KEY_READ, &hKey) == ERROR_SUCCESS) {
         DWORD val = 0u, size = sizeof(val), type = 0u;
@@ -203,12 +214,25 @@ static void LoadConfigFromRegistry(int *manualBiasOut, int *dcOffsetOut)
             type == REG_DWORD && size == sizeof(val)) {
             bias = aurora_al_clamp_int((int)(int32_t)val, AURORA_AL_BIAS_MIN, AURORA_AL_BIAS_MAX);
         }
-        val = 0u;
-        size = sizeof(val);
-        type = 0u;
+        val = 0u; size = sizeof(val); type = 0u;
         if (RegQueryValueExW(hKey, L"DcOffsetPct", NULL, &type, (LPBYTE)&val, &size) == ERROR_SUCCESS &&
             type == REG_DWORD && size == sizeof(val)) {
             dcOffset = aurora_al_clamp_int((int)(int32_t)val, AURORA_AL_DC_OFFSET_MIN, AURORA_AL_DC_OFFSET_MAX);
+        }
+        val = 0u; size = sizeof(val); type = 0u;
+        if (RegQueryValueExW(hKey, L"ManualMode", NULL, &type, (LPBYTE)&val, &size) == ERROR_SUCCESS &&
+            type == REG_DWORD && size == sizeof(val)) {
+            manual.manualMode = (val != 0u) ? 1 : 0;
+        }
+        val = 0u; size = sizeof(val); type = 0u;
+        if (RegQueryValueExW(hKey, L"ManualScreenPct", NULL, &type, (LPBYTE)&val, &size) == ERROR_SUCCESS &&
+            type == REG_DWORD && size == sizeof(val)) {
+            manual.manualScreenPct = aurora_al_clamp_int((int)(int32_t)val, 0, AURORA_AL_SCREEN_MAX_PCT);
+        }
+        val = 0u; size = sizeof(val); type = 0u;
+        if (RegQueryValueExW(hKey, L"ManualKbdLevel", NULL, &type, (LPBYTE)&val, &size) == ERROR_SUCCESS &&
+            type == REG_DWORD && size == sizeof(val)) {
+            manual.manualKbdLevel = aurora_al_clamp_int((int)(int32_t)val, 0, 255);
         }
         RegCloseKey(hKey);
     }
@@ -216,20 +240,26 @@ static void LoadConfigFromRegistry(int *manualBiasOut, int *dcOffsetOut)
         *manualBiasOut = bias;
     if (dcOffsetOut)
         *dcOffsetOut = dcOffset;
+    if (manualOut)
+        *manualOut = manual;
 }
 
-static int SaveManualBiasToRegistry(int manualBias)
+static int SaveRegDword(PCWSTR name, DWORD val)
 {
-    int clamped = aurora_al_clamp_int(manualBias, AURORA_AL_BIAS_MIN, AURORA_AL_BIAS_MAX);
     HKEY hKey = NULL;
     LONG rc = RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_CONFIG_PATHW, 0u, NULL,
                               REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hKey, NULL);
     if (rc != ERROR_SUCCESS)
         return 0;
-    DWORD val = (DWORD)(int32_t)clamped;
-    rc = RegSetValueExW(hKey, L"ManualBias", 0u, REG_DWORD, (const BYTE *)&val, sizeof(val));
+    rc = RegSetValueExW(hKey, name, 0u, REG_DWORD, (const BYTE *)&val, sizeof(val));
     RegCloseKey(hKey);
     return (rc == ERROR_SUCCESS) ? 1 : 0;
+}
+
+static int SaveManualBiasToRegistry(int manualBias)
+{
+    int clamped = aurora_al_clamp_int(manualBias, AURORA_AL_BIAS_MIN, AURORA_AL_BIAS_MAX);
+    return SaveRegDword(L"ManualBias", (DWORD)(int32_t)clamped);
 }
 
 static void ReadPowerStatus(int *onBatteryOut, int *battPctOut)
@@ -289,9 +319,10 @@ static int CmdStatus(void)
     UCHAR policy = 0u;
     int bias = 0;
     int dcOffset = AURORA_AL_DC_OFFSET_DEFAULT;
+    AURORA_AL_MANUAL_CFG manual = { 0, 0, 0 };
     int onBatt = 0;
     int battPct = -1;
-    LoadConfigFromRegistry(&bias, &dcOffset);
+    LoadConfigFromRegistry(&bias, &dcOffset, &manual);
     ReadPowerStatus(&onBatt, &battPct);
     memset(&sens, 0, sizeof(sens));
     GatherInput(&in, &sens, &policy, 1, 1, 0u, 0, dcOffset);
@@ -304,6 +335,12 @@ static int CmdStatus(void)
                                         AURORA_AL_SCREEN_MIN_PCT, AURORA_AL_SCREEN_MAX_PCT);
     }
 
+    if (manual.manualMode) {
+        printf("Mode   : NIGHT/MANUAL (screen=%d%%, kbd=%d/255)\n",
+               manual.manualScreenPct, manual.manualKbdLevel);
+    } else {
+        printf("Mode   : AUTO\n");
+    }
     printf("Power  : %s (battery=%d%%) bias=%+d%% dcOffset=%+d%%\n",
            onBatt ? "DC" : "AC", battPct, bias, dcOffset);
     printf("ALS    : valid=%d model=%s lux=%.2f cct=%.2f K temp=%.2f C cal=0x%x samples=%u\n",
@@ -329,13 +366,17 @@ static int CmdOnce(int dryRun, int enableScreen, int enableKbd)
     UCHAR policy = 0u;
     int bias = 0;
     int dcOffset = AURORA_AL_DC_OFFSET_DEFAULT;
+    AURORA_AL_MANUAL_CFG manual = { 0, 0, 0 };
 
-    LoadConfigFromRegistry(&bias, &dcOffset);
+    LoadConfigFromRegistry(&bias, &dcOffset, &manual);
     memset(&st, 0, sizeof(st));
     st.screenBiasPct = bias;
     memset(&sens, 0, sizeof(sens));
     GatherInput(&in, &sens, &policy, enableScreen, enableKbd, 500u, 1, dcOffset);
-    if (!in.alsValid && !in.hingeValid) {
+    in.manualMode = manual.manualMode;
+    in.manualScreenPct = manual.manualScreenPct;
+    in.manualKbdLevel = manual.manualKbdLevel;
+    if (!in.manualMode && !in.alsValid && !in.hingeValid) {
         fprintf(stderr, "ERR: AppleAopSensors ALS/hinge unavailable\n");
         return 1;
     }
@@ -372,12 +413,71 @@ static int CmdResetBias(void)
     return 0;
 }
 
+static int CmdNightOn(void)
+{
+    int okReg = SaveRegDword(L"ManualMode", 1u) &
+                SaveRegDword(L"ManualScreenPct", 0u) &
+                SaveRegDword(L"ManualKbdLevel", 0u);
+    int okScr = WriteScreenBrightness(0);
+    int curKbd = 0;
+    uint32_t maxKbd = 255u;
+    (void)ReadKbdBacklight(&curKbd, &maxKbd);
+    int okKbd = WriteKbdBacklight(0, maxKbd);
+    printf("night-on: reg=%d screen0=%d kbd0=%d\n", okReg, okScr, okKbd);
+    return (okReg && okScr && okKbd) ? 0 : 1;
+}
+
+static int CmdNightOff(void)
+{
+    if (!SaveRegDword(L"ManualMode", 0u)) {
+        fprintf(stderr, "ERR: failed to clear ManualMode\n");
+        return 1;
+    }
+    return CmdOnce(0, 1, 1);
+}
+
+static int CmdSetScreen(int pct)
+{
+    int clamped = aurora_al_clamp_int(pct, 0, AURORA_AL_SCREEN_MAX_PCT);
+    int curKbd = 0;
+    uint32_t maxKbd = 255u;
+    AURORA_AL_MANUAL_CFG manual = { 0, 0, 0 };
+    LoadConfigFromRegistry(NULL, NULL, &manual);
+    if (!manual.manualMode && ReadKbdBacklight(&curKbd, &maxKbd))
+        (void)SaveRegDword(L"ManualKbdLevel", (DWORD)curKbd);
+    int okReg = SaveRegDword(L"ManualScreenPct", (DWORD)clamped) &
+                SaveRegDword(L"ManualMode", 1u);
+    int okScr = WriteScreenBrightness(clamped);
+    printf("set-screen: pct=%d reg=%d applied=%d\n", clamped, okReg, okScr);
+    return (okReg && okScr) ? 0 : 1;
+}
+
+static int CmdSetKbd(int level)
+{
+    int curScr = 0;
+    UCHAR policy = 0u;
+    uint32_t maxKbd = 255u;
+    int curKbd = 0;
+    AURORA_AL_MANUAL_CFG manual = { 0, 0, 0 };
+    (void)ReadKbdBacklight(&curKbd, &maxKbd);
+    int clamped = aurora_al_clamp_int(level, 0, maxKbd > 0u ? (int)maxKbd : 255);
+    LoadConfigFromRegistry(NULL, NULL, &manual);
+    if (!manual.manualMode && ReadScreenBrightness(&curScr, &policy))
+        (void)SaveRegDword(L"ManualScreenPct", (DWORD)curScr);
+    int okReg = SaveRegDword(L"ManualKbdLevel", (DWORD)clamped) &
+                SaveRegDword(L"ManualMode", 1u);
+    int okKbd = WriteKbdBacklight(clamped, maxKbd);
+    printf("set-kbd: level=%d/%u reg=%d applied=%d\n", clamped, maxKbd, okReg, okKbd);
+    return (okReg && okKbd) ? 0 : 1;
+}
+
 static void RunLoop(uint32_t intervalMs, int enableScreen, int enableKbd, int isService)
 {
     AURORA_AUTO_LIGHT_STATE st;
     int bias = 0;
     int dcOffset = AURORA_AL_DC_OFFSET_DEFAULT;
-    LoadConfigFromRegistry(&bias, &dcOffset);
+    AURORA_AL_MANUAL_CFG manual = { 0, 0, 0 };
+    LoadConfigFromRegistry(&bias, &dcOffset, &manual);
     memset(&st, 0, sizeof(st));
     st.screenBiasPct = bias;
     if (intervalMs < 100u)
@@ -390,7 +490,11 @@ static void RunLoop(uint32_t intervalMs, int enableScreen, int enableKbd, int is
         UCHAR policy = 0u;
         memset(&sens, 0, sizeof(sens));
 
+        LoadConfigFromRegistry(NULL, &dcOffset, &manual);
         GatherInput(&in, &sens, &policy, enableScreen, enableKbd, intervalMs, 0, dcOffset);
+        in.manualMode = manual.manualMode;
+        in.manualScreenPct = manual.manualScreenPct;
+        in.manualKbdLevel = manual.manualKbdLevel;
         aurora_auto_light_step(&st, &in, &out);
         if (out.biasChanged)
             (void)SaveManualBiasToRegistry(st.screenBiasPct);
@@ -562,6 +666,14 @@ int main(int argc, char **argv)
         RunLoop(intervalMs, enScr, enKbd, 0);
         return 0;
     }
+    if (strcmp(argv[1], "night-on") == 0)
+        return CmdNightOn();
+    if (strcmp(argv[1], "night-off") == 0)
+        return CmdNightOff();
+    if (strcmp(argv[1], "set-screen") == 0 && argc >= 3)
+        return CmdSetScreen(atoi(argv[2]));
+    if (strcmp(argv[1], "set-kbd") == 0 && argc >= 3)
+        return CmdSetKbd(atoi(argv[2]));
     if (strcmp(argv[1], "reset-bias") == 0)
         return CmdResetBias();
     if (strcmp(argv[1], "install-service") == 0)
@@ -569,6 +681,6 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "uninstall-service") == 0)
         return CmdUninstallService();
 
-    fprintf(stderr, "Usage: aurora-auto-light.exe status | once [--dry-run] [--no-screen] [--no-kbd] | run [--interval-ms N] | reset-bias | install-service | uninstall-service\n");
+    fprintf(stderr, "Usage: aurora-auto-light.exe status | once [--dry-run] [--no-screen] [--no-kbd] | run [--interval-ms N] | night-on | night-off | set-screen <0..100> | set-kbd <0..255> | reset-bias | install-service | uninstall-service\n");
     return 1;
 }

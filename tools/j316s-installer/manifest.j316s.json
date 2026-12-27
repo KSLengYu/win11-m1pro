@@ -213,7 +213,7 @@
     "--winsleep"
   ],
   "expected_versions": {
-    "AppleAgxWddm": "0.1.960.30",
+    "AppleAgxWddm": "0.1.960.31",
     "AppleAne": "0.2.10.1",
     "AppleIsp": "0.3.22.1",
     "AppleMcaAudio": "0.4.8.0",
@@ -228,7 +228,7 @@
     "AppleMesaBio": "0.2.0.5",
     "AppleNvram": "0.2.0.1",
     "AppleTypeC": "0.4.0.6",
-    "AppleDisplayExt": "0.1.47.0",
+    "AppleDisplayExt": "0.1.48.0",
     "AppleDpAudio": "0.1.3.0"
   },
   "optional_calibration_files": [

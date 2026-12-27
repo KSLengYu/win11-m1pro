@@ -228,7 +228,7 @@
     "AppleMesaBio": "0.2.0.5",
     "AppleNvram": "0.2.0.1",
     "AppleTypeC": "0.4.0.6",
-    "AppleDisplayExt": "0.1.46.0",
+    "AppleDisplayExt": "0.1.47.0",
     "AppleDpAudio": "0.1.3.0"
   },
   "optional_calibration_files": [

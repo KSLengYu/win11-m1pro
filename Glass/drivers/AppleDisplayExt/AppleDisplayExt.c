@@ -3526,7 +3526,7 @@ static int DispExtDcpepPump(void *Opaque)
         if (Head->Ctx != NULL && Head->Ctx->PollTimer != NULL &&
             KeGetCurrentIrql() == PASSIVE_LEVEL) {
             LARGE_INTEGER Due;
-            Due.QuadPart = -2500LL;
+            Due.QuadPart = -1000LL; /* 100 us high-resolution wait */
             KeClearEvent(&Head->Ctx->PollEvent);
             if (!ExSetTimer(Head->Ctx->PollTimer, Due.QuadPart, 0, NULL)) {
                 (VOID)KeWaitForSingleObject(&Head->Ctx->PollEvent, Executive, KernelMode, FALSE, NULL);
@@ -3572,6 +3572,7 @@ static int DispExtDcpepCallback(
             Head->IomfbLastSwapId = Parsed.swap_id;
             if (Head->IomfbPendingSwapId != 0u && Parsed.swap_id == Head->IomfbPendingSwapId) {
                 Head->IomfbSwapDoneSeen = TRUE;
+                Head->IomfbPendingSwapId = 0u;
             }
             return 0;
         }
@@ -3583,6 +3584,7 @@ static int DispExtDcpepCallback(
             Head->IomfbD592Count++;
             if (Head->IomfbPendingSwapId != 0u && AbortId == Head->IomfbPendingSwapId) {
                 Head->IomfbSwapAbortSeen = TRUE;
+                Head->IomfbPendingSwapId = 0u;
             }
             return 0;
         }
@@ -3757,6 +3759,43 @@ static VOID DispExtIomfbBringUp(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_ PDISPEXT_H
     }
 }
 
+static NTSTATUS DispExtIomfbWaitInFlightLocked(
+    _Inout_ PDISPEXT_HEAD Head,
+    _In_ uint64_t DeadlineBudgetUs)
+{
+    uint64_t EndUs;
+    BOOLEAN SavedFastPoll;
+
+    if (Head == NULL || Head->IomfbPendingSwapId == 0u) {
+        return STATUS_SUCCESS;
+    }
+    if (!Head->IomfbOpen || Head->Dcpep.channel_dirty != 0u ||
+        Head->State == APPLE_DISPEXT_STATE_ERROR) {
+        Head->IomfbPendingSwapId = 0u;
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    SavedFastPoll = Head->FastPollMode;
+    Head->FastPollMode = TRUE;
+    EndUs = (uint64_t)DispExtNowUs() + DeadlineBudgetUs;
+    while (Head->IomfbPendingSwapId != 0u &&
+           !Head->IomfbSwapAbortSeen &&
+           Head->State != APPLE_DISPEXT_STATE_ERROR &&
+           (uint64_t)DispExtNowUs() < EndUs) {
+        int PollRc = asi_dcp_dcpep_runtime_poll(&Head->Dcpep);
+        if (PollRc == ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE) {
+            (void)DispExtDcpepPump(Head);
+        } else if (PollRc < 0) {
+            break;
+        }
+    }
+    Head->FastPollMode = SavedFastPoll;
+    if (Head->IomfbPendingSwapId != 0u) {
+        Head->IomfbPendingSwapId = 0u;
+        return STATUS_IO_TIMEOUT;
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS DispExtIomfbDoSwapIova(
     _Inout_ PDISPEXT_CONTEXT Ctx,
     _Inout_ PDISPEXT_HEAD Head,
@@ -3766,6 +3805,7 @@ static NTSTATUS DispExtIomfbDoSwapIova(
     _In_ uint32_t Stride,
     _In_ BOOLEAN HdrActive,
     _In_ BOOLEAN IsProbe,
+    _In_ BOOLEAN WaitForD589,
     _In_ uint64_t DeadlineBudgetUs,
     _Out_opt_ uint32_t *OutSwapId)
 {
@@ -3788,6 +3828,13 @@ static NTSTATUS DispExtIomfbDoSwapIova(
         Head->Dcpep.channel_dirty != 0u || SurfaceIova == 0u ||
         Width == 0u || Height == 0u || Stride < Width * 4u) {
         return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    {
+        NTSTATUS PrevSt = DispExtIomfbWaitInFlightLocked(Head, DeadlineBudgetUs);
+        if (!NT_SUCCESS(PrevSt)) {
+            return PrevSt;
+        }
     }
 
     SavedDeadline = Head->Dcpep.call_deadline_us;
@@ -3876,7 +3923,17 @@ static NTSTATUS DispExtIomfbDoSwapIova(
     }
 
     Head->Dcpep.call_deadline_us = SavedDeadline;
-    while (!Head->IomfbSwapDoneSeen && !Head->IomfbSwapAbortSeen &&
+    if (!WaitForD589) {
+        Head->FastPollMode = SavedFastPoll;
+        Head->IomfbFirstSwapClearDone = TRUE;
+        Head->IomfbConsecSwapFailures = 0u;
+        if (OutSwapId != NULL) {
+            *OutSwapId = SwapId;
+        }
+        Ctx->Status.SwapCount++;
+        return STATUS_SUCCESS;
+    }
+    while (Head->IomfbPendingSwapId != 0u && !Head->IomfbSwapAbortSeen &&
            Head->State != APPLE_DISPEXT_STATE_ERROR &&
            (uint64_t)DispExtNowUs() < EndUs) {
         int PollRc = asi_dcp_dcpep_runtime_poll(&Head->Dcpep);
@@ -3921,7 +3978,7 @@ static NTSTATUS DispExtIomfbDoSwap(
     St = DispExtIomfbDoSwapIova(
         Ctx, Head, Head->FbIova[FbIndex],
         Ctx->Status.ActiveWidth, Ctx->Status.ActiveHeight, Ctx->Status.ActiveStride,
-        Ctx->HdrActive, IsProbe, DeadlineBudgetUs, NULL);
+        Ctx->HdrActive, IsProbe, TRUE, DeadlineBudgetUs, NULL);
     if (!NT_SUCCESS(St)) {
         return St;
     }
@@ -6000,6 +6057,7 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_opt_ PDISPE
 
     /* Close AV audio service cleanly before dropping HPD */
     DispExtAvCloseLocked(Ctx, Head);
+    (VOID)DispExtIomfbWaitInFlightLocked(Head, 250000ULL);
 
     /* Switch DCP off any active native surface onto permanently-mapped Fb[0]
      * BEFORE SET_POWER(false) and BEFORE unmapping native IOVAs so DCP never
@@ -6187,6 +6245,19 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
                             Ctx->Heads[h]->State != APPLE_DISPEXT_STATE_ERROR) {
                             DispExtPumpOnce(Ctx->Heads[h]);
                             DispExtDrainAllRx(Ctx->Heads[h]);
+                            if (Ctx->Heads[h]->IomfbPendingSwapId != 0u &&
+                                Ctx->Heads[h]->DcpepReady &&
+                                Ctx->Heads[h]->Dcpep.call_pending == 0u) {
+                                uint32_t DrainIdx;
+                                for (DrainIdx = 0u;
+                                     DrainIdx < 8u && Ctx->Heads[h]->IomfbPendingSwapId != 0u;
+                                     DrainIdx++) {
+                                    if (asi_dcp_dcpep_runtime_poll(&Ctx->Heads[h]->Dcpep) ==
+                                        ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE) {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                     if (Ctx->DptxTrace.TotalCalls != PrevDptxCalls ||
@@ -6691,6 +6762,7 @@ static NTSTATUS DispExtApplyModeAndColorLocked(
     uint32_t W, H, Stride, y, x;
     uint32_t Black = WantHdr ? 0xC0000000u : 0xFF000000u;
 
+    (VOID)DispExtIomfbWaitInFlightLocked(Head, DISPEXT_NATIVE_SWAP_DEADLINE_US);
     ReqLen = asi_dcp_ib_set_mode_pack(
         Ctx->RawTimingModes[TimingIdx],
         Ctx->RawColorModes[ColorIdx],
@@ -6989,7 +7061,8 @@ static NTSTATUS DispExtNativePresentSurface(
         Status = DispExtIomfbDoSwapIova(
             Ctx, Head, Surf->Iova, Width, Height, Stride,
             HdrActive && (Ctx->HdrActive || Format == APPLE_DISPEXT_FMT_X2R10G10B10),
-            FALSE, DISPEXT_NATIVE_SWAP_DEADLINE_US, &SwapId);
+            FALSE, !Head->IomfbFirstSwapClearDone,
+            DISPEXT_NATIVE_SWAP_DEADLINE_US, &SwapId);
         if (!NT_SUCCESS(Status)) {
             Head->IomfbConsecSwapFailures++;
             if (Head->IomfbConsecSwapFailures >= 3u || Head->Dcpep.channel_dirty != 0u) {
@@ -7049,6 +7122,7 @@ static NTSTATUS DispExtNativeUnmapSurface(
         KeReleaseMutex(&Ctx->Lock, FALSE);
         return STATUS_SUCCESS;
     }
+    (VOID)DispExtIomfbWaitInFlightLocked(Head, DISPEXT_NATIVE_SWAP_DEADLINE_US);
     Surf = &Head->NativeSurfaces[Slot];
     if (Head->ActiveNativeSlot == Slot) {
         BOOLEAN Swapped = FALSE;

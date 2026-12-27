@@ -122,7 +122,7 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertEqual(self.manifest["expected_versions"]["AppleIsp"], "0.3.22.1")
         self.assertEqual(self.manifest["expected_versions"]["AppleAne"], "0.2.10.1")
         self.assertEqual(self.manifest["expected_versions"]["AppleNvram"], "0.2.0.1")
-        self.assertEqual(self.manifest["expected_versions"]["AppleDisplayExt"], "0.1.46.0")
+        self.assertEqual(self.manifest["expected_versions"]["AppleDisplayExt"], "0.1.47.0")
         self.assertNotIn("AppleDisplayExtIdd", self.manifest["expected_versions"])
         self.assertIn("AppleDisplayExtIdd", tiers["optional"])
         self.assertEqual(self.manifest["expected_versions"]["AppleDpAudio"], "0.1.3.0")

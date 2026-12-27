@@ -335,8 +335,10 @@ rows10_14_names(void)
     check(otest_umd_path_ours(good, "C:\\Windows\\system32\\"), 10, "system dir with a trailing '\\'");
     check(otest_umd_path_ours("c:\\windows\\SYSTEM32\\driverstore\\filerepository\\X\\auroraD3D11triton.DLL",
                               sys), 10, "case folded");
-    check(!otest_umd_path_ours("C:\\Windows\\System32\\DriverStore\\FileRepository\\x\\AuroraD3D11.dll", sys),
-          10, "the older Aurora DLL");
+    check(otest_umd_path_ours("C:\\Windows\\System32\\DriverStore\\FileRepository\\x\\AuroraD3D11.dll", sys),
+          10, "the native Aurora DLL");
+    check(!otest_umd_path_ours("C:\\Windows\\System32\\DriverStore\\FileRepository\\x\\AuroraD3D11Legacy.dll", sys),
+          10, "an unknown Aurora DLL");
     check(!otest_umd_path_ours("C:\\Windows\\System32\\DriverStore\\FileRepository\\x\\AuroraD3D11Triton.dll.bak",
                                sys), 10, "look-alike suffix");
     check(!otest_umd_path_ours("C:\\Windows\\System32\\DriverStore\\FileRepository\\x\\xAuroraD3D11Triton.dll",

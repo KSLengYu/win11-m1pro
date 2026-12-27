@@ -978,17 +978,6 @@ MesaJ804ReadDrdy(
     return (READ_REGISTER_ULONG(reg) & APPLE_GPIO_DATA_BIT) != 0U;
 }
 
-static VOID
-MesaJ804PowerCycleSensor(
-    _In_ PMESA_J804_BACKEND B
-    )
-{
-    MesaJ804SetSensorPower(B, FALSE);
-    MesaJ804SleepMs(MESA_J804_SENSOR_OFF_MS);
-    MesaJ804SetSensorPower(B, TRUE);
-    MesaJ804SleepMs(MESA_J804_SENSOR_ON_MS);
-}
-
 static inline ULONG MesaJ804SpiRead(PMESA_J804_BACKEND B, ULONG Off)
 {
     return READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)B->SpiWin.Va + Off));
@@ -997,6 +986,35 @@ static inline ULONG MesaJ804SpiRead(PMESA_J804_BACKEND B, ULONG Off)
 static inline VOID MesaJ804SpiWrite(PMESA_J804_BACKEND B, ULONG Off, ULONG Val)
 {
     WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)B->SpiWin.Va + Off), Val);
+}
+
+static VOID
+MesaJ804PowerCycleSensor(
+    _In_ PMESA_J804_BACKEND B
+    )
+{
+    ULONG offMs = MESA_J804_SENSOR_OFF_MS;
+    ULONG onMs = MESA_J804_SENSOR_ON_MS;
+
+    if (B->DiagBringupTries == 2U) {
+        offMs = 50U;
+        onMs = 20U;
+    } else if (B->DiagBringupTries >= 3U) {
+        offMs = 100U;
+        onMs = 25U;
+    }
+
+    MesaJ804SetSensorPower(B, FALSE);
+    MesaJ804SleepMs(offMs);
+    if (B->DiagBringupTries > 1U) {
+        /* Reset SPI CS and FIFOs before re-powering after a failed bring-up
+         * (e.g. residual rail charge after a 10s hard power-off). */
+        MesaJ804SpiWrite(B, APPLE_SPI_PIN, APPLE_SPI_PIN_CS);
+        MesaJ804SpiWrite(B, APPLE_SPI_CTRL,
+                         APPLE_SPI_CTRL_RX_RESET | APPLE_SPI_CTRL_TX_RESET);
+    }
+    MesaJ804SetSensorPower(B, TRUE);
+    MesaJ804SleepMs(onMs);
 }
 
 static VOID

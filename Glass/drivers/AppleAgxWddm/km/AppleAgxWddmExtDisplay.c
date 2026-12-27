@@ -9,6 +9,7 @@
  */
 
 #include "AppleAgxWddm.h"
+#include "AppleAgxWddmHdrLut.h"
 #include "agxw_clock.h"
 
 #if APPLE_DISPLAY_HAS_EXT_TARGET
@@ -88,6 +89,28 @@ static VOID AgxwExtPublishDiag(
         &Adapter->Display, L"AgxwExtLastNeedsSnap", NeedsSnap ? 1u : 0u, FALSE);
     AppleDisplayWriteDiagValue(
         &Adapter->Display, L"AgxwExtLastFormat", Format, FALSE);
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwSetTargetGammaCount",
+        (ULONG)InterlockedCompareExchange(&Adapter->SetTargetGammaCount, 0, 0), FALSE);
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwSetTargetColorimetryCount",
+        (ULONG)InterlockedCompareExchange(&Adapter->SetTargetColorimetryCount, 0, 0), FALSE);
+#endif
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwControlInterrupt3Count",
+        (ULONG)InterlockedCompareExchange(&Adapter->ControlInterrupt3Count, 0, 0), FALSE);
+#endif
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwHdrMetadataCount",
+        (ULONG)InterlockedCompareExchange(&Adapter->HdrMetadataCount, 0, 0), FALSE);
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwActiveVrrPeriod100ns",
+        (ULONG)InterlockedCompareExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0, 0), FALSE);
+    AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxwMpoCheckLastReject",
+        (ULONG)InterlockedCompareExchange(&Adapter->MpoCheckLastReject, 0, 0), FALSE);
 }
 
 typedef struct _AGXW_EXT_VSYNC_NOTIFY {
@@ -565,58 +588,118 @@ static VOID AgxwExtProcessFlipSlot(
         }
     }
 
-    Stride = AgxwDisplayAllocationStride(Adapter, View.Allocation);
-    if (Stride == 0u) {
-        Stride = View.Width * 4u;
-    }
-    Length = (uint64_t)Stride * (uint64_t)View.Height;
-    if (View.Width == 0u || View.Height == 0u || Length == 0u || Length > View.Size) {
-        St = STATUS_INVALID_PARAMETER;
-        goto Done;
-    }
-    ExtFmt = (View.Format == D3DDDIFMT_A2R10G10B10)
-                 ? APPLE_DISPEXT_FMT_X2R10G10B10
-                 : APPLE_DISPEXT_FMT_BGRA8888;
-    HdrActive = (View.Format == D3DDDIFMT_A2R10G10B10) || (Mpo.ColorSpaceTag == 1u);
-    NeedsSnap = AgxwDisplayAllocationNeedsSnapshot(Adapter, View.Allocation) ||
-                (View.Format == D3DDDIFMT_A8B8G8R8);
+    {
+        BOOLEAN IsFp16 = (View.Format == D3DDDIFMT_A16B16G16R16F);
+        BOOLEAN IsAbgr10 = (View.Format == D3DDDIFMT_A2B10G10R10);
+        uint32_t SrcBpp = IsFp16 ? 8u : 4u;
+        uint32_t DstStride = IsFp16 ? (View.Width * 4u) : 0u;
+        uint64_t DstLength;
 
-    AgxwExtLockSurfaces(Adapter);
-    if (NeedsSnap) {
-        uint32_t Idx = (Adapter->ExtPipe.SnapshotToggle++) & 1u;
-        PAGXW_EXT_SNAPSHOT Snap = &Adapter->ExtPipe.Snapshots[Idx];
-        BOOLEAN Copied = FALSE;
-        St = AgxwExtEnsureSnapshotSlot(Adapter, Snap, (SIZE_T)Length, &ExtIf, View.Width, View.Height, Stride, ExtFmt);
-        if (NT_SUCCESS(St)) {
-            KeEnterCriticalRegion();
-            ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-            Copied = AgxwCopyApertureAllocationToBufferLocked(
-                Adapter, View.Allocation, 0u,
-                Snap->AlignedBase, (SIZE_T)Length);
-            ExReleasePushLockExclusive(&Adapter->DeviceLock);
-            KeLeaveCriticalRegion();
-            if (Copied && View.Format == D3DDDIFMT_A8B8G8R8) {
-                uint32_t *Px = (uint32_t *)Snap->AlignedBase;
-                SIZE_T Count = (SIZE_T)Length >> 2;
-                SIZE_T k;
-                for (k = 0u; k < Count; k++) {
-                    uint32_t c = Px[k];
-                    Px[k] = (c & 0xFF00FF00u) | ((c & 0x00FF0000u) >> 16) | ((c & 0x000000FFu) << 16);
+        Stride = AgxwDisplayAllocationStride(Adapter, View.Allocation);
+        if (Stride == 0u) {
+            Stride = View.Width * SrcBpp;
+        }
+        Length = (uint64_t)Stride * (uint64_t)View.Height;
+        if (View.Width == 0u || View.Height == 0u || Length == 0u || Length > View.Size) {
+            St = STATUS_INVALID_PARAMETER;
+            goto Done;
+        }
+        if (!IsFp16) {
+            DstStride = Stride;
+            DstLength = Length;
+        } else {
+            DstLength = (uint64_t)DstStride * (uint64_t)View.Height;
+        }
+        ExtFmt = (View.Format == D3DDDIFMT_A2R10G10B10 || IsAbgr10 || IsFp16)
+                     ? APPLE_DISPEXT_FMT_X2R10G10B10
+                     : APPLE_DISPEXT_FMT_BGRA8888;
+        HdrActive = (View.Format == D3DDDIFMT_A2R10G10B10 || IsAbgr10 || IsFp16 ||
+                     Mpo.ColorSpaceTag == 1u || Mpo.ColorSpaceTag == 2u);
+        NeedsSnap = AgxwDisplayAllocationNeedsSnapshot(Adapter, View.Allocation) ||
+                    (View.Format == D3DDDIFMT_A8B8G8R8) || IsAbgr10 || IsFp16;
+
+        AgxwExtLockSurfaces(Adapter);
+        if (NeedsSnap) {
+            uint32_t Idx = (Adapter->ExtPipe.SnapshotToggle++) & 1u;
+            PAGXW_EXT_SNAPSHOT Snap = &Adapter->ExtPipe.Snapshots[Idx];
+            BOOLEAN Copied = FALSE;
+            St = AgxwExtEnsureSnapshotSlot(Adapter, Snap, (SIZE_T)DstLength, &ExtIf, View.Width, View.Height, DstStride, ExtFmt);
+            if (NT_SUCCESS(St)) {
+                if (IsFp16) {
+                    const uint32_t ChunkRows = 8u;
+                    SIZE_T ChunkBytes = (SIZE_T)Stride * ChunkRows;
+                    PUCHAR RowBuf = (PUCHAR)ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED, ChunkBytes, AGXW_EXT_POOL_TAG);
+                    if (RowBuf != NULL) {
+                        uint32_t y;
+                        Copied = TRUE;
+                        for (y = 0u; y < View.Height && Copied; y += ChunkRows) {
+                            uint32_t Rows = View.Height - y;
+                            SIZE_T ReadBytes;
+                            uint32_t ry, x;
+                            if (Rows > ChunkRows) Rows = ChunkRows;
+                            ReadBytes = (SIZE_T)Stride * Rows;
+                            KeEnterCriticalRegion();
+                            ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+                            Copied = AgxwCopyApertureAllocationToBufferLocked(
+                                Adapter, View.Allocation, (SIZE_T)((uint64_t)y * (uint64_t)Stride),
+                                RowBuf, ReadBytes);
+                            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+                            KeLeaveCriticalRegion();
+                            if (!Copied) break;
+                            for (ry = 0u; ry < Rows; ry++) {
+                                const uint16_t *Src = (const uint16_t *)(RowBuf + (SIZE_T)ry * Stride);
+                                uint32_t *Dst = (uint32_t *)(Snap->AlignedBase + (SIZE_T)(y + ry) * DstStride);
+                                for (x = 0u; x < View.Width; x++) {
+                                    uint32_t r10 = AgxwFp16ToPq10(Src[x * 4u + 0u]);
+                                    uint32_t g10 = AgxwFp16ToPq10(Src[x * 4u + 1u]);
+                                    uint32_t b10 = AgxwFp16ToPq10(Src[x * 4u + 2u]);
+                                    Dst[x] = 0xC0000000u | (r10 << 20) | (g10 << 10) | b10;
+                                }
+                            }
+                        }
+                        ExFreePoolWithTag(RowBuf, AGXW_EXT_POOL_TAG);
+                    }
+                    Stride = DstStride;
+                } else {
+                    KeEnterCriticalRegion();
+                    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+                    Copied = AgxwCopyApertureAllocationToBufferLocked(
+                        Adapter, View.Allocation, 0u,
+                        Snap->AlignedBase, (SIZE_T)Length);
+                    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+                    KeLeaveCriticalRegion();
+                    if (Copied && View.Format == D3DDDIFMT_A8B8G8R8) {
+                        uint32_t *Px = (uint32_t *)Snap->AlignedBase;
+                        SIZE_T Count = (SIZE_T)Length >> 2;
+                        SIZE_T k;
+                        for (k = 0u; k < Count; k++) {
+                            uint32_t c = Px[k];
+                            Px[k] = (c & 0xFF00FF00u) | ((c & 0x00FF0000u) >> 16) | ((c & 0x000000FFu) << 16);
+                        }
+                    } else if (Copied && IsAbgr10) {
+                        uint32_t *Px = (uint32_t *)Snap->AlignedBase;
+                        SIZE_T Count = (SIZE_T)Length >> 2;
+                        SIZE_T k;
+                        for (k = 0u; k < Count; k++) {
+                            uint32_t c = Px[k];
+                            Px[k] = 0xC0000000u | ((c & 0x3FFu) << 20) | (c & 0xFFC00u) | ((c >> 20) & 0x3FFu);
+                        }
+                    }
+                }
+                if (Copied) {
+#if defined(_M_ARM64)
+                    _DataSynchronizationBarrier();
+#else
+                    KeMemoryBarrier();
+#endif
+                    ExtHandle = Snap->ExtHandle;
+                    ActiveSnapSlot = Snap;
+                } else {
+                    St = STATUS_DEVICE_BUSY;
                 }
             }
-            if (Copied) {
-#if defined(_M_ARM64)
-                _DataSynchronizationBarrier();
-#else
-                KeMemoryBarrier();
-#endif
-                ExtHandle = Snap->ExtHandle;
-                ActiveSnapSlot = Snap;
-            } else {
-                St = STATUS_DEVICE_BUSY;
-            }
-        }
-    } else {
+        } else {
         PAGXW_EXT_SURFACE Found = NULL;
         ULONG i;
         for (i = 0u; i < AGXW_EXT_SURFACE_COUNT; i++) {
@@ -754,6 +837,7 @@ static VOID AgxwExtProcessFlipSlot(
         }
     }
     AgxwExtUnlockSurfaces(Adapter);
+    }
 
     if (NT_SUCCESS(St) && ExtHandle != NULL) {
         LONG Period = InterlockedCompareExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0, 0);

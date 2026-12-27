@@ -135,7 +135,7 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
 #else
     caps->WDDMVersion = DXGKDDI_WDDMv2_4;
 #endif
-#if APPLE_DISPLAY_USE_WDDM22_TIMINGS
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7) || APPLE_DISPLAY_USE_WDDM22_TIMINGS
     caps->ColorTransformCaps.Value = 0u;
     caps->ColorTransformCaps.Gamma_Rgb256x3x16 = 1u;
     caps->ColorTransformCaps.Gamma_Dxgi1 = 1u;
@@ -258,8 +258,8 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * by software into the primary, so no hardware cursor is scaled with the
      * plane.  HybridAcpiChainingRequired stays FALSE for the same reason
      * HybridDiscrete/HybridIntegrated do -- there is one adapter. */
-    caps->SupportMultiPlaneOverlayImmediateFlip = FALSE;
-    caps->MaxQueuedMultiPlaneOverlayFlipVSync = 1;
+    caps->SupportMultiPlaneOverlayImmediateFlip = TRUE;
+    caps->MaxQueuedMultiPlaneOverlayFlipVSync = 3;
 
     /* DXGK_PRESENTATIONCAPS dimensions are 2^(shift + 11).  Leaving this
      * structure zero advertised a 2048x2048 ceiling, smaller than the native
@@ -328,7 +328,7 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * DxgkDdiSetVidPnSourceAddress already programs DCP by MMIO the moment it
      * is called, which IS an immediate MMIO flip. */
     caps->FlipCaps.DdiPresentForIFlip = TRUE;
-    caps->FlipCaps.FlipImmediateMmIo = FALSE;
+    caps->FlipCaps.FlipImmediateMmIo = TRUE;
 
     /* One NTAS0024 FDO owns AGX render/compute and the DCP panel. It is not a
      * hybrid pair and must not trigger dList selection or cross-adapter DWM. */

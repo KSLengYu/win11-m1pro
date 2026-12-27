@@ -6549,6 +6549,7 @@ NTSTATUS AgxwGetMultiPlaneOverlayCaps(
     Caps->MaxRGBPlanes = 1;
     Caps->MaxYUVPlanes = 0;
     Caps->OverlayCaps.Value = 0;
+    Caps->OverlayCaps.Immediate = 1;
     /* The PASSIVE DCP worker completes on the physical latch; it is not an
      * immediate-MPO engine. Rotation, filtering and stretch remain absent. */
     Caps->MaxStretchFactor = 1.0f;
@@ -6620,11 +6621,14 @@ static BOOLEAN AgxwExtMpo3PlaneSupported(
         return FALSE;
     }
     ok = (ev.Width == ew && ev.Height == eh &&
-          ev.Size >= (uint64_t)ew * (uint64_t)eh * 4u &&
+          ev.Size >= (uint64_t)ew * (uint64_t)eh *
+                         ((ev.Format == D3DDDIFMT_A16B16G16R16F) ? 8u : 4u) &&
           (ev.Format == D3DDDIFMT_A8R8G8B8 ||
            ev.Format == D3DDDIFMT_X8R8G8B8 ||
            ev.Format == D3DDDIFMT_A8B8G8R8 ||
-           (eHdr && ev.Format == D3DDDIFMT_A2R10G10B10)));
+           (eHdr && (ev.Format == D3DDDIFMT_A2R10G10B10 ||
+                     ev.Format == D3DDDIFMT_A2B10G10R10 ||
+                     ev.Format == D3DDDIFMT_A16B16G16R16F))));
     AgxwDereferenceDisplayAllocation(Adapter, ev.Allocation);
     return ok;
 }
@@ -6750,7 +6754,7 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
     if (Args->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
         BOOLEAN eVrr = FALSE;
         uint32_t eVrrMin = 0u, eVrrMax = 0u;
-        if (plane->LayerIndex != 0u || plane->InputFlags.FlipImmediate) {
+        if (plane->LayerIndex != 0u) {
             return STATUS_INVALID_PARAMETER;
         }
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
@@ -6795,13 +6799,13 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
         }
         legacy.Duration = Args->Duration;
         legacy.Flags.FlipOnNextVSync = plane->InputFlags.FlipOnNextVSync;
+        legacy.Flags.FlipImmediate = plane->InputFlags.FlipImmediate;
         return AgxwExtSetVidPnSourceAddress(adapter, &legacy, &mpo_state);
     }
 #endif
     if (Args->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
         plane->LayerIndex != 0u ||
-        (plane->InputFlags.Value & ~UINT32_C(0x0000001d)) != 0u ||
-        plane->InputFlags.FlipImmediate) {
+        (plane->InputFlags.Value & ~UINT32_C(0x0000001f)) != 0u) {
         return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(&mpo_state, sizeof(mpo_state));
@@ -6845,6 +6849,7 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
     legacy.PrimarySegment = context->SegmentId;
     legacy.Duration = Args->Duration;
     legacy.Flags.FlipOnNextVSync = plane->InputFlags.FlipOnNextVSync;
+    legacy.Flags.FlipImmediate = plane->InputFlags.FlipImmediate;
     return AgxwSetVidPnSourceAddressInternal(
         adapter, &legacy, &mpo_state);
 }
@@ -6958,7 +6963,8 @@ NTSTATUS AgxwUpdateMonitorLinkInfo(
         if (eHdr) {
             Args->MonitorLinkInfo.Capabilities.WideColorSpace = 1u;
             Args->MonitorLinkInfo.Capabilities.HighColorSpace = 1u;
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7) || \
+    ((DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS)
             Args->MonitorLinkInfo.Capabilities.DynamicColorSpace = 1u;
             Args->MonitorLinkInfo.Capabilities.DynamicBitsPerColorChannel = 1u;
             Args->MonitorLinkInfo.Capabilities.DynamicColorEncodingFormat = 1u;

@@ -4173,7 +4173,10 @@ static NTSTATUS AgxwSetTimingsFromVidPn(
     }
     return status;
 }
+#endif
 
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7) || \
+    ((DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS)
 static NTSTATUS AgxwSetTargetGamma(
     const HANDLE hAdapter,
     const DXGKARG_SETTARGETGAMMA *Args)
@@ -4249,8 +4252,10 @@ static NTSTATUS AgxwSetTargetAdjustedColorimetry(
     (VOID)InterlockedIncrement(&adapter->SetTargetColorimetryCount);
     return STATUS_SUCCESS;
 }
+#endif
 
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_5)
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7) || \
+    ((DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_5) && APPLE_DISPLAY_USE_WDDM22_TIMINGS)
 static NTSTATUS AgxwSetTargetAdjustedColorimetry2(
     const HANDLE hAdapter,
     DXGKARG_SETTARGETADJUSTEDCOLORIMETRY2 *Args)
@@ -4271,6 +4276,7 @@ static NTSTATUS AgxwSetTargetAdjustedColorimetry2(
 }
 #endif
 
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
 static NTSTATUS AgxwDisplayDetectControl(
     const HANDLE hAdapter,
     const DXGKARG_DISPLAYDETECTCONTROL *Args)
@@ -6436,21 +6442,24 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         AgxwDestroyPeriodicFrameNotification;
 #if APPLE_DISPLAY_USE_WDDM22_TIMINGS
     init.DxgkDdiSetTimingsFromVidPn = AgxwSetTimingsFromVidPn;
+    init.DxgkDdiDisplayDetectControl = AgxwDisplayDetectControl;
+    init.DxgkDdiQueryConnectionChange = AgxwQueryConnectionChange;
+#endif /* APPLE_DISPLAY_USE_WDDM22_TIMINGS */
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7) || APPLE_DISPLAY_USE_WDDM22_TIMINGS
     init.DxgkDdiSetTargetGamma = AgxwSetTargetGamma;
     init.DxgkDdiSetTargetContentType = AgxwSetTargetContentType;
     init.DxgkDdiSetTargetAnalogCopyProtection =
         AgxwSetTargetAnalogCopyProtection;
     init.DxgkDdiSetTargetAdjustedColorimetry =
         AgxwSetTargetAdjustedColorimetry;
-    init.DxgkDdiDisplayDetectControl = AgxwDisplayDetectControl;
-    init.DxgkDdiQueryConnectionChange = AgxwQueryConnectionChange;
-#endif /* APPLE_DISPLAY_USE_WDDM22_TIMINGS */
+#endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_7 || APPLE_DISPLAY_USE_WDDM22_TIMINGS */
 #endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
 
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_5) && APPLE_DISPLAY_USE_WDDM22_TIMINGS
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7) || \
+    ((DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_5) && APPLE_DISPLAY_USE_WDDM22_TIMINGS)
     init.DxgkDdiSetTargetAdjustedColorimetry2 =
         AgxwSetTargetAdjustedColorimetry2;
-#endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_5 && APPLE_DISPLAY_USE_WDDM22_TIMINGS */
+#endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_7 || (WDDM2_5 && APPLE_DISPLAY_USE_WDDM22_TIMINGS) */
 
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
     init.DxgkDdiControlInterrupt3 = AgxwControlInterrupt3;

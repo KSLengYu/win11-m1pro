@@ -6733,7 +6733,7 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModalityInner(
          * [24:31] path Rotation.  The livelock keeps Windows up, so these are
          * read live over SSH -- no flush.  Settles whether SupportSmoothRotation=
          * FALSE actually removed Offset0 (bit4) from the default. */
-        {
+        if (Path->VidPnSourceId == APPLE_DISPLAY_VIDPN_SOURCE_ID) {
             ULONG DbgPacked =
                 (Diagnostics->LastRotationSupportBefore & 0xffu) |
                 ((Diagnostics->LastScalingSupportBefore & 0xffu) << 8) |

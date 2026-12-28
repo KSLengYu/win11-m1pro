@@ -628,7 +628,10 @@ void
 tritonFdRuntimeError(const char *where, HRESULT hr)
 {
     static volatile LONG recorded;
-    if (tritonFdMapOn() && InterlockedIncrement(&recorded) <= 16)
+    if (hr == (HRESULT)0x887B0001L)
+        return;
+    InitOnceExecuteOnce(&g_fd_once, tritonFdReadKey, NULL, NULL);
+    if ((tritonFdMapOn() || g_fd_log[0] != L'\0') && InterlockedIncrement(&recorded) <= 64)
         tritonFdLog("runtime-error: %s hr=0x%08lx",
                     where ? where : "?", (unsigned long)hr);
 }

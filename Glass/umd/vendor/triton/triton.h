@@ -71,6 +71,8 @@ typedef struct TRITON_DEVICE {
     ID3D11DeviceContext1           *pCtx1;
     ID3D11DeviceContext2           *pCtx2;
     ID3D11DeviceContext3           *pCtx3;
+    ID3D11VideoDevice              *pVideoDev;
+    ID3D11VideoContext             *pVideoCtx;
     D3D_FEATURE_LEVEL               FeatureLevel;
 
     /* Host format capabilities belong to the nested device and can differ
@@ -312,9 +314,10 @@ typedef struct TRITON_RESOURCE {
      * the Honeykrisp local-allocation import consume hKMAllocation. */
     D3DKMT_HANDLE          hKMResource;
     D3DKMT_HANDLE          hKMAllocation;
-    /* Runtime resource that owns hKMAllocation. This travels with the resource
-     * identity across RotateResourceIdentities; hRTResource itself belongs to
-     * the fixed DDI wrapper and must not be repurposed. */
+    /* Runtime resource that owns this DDI slot's allocation for pfnDeallocateCb.
+     * It stays pinned to its fixed hRTResource and must NOT rotate across
+     * RotateResourceIdentities (d3d11.dll destroys each fixed hRTResource once;
+     * rotating this handle triggers DXGI_ERROR_DEVICE_RESET 0x887A0007). */
     D3D10DDI_HRTRESOURCE   hAllocationRTResource;
 
     /* TRUE when the resource is shared (creator) or opened (consumer). */

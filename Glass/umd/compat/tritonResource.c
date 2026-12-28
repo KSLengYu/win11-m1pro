@@ -682,8 +682,11 @@ tritonDeallocateRuntimeResource(PTRITON_DEVICE pD, HANDLE hResource,
         deallocate.NumAllocations = 1u;
         deallocate.HandleList = &allocation;
     }
-    (void)pD->KTCallbacks.pfnDeallocateCb(
+    HRESULT hr = pD->KTCallbacks.pfnDeallocateCb(
         pD->hRTDevice.handle, &deallocate);
+    if (FAILED(hr))
+        tritonFdLog("deallocate fail: hr=0x%08lx hRes=%p alloc=%u",
+                    (unsigned long)hr, hResource, (unsigned)allocation);
 }
 
 /* DXGI documents a non-NULL pPrimaryDesc as the runtime's indication that the
@@ -2108,7 +2111,7 @@ tritonCreateResourceNow(D3D10DDI_HDEVICE hDevice,
         HeapFree(GetProcessHeap(), 0, initial);
     if (FAILED(hr) || r->pResource == NULL) {
         r->pResource = NULL;
-        tritonSetError(pD, FAILED(hr) ? hr : E_OUTOFMEMORY);
+        tritonSetError(pD, hr == D3DDDIERR_DEVICEREMOVED ? D3DDDIERR_DEVICEREMOVED : E_OUTOFMEMORY);
     } else {
         tritonResourceHoldDevice(pD, r);
     }
@@ -2225,6 +2228,10 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
     if (pD == NULL || r == NULL || pArgs == NULL || pD->pDev1 == NULL ||
         pArgs->NumAllocations != 1u || pArgs->pOpenAllocationInfo2 == NULL ||
         pArgs->hKMResource.handle == 0u) {
+        tritonFdLog("open-resource fail: step=args numAlloc=%u kmRes=%u hr=0x%08lx",
+                    pArgs ? (unsigned)pArgs->NumAllocations : 0u,
+                    pArgs ? (unsigned)pArgs->hKMResource.handle : 0u,
+                    (unsigned long)E_INVALIDARG);
         tritonSetError(pD, E_INVALIDARG);
         return;
     }
@@ -2238,11 +2245,25 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
         (private_data->flags & AGXW_ALLOC_SHAREABLE) == 0u ||
         agxw_standard_desc_unpack(private_data->reserved, &width, &height,
                                   &d3d_format) != 0) {
+        tritonFdLog("open-resource fail: step=validate numAlloc=%u kmRes=%u hAlloc=%u privSz=%u flags=0x%x hr=0x%08lx",
+                    (unsigned)pArgs->NumAllocations,
+                    (unsigned)pArgs->hKMResource.handle,
+                    (unsigned)open_info->hAllocation,
+                    (unsigned)open_info->PrivateDriverDataSize,
+                    private_data ? (unsigned)private_data->flags : 0u,
+                    (unsigned long)DXGI_ERROR_UNSUPPORTED);
         tritonSetError(pD, DXGI_ERROR_UNSUPPORTED);
         return;
     }
     format = tritonD3dToDxgiFormat(d3d_format);
     if (format == DXGI_FORMAT_UNKNOWN) {
+        tritonFdLog("open-resource fail: step=fmt kmRes=%u hAlloc=%u flags=0x%x %ux%u d3dfmt=%u fmt=%u hr=0x%08lx",
+                    (unsigned)pArgs->hKMResource.handle,
+                    (unsigned)open_info->hAllocation,
+                    (unsigned)private_data->flags,
+                    (unsigned)width, (unsigned)height,
+                    (unsigned)d3d_format, (unsigned)format,
+                    (unsigned long)DXGI_ERROR_UNSUPPORTED);
         tritonSetError(pD, DXGI_ERROR_UNSUPPORTED);
         return;
     }
@@ -2253,13 +2274,17 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
         (hRTResource.handle == NULL || !tritonBridgeRuntimeDeviceRequested() ||
          !tritonLinearPrimaryOpenShape(private_data, width, height, format,
                                        &primary_row, &primary_used))) {
-        tritonFdLog("open-linear-primary refused: flags=0x%x align=%u size=%llu "
-                    "%ux%u fmt=%u bridge=%d",
+        tritonFdLog("open-resource fail: step=linear-primary flags=0x%x align=%u size=%llu "
+                    "kmRes=%u hAlloc=%u %ux%u d3dfmt=%u fmt=%u bridge=%d hr=0x%08lx",
                     (unsigned)private_data->flags,
                     (unsigned)private_data->align_log2,
                     (unsigned long long)private_data->size,
-                    (unsigned)width, (unsigned)height, (unsigned)format,
-                    tritonBridgeRuntimeDeviceRequested() ? 1 : 0);
+                    (unsigned)pArgs->hKMResource.handle,
+                    (unsigned)open_info->hAllocation,
+                    (unsigned)width, (unsigned)height,
+                    (unsigned)d3d_format, (unsigned)format,
+                    tritonBridgeRuntimeDeviceRequested() ? 1 : 0,
+                    (unsigned long)DXGI_ERROR_UNSUPPORTED);
         tritonSetError(pD, DXGI_ERROR_UNSUPPORTED);
         return;
     }
@@ -2290,9 +2315,11 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
             layout.offset != 0u || layout.rowPitch != primary_row ||
             layout.size < primary_used || measured_size < primary_used ||
             layout.size > measured_size || private_data->size < measured_size) {
-            tritonFdLog("open-linear-primary layout refused: hr=0x%08lx %ux%u "
+            tritonFdLog("open-resource fail: step=linear-layout hr=0x%08lx kmRes=%u hAlloc=%u flags=0x%x %ux%u d3dfmt=%u fmt=%u "
                         "want_row=%llu got_row=%llu off=%llu lsz=%llu msz=%llu psz=%llu",
-                        (unsigned long)hr, (unsigned)width, (unsigned)height,
+                        (unsigned long)hr, (unsigned)pArgs->hKMResource.handle,
+                        (unsigned)open_info->hAllocation, (unsigned)private_data->flags,
+                        (unsigned)width, (unsigned)height, (unsigned)d3d_format, (unsigned)format,
                         (unsigned long long)primary_row,
                         (unsigned long long)layout.rowPitch,
                         (unsigned long long)layout.offset,
@@ -2363,7 +2390,15 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
     if (FAILED(hr) || r->pResource == NULL) {
         r->pResource = NULL;
         if (!tritonShareKmObject(pArgs->hKMResource.handle, &shared_handle)) {
-            tritonSetError(pD, HRESULT_FROM_WIN32(GetLastError()));
+            HRESULT share_hr = HRESULT_FROM_WIN32(GetLastError());
+            tritonFdLog("open-resource fail: step=share-km kmRes=%u hAlloc=%u flags=0x%x %ux%u d3dfmt=%u fmt=%u hr=0x%08lx",
+                        (unsigned)pArgs->hKMResource.handle,
+                        (unsigned)open_info->hAllocation,
+                        (unsigned)private_data->flags,
+                        (unsigned)width, (unsigned)height,
+                        (unsigned)d3d_format, (unsigned)format,
+                        (unsigned long)share_hr);
+            tritonSetError(pD, share_hr);
             return;
         }
         hr = tritonOpenAliasedTexture(pD, shared_handle, &metadata,
@@ -2371,8 +2406,16 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
         CloseHandle(shared_handle);
     }
     if (FAILED(hr) || r->pResource == NULL) {
+        HRESULT final_hr = FAILED(hr) ? hr : E_FAIL;
         r->pResource = NULL;
-        tritonSetError(pD, FAILED(hr) ? hr : E_FAIL);
+        tritonFdLog("open-resource fail: step=open-final kmRes=%u hAlloc=%u flags=0x%x %ux%u d3dfmt=%u fmt=%u hr=0x%08lx",
+                    (unsigned)pArgs->hKMResource.handle,
+                    (unsigned)open_info->hAllocation,
+                    (unsigned)private_data->flags,
+                    (unsigned)width, (unsigned)height,
+                    (unsigned)d3d_format, (unsigned)format,
+                    (unsigned long)final_hr);
+        tritonSetError(pD, final_hr);
         return;
     }
     }

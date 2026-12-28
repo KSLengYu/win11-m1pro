@@ -519,6 +519,14 @@ tritonCreateRenderTargetView(D3D10DDI_HDEVICE hDevice,
     if (!pD || !v || !r || !r->pResource) {
         TR_LOG("CreateRenderTargetView: missing handle (dev=%p view=%p res=%p)",
                (void *)pD, (void *)v, (void *)(r ? r->pResource : NULL));
+        tritonFdLog("view-fail: %s hr=0x%08lx viewFmt=%u dim=%d resFmt=%u %ux%u bind=0x%x misc=0x%x",
+                    __func__, (unsigned long)E_INVALIDARG,
+                    (unsigned)pArgs->Format, (int)pArgs->ResourceDimension,
+                    r ? (unsigned)r->Format : 0u,
+                    r ? (unsigned)r->Width : 0u,
+                    r ? (unsigned)r->Height : 0u,
+                    r ? (unsigned)r->BindFlags : 0u,
+                    r ? (unsigned)r->MiscFlags : 0u);
         tritonSetError(pD, E_INVALIDARG);
         return;
     }
@@ -590,6 +598,12 @@ tritonCreateRenderTargetView(D3D10DDI_HDEVICE hDevice,
         pD->pDev1, r->pResource, &d, &v->pRTV);
     if (FAILED(hr)) {
         TR_LOG("CreateRenderTargetView: failed hr=0x%08lx", hr);
+        tritonFdLog("view-fail: %s hr=0x%08lx viewFmt=%u dim=%d resFmt=%u %ux%u bind=0x%x misc=0x%x",
+                    __func__, (unsigned long)hr,
+                    (unsigned)pArgs->Format, (int)pArgs->ResourceDimension,
+                    (unsigned)r->Format, (unsigned)r->Width,
+                    (unsigned)r->Height, (unsigned)r->BindFlags,
+                    (unsigned)r->MiscFlags);
         v->pRTV = NULL;
         tritonSetError(pD, hr);
         return;
@@ -840,7 +854,18 @@ tritonCreateSRV(D3D10DDI_HDEVICE hDevice,
     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SRVIEW   v  = (PTRITON_SRVIEW)(hSRV.pDrvPrivate);
     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(pArgs->hDrvResource.pDrvPrivate);
-    if (!pD || !v || !r || !r->pResource) { tritonSetError(pD, E_INVALIDARG); return; }
+    if (!pD || !v || !r || !r->pResource) {
+        tritonFdLog("view-fail: %s hr=0x%08lx viewFmt=%u dim=%d resFmt=%u %ux%u bind=0x%x misc=0x%x",
+                    __func__, (unsigned long)E_INVALIDARG,
+                    (unsigned)pArgs->Format, (int)pArgs->ResourceDimension,
+                    r ? (unsigned)r->Format : 0u,
+                    r ? (unsigned)r->Width : 0u,
+                    r ? (unsigned)r->Height : 0u,
+                    r ? (unsigned)r->BindFlags : 0u,
+                    r ? (unsigned)r->MiscFlags : 0u);
+        tritonSetError(pD, E_INVALIDARG);
+        return;
+    }
     v->pResource = r;
     v->pSRV      = NULL;
 
@@ -918,7 +943,18 @@ tritonCreateSRV(D3D10DDI_HDEVICE hDevice,
         return;
     }
     HRESULT hr = ID3D11Device1_CreateShaderResourceView(pD->pDev1, r->pResource, &d, &v->pSRV);
-    if (FAILED(hr)) { TR_LOG("CreateSRV: 0x%08lx", hr); v->pSRV = NULL; tritonSetError(pD, hr); return; }
+    if (FAILED(hr)) {
+        TR_LOG("CreateSRV: 0x%08lx", hr);
+        tritonFdLog("view-fail: %s hr=0x%08lx viewFmt=%u dim=%d resFmt=%u %ux%u bind=0x%x misc=0x%x",
+                    __func__, (unsigned long)hr,
+                    (unsigned)pArgs->Format, (int)pArgs->ResourceDimension,
+                    (unsigned)r->Format, (unsigned)r->Width,
+                    (unsigned)r->Height, (unsigned)r->BindFlags,
+                    (unsigned)r->MiscFlags);
+        v->pSRV = NULL;
+        tritonSetError(pD, hr);
+        return;
+    }
     tritonResourceLinkView(r, &v->link, TRITON_VIEW_SRV);
 }
 

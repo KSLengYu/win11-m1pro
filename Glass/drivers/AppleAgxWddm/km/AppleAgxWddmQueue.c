@@ -7129,6 +7129,32 @@ NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
+NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackForAbandonLocked(
+    PAGXW_ADAPTER Adapter, uint64_t Token)
+{
+    PAGXW_QUEUE_BACKEND_STATE state;
+    uint32_t index;
+
+    if (Adapter == NULL || Token == 0u)
+        return STATUS_INVALID_PARAMETER;
+    state = Adapter->QueueBackendState;
+    if (state == NULL)
+        return STATUS_DEVICE_NOT_READY;
+    for (index = 0u; index < NTASI_AGX_QUEUE_MAX_SUBMISSIONS; index++) {
+        PAGXW_SUBMIT_BACKING backing = state->PendingBacking[index];
+        if (backing != NULL && backing->Token == Token) {
+            if (backing->WritebackFinalized) {
+                backing->CompletionSucceeded = FALSE;
+                return STATUS_SUCCESS;
+            }
+            break;
+        }
+    }
+    return AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
+        Adapter, Token, FALSE);
+}
+
 static NTSTATUS AgxwQueueSubmitScenesReleaseLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,

@@ -72,6 +72,9 @@ VOID AgxwHwSchedInitAdapter(_Inout_ PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(&Adapter->HwQueueNotifyFailCount, 0);
     (VOID)InterlockedExchange(&Adapter->HwQueueFirstDiagFlushed, 0);
     (VOID)InterlockedExchange(&Adapter->HwQueueDiagDirty, 0);
+    (VOID)InterlockedExchange(&Adapter->SuspendContextWaitCount, 0);
+    (VOID)InterlockedExchange(&Adapter->SuspendContextTimeoutCount, 0);
+    (VOID)InterlockedExchange(&Adapter->HwQueueAbandonCount, 0);
     Adapter->HwQueueDiagLastTick = 0;
 }
 
@@ -95,22 +98,68 @@ static VOID AgxwHwQueueWorkerThread(_In_ PVOID Context)
 
     for (;;) {
         BOOLEAN haveItem = FALSE;
+        BOOLEAN activeCounted = FALSE;
         KIRQL oldIrql;
 
         KeAcquireSpinLock(&adapter->HwQueueRingLock, &oldIrql);
         if (adapter->HwQueueRing != NULL && adapter->HwQueueRingCount != 0u) {
-            *scratchItem = adapter->HwQueueRing[adapter->HwQueueRingHead];
-            adapter->HwQueueRing[adapter->HwQueueRingHead].HeapPriv = NULL;
-            adapter->HwQueueRing[adapter->HwQueueRingHead].HwQueue = NULL;
-            adapter->HwQueueRingHead =
-                (adapter->HwQueueRingHead + 1u) & (AGXW_HWQ_RING_CAPACITY - 1u);
-            adapter->HwQueueRingCount--;
-            haveItem = TRUE;
+            UINT count = adapter->HwQueueRingCount;
+            UINT head = adapter->HwQueueRingHead;
+            UINT mask = AGXW_HWQ_RING_CAPACITY - 1u;
+            UINT chosen = AGXW_HWQ_RING_CAPACITY;
+            UINT scan;
+
+            for (scan = 0u; scan < count; scan++) {
+                UINT idx = (head + scan) & mask;
+                PAGXW_HWQUEUE q = adapter->HwQueueRing[idx].HwQueue;
+
+                if (q == NULL || q->Magic != AGXW_HWQUEUE_MAGIC ||
+                    q->Destroying || q->Context == NULL ||
+                    q->Context->Magic != AGXW_CONTEXT_MAGIC ||
+                    InterlockedCompareExchange(
+                        &q->Context->SuspendedFlag, 0, 0) == 0) {
+                    chosen = scan;
+                    break;
+                }
+            }
+            if (chosen != AGXW_HWQ_RING_CAPACITY) {
+                UINT chosenIdx = (head + chosen) & mask;
+                PAGXW_HWQUEUE q = adapter->HwQueueRing[chosenIdx].HwQueue;
+
+                *scratchItem = adapter->HwQueueRing[chosenIdx];
+                if (q != NULL && q->Magic == AGXW_HWQUEUE_MAGIC &&
+                    q->Context != NULL &&
+                    q->Context->Magic == AGXW_CONTEXT_MAGIC) {
+                    (VOID)InterlockedIncrement(
+                        &q->Context->HwQueueGpuActiveCount);
+                    activeCounted = TRUE;
+                }
+                if (chosen == 0u) {
+                    adapter->HwQueueRing[chosenIdx].HeapPriv = NULL;
+                    adapter->HwQueueRing[chosenIdx].HwQueue = NULL;
+                    adapter->HwQueueRingHead = (head + 1u) & mask;
+                } else {
+                    UINT k;
+                    UINT lastIdx;
+
+                    for (k = chosen; k + 1u < count; k++) {
+                        UINT dst = (head + k) & mask;
+                        UINT src = (head + k + 1u) & mask;
+                        adapter->HwQueueRing[dst] = adapter->HwQueueRing[src];
+                    }
+                    lastIdx = (head + count - 1u) & mask;
+                    adapter->HwQueueRing[lastIdx].HeapPriv = NULL;
+                    adapter->HwQueueRing[lastIdx].HwQueue = NULL;
+                    adapter->HwQueueRingTail = lastIdx;
+                }
+                adapter->HwQueueRingCount--;
+                haveItem = TRUE;
+            }
         }
         KeReleaseSpinLock(&adapter->HwQueueRingLock, oldIrql);
 
         if (haveItem) {
-            AgxwHwQueueExecuteItemPassive(adapter, scratchItem);
+            AgxwHwQueueExecuteItemPassive(adapter, scratchItem, activeCounted);
             if (scratchItem->HeapPriv != NULL) {
                 ExFreePoolWithTag(scratchItem->HeapPriv, AGXW_HWQ_PRIV_POOL_TAG);
                 scratchItem->HeapPriv = NULL;
@@ -373,6 +422,18 @@ VOID AgxwHwSchedPublishDiag(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN Force)
     (VOID)AppleDisplayWriteDiagValue(
         &Adapter->Display, L"AgxDiagHwQueueRefused",
         (ULONG)InterlockedCompareExchange(&Adapter->HwQueueRefusedCount, 0, 0),
+        FALSE);
+    (VOID)AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxDiagHwSuspendWaits",
+        (ULONG)InterlockedCompareExchange(&Adapter->SuspendContextWaitCount, 0, 0),
+        FALSE);
+    (VOID)AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxDiagHwSuspendTimeouts",
+        (ULONG)InterlockedCompareExchange(&Adapter->SuspendContextTimeoutCount, 0, 0),
+        FALSE);
+    (VOID)AppleDisplayWriteDiagValue(
+        &Adapter->Display, L"AgxDiagHwAbandonTags",
+        (ULONG)InterlockedCompareExchange(&Adapter->HwQueueAbandonCount, 0, 0),
         Force);
 }
 
@@ -532,6 +593,74 @@ static VOID AgxwHwQueueFlushPendingLocked(
     }
 }
 
+VOID AgxwContextGpuActiveDec(_Inout_ PAGXW_CONTEXT Context)
+{
+    LONG cur;
+    LONG next;
+
+    if (Context == NULL)
+        return;
+    for (;;) {
+        cur = InterlockedCompareExchange(&Context->HwQueueGpuActiveCount, 0, 0);
+        next = (cur > 0) ? (cur - 1) : 0;
+        if (InterlockedCompareExchange(
+                &Context->HwQueueGpuActiveCount, next, cur) == cur) {
+            break;
+        }
+    }
+}
+
+VOID AgxwHwQueueAbandonAllTags(_Inout_ PAGXW_ADAPTER Adapter)
+{
+    AGXW_HWQ_COMPLETION_TAG batch[16];
+    UINT startIdx = 0u;
+
+    if (Adapter == NULL)
+        return;
+    while (startIdx < AGXW_HWQ_FENCE_TAG_SLOTS) {
+        KIRQL oldIrql;
+        UINT count = 0u;
+        UINT j;
+
+        KeAcquireSpinLock(&Adapter->HwQueueTagLock, &oldIrql);
+        while (startIdx < AGXW_HWQ_FENCE_TAG_SLOTS && count < RTL_NUMBER_OF(batch)) {
+            if (Adapter->HwQueueFenceTags[startIdx].Active) {
+                batch[count++] = Adapter->HwQueueFenceTags[startIdx];
+                Adapter->HwQueueFenceTags[startIdx].Active = FALSE;
+                Adapter->HwQueueFenceTags[startIdx].HwQueue = NULL;
+            }
+            startIdx++;
+        }
+        KeReleaseSpinLock(&Adapter->HwQueueTagLock, oldIrql);
+
+        for (j = 0u; j < count; j++) {
+            PAGXW_HWQUEUE hwq = batch[j].HwQueue;
+            KIRQL pIrql;
+
+            AgxwHwQueueWriteFenceMonotonic(
+                batch[j].ProgressFenceCpuVa != NULL
+                    ? batch[j].ProgressFenceCpuVa
+                    : (hwq != NULL ? hwq->LastWritableFenceCpuVa : NULL),
+                batch[j].ProgressFenceId);
+            if (hwq != NULL && hwq->Magic == AGXW_HWQUEUE_MAGIC) {
+                KeAcquireSpinLock(&hwq->PendingLock, &pIrql);
+                if (batch[j].ProgressFenceId > hwq->LastSignaledFenceId)
+                    hwq->LastSignaledFenceId = batch[j].ProgressFenceId;
+                AgxwHwQueueFlushPendingLocked(hwq, hwq->LastSignaledFenceId);
+                KeReleaseSpinLock(&hwq->PendingLock, pIrql);
+                if (hwq->Context != NULL &&
+                    hwq->Context->Magic == AGXW_CONTEXT_MAGIC) {
+                    AgxwContextGpuActiveDec(hwq->Context);
+                }
+                (VOID)InterlockedDecrement(&hwq->InFlightCount);
+            }
+            (VOID)InterlockedIncrement(&Adapter->HwQueueFenceSignalCount);
+            (VOID)InterlockedIncrement(&Adapter->HwQueueAbandonCount);
+            (VOID)InterlockedExchange(&Adapter->HwQueueDiagDirty, 1);
+        }
+    }
+}
+
 VOID AgxwHwQueueCompleteTag(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const AGXW_HWQ_COMPLETION_TAG *Tag,
@@ -555,7 +684,9 @@ VOID AgxwHwQueueCompleteTag(
             hwq->LastSignaledFenceId = Tag->ProgressFenceId;
         AgxwHwQueueFlushPendingLocked(hwq, hwq->LastSignaledFenceId);
         KeReleaseSpinLock(&hwq->PendingLock, oldIrql);
-        if (hwq->Context != NULL) {
+        if (hwq->Context != NULL &&
+            hwq->Context->Magic == AGXW_CONTEXT_MAGIC) {
+            AgxwContextGpuActiveDec(hwq->Context);
             AgxwHwSchedLogContextState(
                 Adapter, Tag->NodeOrdinal, (HANDLE)hwq->Context,
                 DXGK_SCHEDULING_LOG_CONTEXT_STATE_IDLE);
@@ -685,24 +816,84 @@ NTSTATUS AgxwDestroyHwQueue(CONST HANDLE hHwQueue)
     adapter = hwq->Adapter;
     context = hwq->Context;
     hwq->Destroying = TRUE;
+    KeSetEvent(&adapter->HwQueueWorkerWakeEvent, IO_NO_INCREMENT, FALSE);
 
     while (InterlockedCompareExchange(&hwq->InFlightCount, 0, 0) > 0 &&
-           waitedMs < 2000u && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+           waitedMs < 2000u && KeGetCurrentIrql() == PASSIVE_LEVEL &&
+           !adapter->Stopping && !adapter->PnpRetainedStop &&
+           InterlockedCompareExchange(&adapter->AdapterWedged, 0, 0) == 0 &&
+           InterlockedCompareExchange(&adapter->CompletionPoisoned, 0, 0) == 0) {
         LARGE_INTEGER delay;
         delay.QuadPart = -10000LL; /* 1 ms */
         (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
         waitedMs++;
     }
 
-    KeAcquireSpinLock(&adapter->HwQueueTagLock, &oldIrql);
-    for (i = 0u; i < AGXW_HWQ_FENCE_TAG_SLOTS; i++) {
-        if (adapter->HwQueueFenceTags[i].Active &&
-            adapter->HwQueueFenceTags[i].HwQueue == hwq) {
-            adapter->HwQueueFenceTags[i].Active = FALSE;
-            adapter->HwQueueFenceTags[i].HwQueue = NULL;
+    for (;;) {
+        PVOID freePrivs[16];
+        UINT freeCount = 0u;
+        UINT j;
+
+        KeAcquireSpinLock(&adapter->HwQueueRingLock, &oldIrql);
+        if (adapter->HwQueueRing != NULL && adapter->HwQueueRingCount != 0u) {
+            UINT count = adapter->HwQueueRingCount;
+            UINT head = adapter->HwQueueRingHead;
+            UINT mask = AGXW_HWQ_RING_CAPACITY - 1u;
+            UINT writePos = 0u;
+            UINT scan;
+
+            for (scan = 0u; scan < count; scan++) {
+                UINT src = (head + scan) & mask;
+                if (adapter->HwQueueRing[src].HwQueue == hwq &&
+                    freeCount < RTL_NUMBER_OF(freePrivs)) {
+                    if (adapter->HwQueueRing[src].HeapPriv != NULL) {
+                        freePrivs[freeCount++] = adapter->HwQueueRing[src].HeapPriv;
+                        adapter->HwQueueRing[src].HeapPriv = NULL;
+                    }
+                    adapter->HwQueueRing[src].HwQueue = NULL;
+                    continue;
+                }
+                if (writePos != scan) {
+                    UINT dst = (head + writePos) & mask;
+                    adapter->HwQueueRing[dst] = adapter->HwQueueRing[src];
+                    adapter->HwQueueRing[src].HeapPriv = NULL;
+                    adapter->HwQueueRing[src].HwQueue = NULL;
+                }
+                writePos++;
+            }
+            adapter->HwQueueRingCount = writePos;
+            adapter->HwQueueRingTail = (head + writePos) & mask;
+        }
+        KeReleaseSpinLock(&adapter->HwQueueRingLock, oldIrql);
+
+        for (j = 0u; j < freeCount; j++) {
+            ExFreePoolWithTag(freePrivs[j], AGXW_HWQ_PRIV_POOL_TAG);
+        }
+        if (freeCount < RTL_NUMBER_OF(freePrivs))
+            break;
+    }
+
+    {
+        UINT clearedTags = 0u;
+        UINT j;
+
+        KeAcquireSpinLock(&adapter->HwQueueTagLock, &oldIrql);
+        for (i = 0u; i < AGXW_HWQ_FENCE_TAG_SLOTS; i++) {
+            if (adapter->HwQueueFenceTags[i].Active &&
+                adapter->HwQueueFenceTags[i].HwQueue == hwq) {
+                adapter->HwQueueFenceTags[i].Active = FALSE;
+                adapter->HwQueueFenceTags[i].HwQueue = NULL;
+                clearedTags++;
+            }
+        }
+        KeReleaseSpinLock(&adapter->HwQueueTagLock, oldIrql);
+
+        if (context != NULL && context->Magic == AGXW_CONTEXT_MAGIC) {
+            for (j = 0u; j < clearedTags; j++) {
+                AgxwContextGpuActiveDec(context);
+            }
         }
     }
-    KeReleaseSpinLock(&adapter->HwQueueTagLock, oldIrql);
 
     KeAcquireSpinLock(&hwq->PendingLock, &oldIrql);
     for (i = 0u; i < AGXW_HWQUEUE_MAX_PENDING_SIGNALS; i++) {
@@ -747,6 +938,7 @@ NTSTATUS AgxwResetHwEngine(
     if (Args->NodeOrdinal >= AGXW_NODE_COUNT)
         return STATUS_INVALID_PARAMETER;
     (VOID)InterlockedIncrement(&adapter->ResetHwEngineCount);
+    AgxwHwQueueAbandonAllTags(adapter);
     (VOID)InterlockedExchange(&adapter->HwQueueDiagDirty, 1);
     return STATUS_SUCCESS;
 }
@@ -849,6 +1041,7 @@ NTSTATUS AgxwSuspendContext(
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     PAGXW_CONTEXT context;
+    KIRQL oldIrql;
 
     if (adapter == NULL || Args == NULL || Args->hContext == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -856,11 +1049,49 @@ NTSTATUS AgxwSuspendContext(
     if (context->Magic != AGXW_CONTEXT_MAGIC || context->Adapter != adapter)
         return STATUS_INVALID_HANDLE;
 
+    KeAcquireSpinLock(&adapter->HwQueueRingLock, &oldIrql);
     context->Suspended = TRUE;
+    (VOID)InterlockedExchange(&context->SuspendedFlag, 1);
+    KeReleaseSpinLock(&adapter->HwQueueRingLock, oldIrql);
+
     (VOID)InterlockedIncrement(&adapter->SuspendContextCount);
     AgxwHwSchedLogContextState(
         adapter, context->NodeOrdinal, (HANDLE)context,
         DXGK_SCHEDULING_LOG_CONTEXT_STATE_IDLE);
+
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        InterlockedCompareExchange(&context->HwQueueGpuActiveCount, 0, 0) > 0) {
+        ULONG i;
+        LARGE_INTEGER delay;
+
+        (VOID)InterlockedIncrement(&adapter->SuspendContextWaitCount);
+        delay.QuadPart = -1000LL; /* 100 us */
+        for (i = 0u; i < 20u; i++) {
+            if (InterlockedCompareExchange(
+                    &context->HwQueueGpuActiveCount, 0, 0) <= 0 ||
+                adapter->Stopping || adapter->PnpRetainedStop ||
+                InterlockedCompareExchange(&adapter->AdapterWedged, 0, 0) != 0 ||
+                InterlockedCompareExchange(&adapter->CompletionPoisoned, 0, 0) != 0) {
+                break;
+            }
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
+        delay.QuadPart = -10000LL; /* 1 ms */
+        for (i = 0u; i < 1500u; i++) {
+            if (InterlockedCompareExchange(
+                    &context->HwQueueGpuActiveCount, 0, 0) <= 0 ||
+                adapter->Stopping || adapter->PnpRetainedStop ||
+                InterlockedCompareExchange(&adapter->AdapterWedged, 0, 0) != 0 ||
+                InterlockedCompareExchange(&adapter->CompletionPoisoned, 0, 0) != 0) {
+                break;
+            }
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
+        if (InterlockedCompareExchange(&context->HwQueueGpuActiveCount, 0, 0) > 0) {
+            (VOID)InterlockedIncrement(&adapter->SuspendContextTimeoutCount);
+        }
+    }
+
     /* Returning STATUS_SUCCESS completes suspend synchronously in dxgmms2
      * (0x14003a708..0x14003a778); DXGK_INTERRUPT_SUSPEND_CONTEXT_COMPLETED
      * is only for STATUS_PENDING. */
@@ -875,6 +1106,7 @@ NTSTATUS AgxwResumeContext(
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     PAGXW_CONTEXT context;
+    KIRQL oldIrql;
 
     if (adapter == NULL || Args == NULL || Args->hContext == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -882,7 +1114,12 @@ NTSTATUS AgxwResumeContext(
     if (context->Magic != AGXW_CONTEXT_MAGIC || context->Adapter != adapter)
         return STATUS_INVALID_HANDLE;
 
+    KeAcquireSpinLock(&adapter->HwQueueRingLock, &oldIrql);
     context->Suspended = FALSE;
+    (VOID)InterlockedExchange(&context->SuspendedFlag, 0);
+    KeReleaseSpinLock(&adapter->HwQueueRingLock, oldIrql);
+    KeSetEvent(&adapter->HwQueueWorkerWakeEvent, IO_NO_INCREMENT, FALSE);
+
     (VOID)InterlockedIncrement(&adapter->ResumeContextCount);
     AgxwHwSchedLogContextState(
         adapter, context->NodeOrdinal, (HANDLE)context,

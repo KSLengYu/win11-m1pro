@@ -4645,6 +4645,9 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG HwQueueNotifyFailCount;
     volatile LONG HwQueueFirstDiagFlushed;
     volatile LONG HwQueueDiagDirty;
+    volatile LONG SuspendContextWaitCount;
+    volatile LONG SuspendContextTimeoutCount;
+    volatile LONG HwQueueAbandonCount;
 #endif
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
@@ -5391,6 +5394,8 @@ typedef struct _AGXW_CONTEXT {
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
     BOOLEAN HwQueueSupported;
     BOOLEAN Suspended;
+    volatile LONG SuspendedFlag;
+    volatile LONG HwQueueGpuActiveCount;
     volatile LONG HwQueueCount;
     DXGK_SCHEDULING_PRIORITY_BAND PriorityBand;
     INT RealtimeBandPriorityLevel;
@@ -6966,7 +6971,10 @@ VOID AgxwHwQueueNotifyMonitoredFencePassive(
     _In_ UINT NodeOrdinal);
 VOID AgxwHwQueueExecuteItemPassive(
     _Inout_ PAGXW_ADAPTER Adapter,
-    _Inout_ PAGXW_HWQ_RING_ITEM Item);
+    _Inout_ PAGXW_HWQ_RING_ITEM Item,
+    _In_ BOOLEAN ContextActiveCounted);
+VOID AgxwContextGpuActiveDec(_Inout_ PAGXW_CONTEXT Context);
+VOID AgxwHwQueueAbandonAllTags(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwHwSchedLogContextState(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ UINT NodeOrdinal,
@@ -7539,6 +7547,9 @@ NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     uint64_t Token,
     _In_ BOOLEAN Succeeded);
+NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackForAbandonLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    uint64_t Token);
 NTSTATUS AgxwQueueSubmitBackingRetireTokenLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     uint64_t Token);

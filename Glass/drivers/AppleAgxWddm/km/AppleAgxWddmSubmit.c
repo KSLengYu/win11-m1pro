@@ -3477,10 +3477,12 @@ NTSTATUS AgxwSubmitCommandVirtual(
 /* Runs strictly at PASSIVE_LEVEL on AgxwHwQueueWorkerThread. */
 VOID AgxwHwQueueExecuteItemPassive(
     _Inout_ PAGXW_ADAPTER Adapter,
-    _Inout_ PAGXW_HWQ_RING_ITEM Item)
+    _Inout_ PAGXW_HWQ_RING_ITEM Item,
+    _In_ BOOLEAN ContextActiveCounted)
 {
     PAGXW_HWQUEUE hwq;
     PAGXW_CONTEXT context;
+    PAGXW_CONTEXT activeCtx = NULL;
     UINT nodeOrdinal = AGXW_NODE_3D;
     PVOID privPtr;
     DXGKARG_SUBMITCOMMANDVIRTUAL virt;
@@ -3499,6 +3501,9 @@ VOID AgxwHwQueueExecuteItemPassive(
         return;
     }
     context = hwq->Context;
+    if (ContextActiveCounted) {
+        activeCtx = context;
+    }
     nodeOrdinal = context->NodeOrdinal;
     privPtr = Item->HeapPriv != NULL
                   ? Item->HeapPriv
@@ -3519,6 +3524,8 @@ VOID AgxwHwQueueExecuteItemPassive(
             Adapter, hwq, Item->ProgressFenceId,
             Item->ProgressFenceCpuVa, nodeOrdinal);
         (VOID)InterlockedDecrement(&hwq->InFlightCount);
+        if (activeCtx != NULL)
+            AgxwContextGpuActiveDec(activeCtx);
         return;
     }
     if (Item->Flags.Paging || Item->Flags.ContextSwitch ||
@@ -3527,12 +3534,16 @@ VOID AgxwHwQueueExecuteItemPassive(
          agxw_submit_user_present_classify(
              (uint32_t)Item->Flags.Value, 0,
              (uint64_t)Item->DmaBufferSize) != AGXW_USER_PRESENT_NOT_OURS) ||
-        hwq->Destroying || !AgxwSubmitDrainGateAcquire(Adapter)) {
+        hwq->Destroying ||
+        InterlockedCompareExchange(&Adapter->AdapterWedged, 0, 0) != 0 ||
+        !AgxwSubmitDrainGateAcquire(Adapter)) {
         (VOID)InterlockedIncrement(&Adapter->HwQueuePathACount);
         AgxwHwQueueSignalFences(
             Adapter, hwq, Item->ProgressFenceId,
             Item->ProgressFenceCpuVa, nodeOrdinal);
         (VOID)InterlockedDecrement(&hwq->InFlightCount);
+        if (activeCtx != NULL)
+            AgxwContextGpuActiveDec(activeCtx);
         return;
     }
 
@@ -3565,6 +3576,8 @@ VOID AgxwHwQueueExecuteItemPassive(
             Adapter, hwq, Item->ProgressFenceId,
             Item->ProgressFenceCpuVa, nodeOrdinal);
         (VOID)InterlockedDecrement(&hwq->InFlightCount);
+        if (activeCtx != NULL)
+            AgxwContextGpuActiveDec(activeCtx);
         return;
     }
 
@@ -3604,6 +3617,8 @@ VOID AgxwHwQueueExecuteItemPassive(
             Adapter, hwq, Item->ProgressFenceId,
             Item->ProgressFenceCpuVa, nodeOrdinal);
         (VOID)InterlockedDecrement(&hwq->InFlightCount);
+        if (activeCtx != NULL)
+            AgxwContextGpuActiveDec(activeCtx);
         return;
     }
 

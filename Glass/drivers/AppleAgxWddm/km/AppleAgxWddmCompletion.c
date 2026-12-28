@@ -5044,9 +5044,8 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
             break;
         if (result != AGXW_COMPLETION_OK)
             return STATUS_DEVICE_HARDWARE_ERROR;
-        status = AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
-            Adapter, notification.token,
-            notification.succeeded ? TRUE : FALSE);
+        status = AgxwQueueSubmitBackingFinalizeWritebackForAbandonLocked(
+            Adapter, notification.token);
         if (!NT_SUCCESS(status)) {
             cancel_result = agxw_completion_notification_cancel(
                 &Adapter->CompletionStore, &notification);
@@ -5084,6 +5083,9 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
     if (InterlockedCompareExchange(
             &Adapter->AcceptedSubmissionCount, 0, 0) != 0)
         return STATUS_DEVICE_HARDWARE_ERROR;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    AgxwHwQueueAbandonAllTags(Adapter);
+#endif
 
     /* TDR retains CPU-completed cleanup paging. PnP stop discards the entire
      * old scheduler epoch: no delayed terminal may be delivered after the

@@ -24,7 +24,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Biometric
 ClassGuid   = {53D29EF7-377C-4D14-864B-EB3A85769359}
 Provider    = %ProviderName%
-DriverVer   = 12/23/2026,0.2.0.5
+DriverVer   = 12/28/2026,0.2.0.6
 CatalogFile = AppleMesaBio.cat
 PnpLockdown = 1
 

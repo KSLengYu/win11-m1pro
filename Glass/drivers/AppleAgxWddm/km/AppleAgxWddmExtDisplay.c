@@ -157,6 +157,8 @@ static VOID AgxwExtLatchPendingPresentId(
     }
 }
 
+static volatile LONG64 g_AgxwExtVsyncLastNotifyQpc;
+
 static VOID AgxwExtDeliverVsync(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ ULONG64 PresentId,
@@ -209,6 +211,8 @@ static VOID AgxwExtDeliverVsync(
                 KeStallExecutionProcessor(20u);
             }
             if (NT_SUCCESS(St) && CallbackOk && N.Notified) {
+                (VOID)InterlockedExchange64(
+                    &g_AgxwExtVsyncLastNotifyQpc, AgxwQpcAnyIrql());
                 (VOID)AgxwCompletionQueueDpc(Adapter);
                 (VOID)InterlockedIncrement64(&Adapter->ExtPipe.VsyncCount);
                 Delivered = TRUE;
@@ -282,6 +286,8 @@ static VOID AgxwExtDeliverVsync(
         KeStallExecutionProcessor(20u);
     }
     if (NT_SUCCESS(St) && CallbackOk && N.Notified) {
+        (VOID)InterlockedExchange64(
+            &g_AgxwExtVsyncLastNotifyQpc, AgxwQpcAnyIrql());
         (VOID)AgxwCompletionQueueDpc(Adapter);
         (VOID)InterlockedIncrement64(&Adapter->ExtPipe.VsyncCount);
     }
@@ -325,7 +331,6 @@ static VOID AgxwExtVsyncArmAtLocked(
     LONGLONG Delay;
 
     if (Adapter->ExtPipe.VsyncTimer == NULL || Freq <= 0 ||
-        InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0 ||
         InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) == 0 ||
         InterlockedCompareExchange(&Adapter->ExtPipe.Stopping, 0, 0) != 0) {
         return;
@@ -343,7 +348,6 @@ static VOID AgxwExtVsyncArmAtLocked(
     TimerParams.NoWakeTolerance = 0;
     (VOID)ExSetTimer(Adapter->ExtPipe.VsyncTimer, -Delay, 0, &TimerParams);
     if (InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) == 0 ||
-        InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0 ||
         InterlockedCompareExchange(&Adapter->ExtPipe.Stopping, 0, 0) != 0) {
         (VOID)ExCancelTimer(Adapter->ExtPipe.VsyncTimer, NULL);
     }
@@ -972,13 +976,27 @@ static VOID AgxwExtProcessFlipSlot(
             (VOID)InterlockedIncrement64(&Adapter->ExtPipe.FlipCount);
             if (Slot->FlipImmediate ||
                 InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0) {
-                AgxwExtDeliverVsync(
-                    Adapter,
-                    (Mpo.Kind == AGXW_DISPLAY_MPO3) ? Mpo.PresentId : 0u,
-                    EffectivePa,
-                    FALSE);
+                BOOLEAN ExtActive =
+                    (InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) != 0);
+                LONG64 LastNotify =
+                    InterlockedCompareExchange64(&g_AgxwExtVsyncLastNotifyQpc, 0, 0);
+                LONGLONG NowQpc = AgxwQpcAnyIrql();
+                LONGLONG PeriodQpc =
+                    (Period > 0 && Freq > 0) ? AgxwExtVsyncPeriodQpc(Period, Freq) : 0;
+                BOOLEAN TooSoon =
+                    (ExtActive && LastNotify > 0 && NowQpc > LastNotify &&
+                     PeriodQpc > 0 && (NowQpc - LastNotify) < (PeriodQpc / 2));
+
                 if (Mpo.Kind == AGXW_DISPLAY_MPO3 && Mpo.PresentId != 0u) {
+                    if (ExtActive && TooSoon &&
+                        InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) != 0) {
+                        AgxwExtLatchPendingPresentId(Adapter, Mpo.PresentId);
+                    } else {
+                        AgxwExtDeliverVsync(Adapter, Mpo.PresentId, EffectivePa, FALSE);
+                    }
                     MpoNotified = TRUE;
+                } else if (!TooSoon) {
+                    AgxwExtDeliverVsync(Adapter, 0u, EffectivePa, FALSE);
                 }
             } else {
                 if (Mpo.Kind == AGXW_DISPLAY_MPO3 && Mpo.PresentId != 0u) {
@@ -1002,11 +1020,19 @@ static VOID AgxwExtProcessFlipSlot(
 
 Done:
     if (!MpoNotified && Mpo.Kind == AGXW_DISPLAY_MPO3 && Mpo.PresentId != 0u) {
-        /* Never strand a DWM MPO3 PresentId on a failed or early-exit flip. */
-        LONGLONG EffectivePa = (PrimaryAddress.QuadPart != 0)
-                                   ? PrimaryAddress.QuadPart
-                                   : InterlockedCompareExchange64(&Adapter->ExtPipe.DisplayedAddress, 0, 0);
-        AgxwExtDeliverVsync(Adapter, Mpo.PresentId, EffectivePa, TRUE);
+        /* Never strand a DWM MPO3 PresentId on a failed or early-exit flip.
+         * While the external pipe is active and VSync is running, coalesce onto
+         * the next VSync tick instead of firing an out-of-phase <1 ms spike. */
+        if (InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) != 0 &&
+            InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) != 0 &&
+            InterlockedCompareExchange(&Adapter->ExtPipe.RemovalRequested, 0, 0) == 0) {
+            AgxwExtLatchPendingPresentId(Adapter, Mpo.PresentId);
+        } else {
+            LONGLONG EffectivePa = (PrimaryAddress.QuadPart != 0)
+                                       ? PrimaryAddress.QuadPart
+                                       : InterlockedCompareExchange64(&Adapter->ExtPipe.DisplayedAddress, 0, 0);
+            AgxwExtDeliverVsync(Adapter, Mpo.PresentId, EffectivePa, TRUE);
+        }
     }
     (VOID)InterlockedExchange(&Adapter->ExtPipe.LastPresentStatus, (LONG)St);
     AgxwExtPublishDiag(Adapter, St, NeedsSnap, (ULONG)View.Format);
@@ -1129,6 +1155,21 @@ static VOID AgxwExtVsyncWorkerThreadMain(_In_ PVOID StartContext)
         if (WaitSt == STATUS_WAIT_1) {
             LONG64 PendingPid = InterlockedExchange64(
                 &Adapter->ExtPipe.PendingMpo3PresentId, 0);
+            if (PendingPid <= 0) {
+                LONG Period = InterlockedCompareExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0, 0);
+                LONG64 Freq = AgxwExtVsyncQpcFrequency();
+                LONG64 LastNotify = InterlockedCompareExchange64(&g_AgxwExtVsyncLastNotifyQpc, 0, 0);
+                LONGLONG NowQpc = AgxwQpcAnyIrql();
+                LONGLONG PeriodQpc;
+                if (Period <= 0) {
+                    Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);
+                }
+                PeriodQpc = (Period > 0 && Freq > 0) ? AgxwExtVsyncPeriodQpc(Period, Freq) : 0;
+                if (LastNotify > 0 && NowQpc > LastNotify && PeriodQpc > 0 &&
+                    (NowQpc - LastNotify) < ((PeriodQpc * 3) / 4)) {
+                    continue;
+                }
+            }
             AgxwExtDeliverVsync(
                 Adapter,
                 (PendingPid > 0) ? (ULONG64)PendingPid : 0u,
@@ -1209,11 +1250,17 @@ static VOID AgxwExtWorkerThreadMain(_In_ PVOID StartContext)
                         LONG64 DroppedPid = InterlockedExchange64(
                             &Adapter->ExtPipe.DroppedMpoPresentId, 0);
                         if (DroppedPid > 0) {
-                            AgxwExtDeliverVsync(
-                                Adapter, (ULONG64)DroppedPid,
-                                InterlockedCompareExchange64(
-                                    &Adapter->ExtPipe.DisplayedAddress, 0, 0),
-                                FALSE);
+                            if (InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) != 0 &&
+                                InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) != 0 &&
+                                InterlockedCompareExchange(&Adapter->ExtPipe.RemovalRequested, 0, 0) == 0) {
+                                AgxwExtLatchPendingPresentId(Adapter, (ULONG64)DroppedPid);
+                            } else {
+                                AgxwExtDeliverVsync(
+                                    Adapter, (ULONG64)DroppedPid,
+                                    InterlockedCompareExchange64(
+                                        &Adapter->ExtPipe.DisplayedAddress, 0, 0),
+                                    FALSE);
+                            }
                             continue;
                         }
                         AgxwExtServiceRemoval(Adapter);

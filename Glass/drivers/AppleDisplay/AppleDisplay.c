@@ -24,6 +24,11 @@
  */
 
 #include "AppleDisplayInternal.h"
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_9)
+#define APPLE_DISPLAY_VIDPN_INTERFACE_VERSION DXGK_VIDPN_INTERFACE_VERSION_V2
+#else
+#define APPLE_DISPLAY_VIDPN_INTERFACE_VERSION DXGK_VIDPN_INTERFACE_VERSION_V1
+#endif
 #if APPLE_DISPLAY_HAS_EXT_TARGET
 static APPLE_DISPLAY_EXT_STATE g_AppleDisplayExtState;
 static BOOLEAN g_AppleDisplayExtStateInited;
@@ -1929,7 +1934,16 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     AppleDisplayPublishStartTelemetry(
         Device, APPLE_DISPLAY_START_STAGE_ENTERED, STATUS_PENDING, TRUE);
 
-    Device->DxgkInterface = *DxgkInterface;
+    {
+        SIZE_T CopyBytes = DxgkInterface->Size;
+        if (CopyBytes > sizeof(Device->DxgkInterface)) {
+            CopyBytes = sizeof(Device->DxgkInterface);
+        }
+        RtlZeroMemory(&Device->DxgkInterface, sizeof(Device->DxgkInterface));
+        if (CopyBytes > 0u) {
+            RtlCopyMemory(&Device->DxgkInterface, DxgkInterface, CopyBytes);
+        }
+    }
     /* Disarmed until the boot handshake is done. That handshake is a sequence
      * of synchronous request/reply exchanges driven from PASSIVE, and it owns
      * the FIFO for its duration. */
@@ -3432,11 +3446,17 @@ static NTSTATUS AppleDisplayExtAddTargetModes(
     uint32_t PrefW = 0u, PrefH = 0u, PrefFpsI = 0u, PrefFpsF = 0u;
     BOOLEAN HdrSupported = FALSE;
     BOOLEAN HasPref = FALSE;
+    BOOLEAN VrrSupported = FALSE;
+    uint32_t VrrMinHz = 0u;
+    uint32_t VrrMaxHz = 0u;
     uint32_t i, Added = 0u;
     NTSTATUS St = STATUS_SUCCESS;
 
     HasPref = AppleDisplayExtPickPreferredMode(Device, &PrefW, &PrefH, &PrefFpsI, &PrefFpsF, &HdrSupported);
     ExAcquireFastMutex(&AppleDisplayExtGet(Device)->Lock);
+    VrrSupported = AppleDisplayExtGet(Device)->VrrSupported;
+    VrrMinHz = AppleDisplayExtGet(Device)->VrrMinHz;
+    VrrMaxHz = AppleDisplayExtGet(Device)->VrrMaxHz;
     Count = AppleDisplayExtGet(Device)->ModeCount;
     if (Count > APPLE_DISPEXT_MAX_MODES) Count = APPLE_DISPEXT_MAX_MODES;
     if (Count > 0u) {
@@ -3458,6 +3478,19 @@ static NTSTATUS AppleDisplayExtAddTargetModes(
         Mode->WireFormatAndPreference.YCbCr422 = 0u;
         Mode->WireFormatAndPreference.YCbCr420 = 0u;
         Mode->WireFormatAndPreference.Intensity = 0u;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_9)
+        {
+            uint32_t ModeHz = AppleDisplayExtMilliHz(PrefFpsI, PrefFpsF) / 1000u;
+            if (VrrSupported && VrrMaxHz > VrrMinHz && VrrMinHz >= 24u &&
+                ModeHz >= VrrMinHz && ModeHz <= VrrMaxHz + 1u) {
+                Mode->MinimumVSyncFreq.Numerator = VrrMinHz;
+                Mode->MinimumVSyncFreq.Denominator = 1u;
+            } else {
+                Mode->MinimumVSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+                Mode->MinimumVSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+            }
+        }
+#endif
         St = ModeSetInterface->pfnAddMode(hModeSet, Mode);
         if (!NT_SUCCESS(St)) {
             (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);
@@ -3493,6 +3526,19 @@ static NTSTATUS AppleDisplayExtAddTargetModes(
         Mode->WireFormatAndPreference.YCbCr422 = 0u;
         Mode->WireFormatAndPreference.YCbCr420 = 0u;
         Mode->WireFormatAndPreference.Intensity = 0u;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_9)
+        {
+            uint32_t ModeHz = AppleDisplayExtMilliHz(Copy[i].FpsInt, Copy[i].FpsFrac) / 1000u;
+            if (VrrSupported && VrrMaxHz > VrrMinHz && VrrMinHz >= 24u &&
+                ModeHz >= VrrMinHz && ModeHz <= VrrMaxHz + 1u) {
+                Mode->MinimumVSyncFreq.Numerator = VrrMinHz;
+                Mode->MinimumVSyncFreq.Denominator = 1u;
+            } else {
+                Mode->MinimumVSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+                Mode->MinimumVSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+            }
+        }
+#endif
         St = ModeSetInterface->pfnAddMode(hModeSet, Mode);
         if (!NT_SUCCESS(St)) {
             (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);
@@ -5767,7 +5813,7 @@ static NTSTATUS AppleDisplayIsSupportedVidPnInner(
     }
 
     Status = Device->DxgkInterface.DxgkCbQueryVidPnInterface(
-        pIsSupportedVidPn->hDesiredVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1,
+        pIsSupportedVidPn->hDesiredVidPn, APPLE_DISPLAY_VIDPN_INTERFACE_VERSION,
         &VidPnInterface);
     if (!NT_SUCCESS(Status)) {
         return Status;
@@ -6003,7 +6049,7 @@ static NTSTATUS AppleDisplayRecommendFunctionalVidPn(
      * the single target mode (from the same helpers cofunc uses, so the pair
      * matches IsSupportedVidPn/CommitVidPn exactly). */
     Status = Device->DxgkInterface.DxgkCbQueryVidPnInterface(
-        hVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1, &VidPnInterface);
+        hVidPn, APPLE_DISPLAY_VIDPN_INTERFACE_VERSION, &VidPnInterface);
     if (!NT_SUCCESS(Status)) {
         goto Done;
     }
@@ -6371,6 +6417,10 @@ static NTSTATUS AppleDisplayAddOneTargetModeForRefresh(
     Mode->WireFormatAndPreference.YCbCr420 = 0u;
     Mode->WireFormatAndPreference.Intensity = 0u;
 #endif
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_9)
+    Mode->MinimumVSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    Mode->MinimumVSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+#endif
     Status = ModeSetInterface->pfnAddMode(hModeSet, Mode);
     if (RawAddStatus != NULL) {
         *RawAddStatus = Status;
@@ -6718,7 +6768,7 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModalityInner(
     }
     *FailStep = APPLE_DISPLAY_ENUM_STEP_QUERY_VIDPN_INTERFACE;
     Status = Device->DxgkInterface.DxgkCbQueryVidPnInterface(
-        pEnumCofuncModality->hConstrainingVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1,
+        pEnumCofuncModality->hConstrainingVidPn, APPLE_DISPLAY_VIDPN_INTERFACE_VERSION,
         &VidPnInterface);
     if (!NT_SUCCESS(Status)) {
         return Status;
@@ -7239,7 +7289,7 @@ static NTSTATUS AppleDisplayCommitVidPnCore(
         return STATUS_INVALID_PARAMETER;
     }
     Status = Device->DxgkInterface.DxgkCbQueryVidPnInterface(
-        pCommitVidPn->hFunctionalVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1,
+        pCommitVidPn->hFunctionalVidPn, APPLE_DISPLAY_VIDPN_INTERFACE_VERSION,
         &VidPnInterface);
     if (!NT_SUCCESS(Status)) {
         return Status;

@@ -130,7 +130,9 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * mismatch that produced STATUS_REVISION_MISMATCH when the two last
      * disagreed in the other direction.
      */
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_9)
+    caps->WDDMVersion = DXGKDDI_WDDMv2_9;
+#elif (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
     caps->WDDMVersion = DXGKDDI_WDDMv2_7;
 #else
     caps->WDDMVersion = DXGKDDI_WDDMv2_4;
@@ -4414,11 +4416,15 @@ static NTSTATUS AgxwQueryDisplayDriverCapsExtension(
     caps = (DXGK_DISPLAY_DRIVERCAPS_EXTENSION *)Query->pOutputData;
     RtlZeroMemory(caps, Query->OutputDataSize);
 
+    caps->VirtualModeSupport = 1u;
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_5)
     caps->HdrARGB10ScanoutSupport = 1u;
 #endif
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
     caps->Hdr10MetadataSupport = 1u;
+#endif
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_9)
+    caps->VirtualRefreshRateSupport = 1u;
 #endif
     return STATUS_SUCCESS;
 }
@@ -4646,7 +4652,11 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
         } else {
             DXGK_WDDMDEVICECAPS *wc = (DXGK_WDDMDEVICECAPS *)Query->pOutputData;
             RtlZeroMemory(wc, Query->OutputDataSize);
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_9)
+            wc->WDDMVersion = DXGKDDI_WDDMv2_9;
+#else
             wc->WDDMVersion = DXGKDDI_WDDMv2_7;
+#endif
             status = STATUS_SUCCESS;
         }
         break;

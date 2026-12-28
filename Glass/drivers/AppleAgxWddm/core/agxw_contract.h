@@ -3371,14 +3371,21 @@ enum agxw_alloc_flags {
 _Static_assert((AGXW_ALLOC_FLAGS_ALL & AGXW_ALLOC_LINEAR_TIGHT) == 0,
                "LINEAR_TIGHT is reserved until the kernel checks its layout");
 
-/* Row stride in bytes for a linear standard surface of this width. */
-static inline uint32_t agxw_alloc_pitch(uint32_t width, uint32_t flags)
+/* Row stride in bytes for a linear standard surface of this width and bpp. */
+static inline uint32_t agxw_alloc_pitch_bpp(uint32_t width, uint32_t bpp,
+                                            uint32_t flags)
 {
-    const uint32_t pitch = width * 4u;
+    const uint32_t pitch = width * bpp;
 
     return (flags & AGXW_ALLOC_PITCH_ALIGN128) != 0u
                ? ((pitch + 127u) & ~127u)
                : pitch;
+}
+
+/* Row stride in bytes for a linear standard surface of this width. */
+static inline uint32_t agxw_alloc_pitch(uint32_t width, uint32_t flags)
+{
+    return agxw_alloc_pitch_bpp(width, 4u, flags);
 }
 
 _Static_assert((AGXW_ALLOC_FLAGS_ALL & AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP) == 0,

@@ -5315,7 +5315,11 @@ static NTSTATUS AgxwQueryAdapterInfoDdi(const HANDLE hAdapter,
             DXGK_WDDMDEVICECAPS *wc =
                 (DXGK_WDDMDEVICECAPS *)pQueryAdapterInfo->pOutputData;
             RtlZeroMemory(wc, pQueryAdapterInfo->OutputDataSize);
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_9)
+            wc->WDDMVersion = DXGKDDI_WDDMv2_9;
+#else
             wc->WDDMVersion = DXGKDDI_WDDMv2_7;
+#endif
         }
         return STATUS_SUCCESS;
     }
@@ -5406,10 +5410,14 @@ static NTSTATUS AgxwStandardAllocationGeometry(
     }
 
     /* AppleDisplay's proven linear scanout contract is BGRA32 with stride
-     * width*4.  The same layout is used for lockable shadow/staging/GDI
-     * allocations so that a later Present copy has no format-dependent pitch
-     * conversion. */
-    pitch = (uint64_t)width * UINT64_C(4);
+     * width*4 (and FP16 scRGB uses width*8). The same layout is used for
+     * lockable shadow/staging/GDI allocations so that a later Present copy
+     * has no format-dependent pitch conversion. */
+    {
+        const uint64_t bpp =
+            (*Format == D3DDDIFMT_A16B16G16R16F) ? UINT64_C(8) : UINT64_C(4);
+        pitch = (uint64_t)width * bpp;
+    }
     rows = (uint64_t)height;
     if (PitchAligned128 != NULL) {
         *PitchAligned128 = crossAdapter ? TRUE : FALSE;

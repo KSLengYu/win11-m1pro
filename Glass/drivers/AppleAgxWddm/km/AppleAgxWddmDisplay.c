@@ -1964,6 +1964,11 @@ static VOID AgxwDisplayAccountRetirementPublished(
     (VOID)InterlockedExchange64(&Adapter->PresentArmNotifyQpc, NotifyQpc);
 }
 
+static volatile LONG64 g_AgxwVsyncLastNotifyQpc;
+static volatile LONG64 g_AgxwVsyncQpcFrequency;
+static LONG64 AgxwVsyncQpcFrequency(VOID);
+static LONGLONG AgxwVsyncPeriodQpc(LONG Period100ns, LONG64 Freq);
+
 static BOOLEAN AgxwDisplayNotifyMpo3PresentId(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG64 PresentId)
 {
@@ -2023,6 +2028,7 @@ static BOOLEAN AgxwDisplayNotifyMpo3PresentId(
             &Adapter->DisplayMpoTypedNotifyFailureCount);
         return FALSE;
     }
+    (VOID)InterlockedExchange64(&g_AgxwVsyncLastNotifyQpc, AgxwQpcAnyIrql());
     (VOID)AgxwCompletionQueueDpc(Adapter);
     (VOID)InterlockedIncrement(&Adapter->DisplayMpoTypedNotifyCount);
     AgxwDisplayAccountRetirementPublished(
@@ -2052,8 +2058,19 @@ static BOOLEAN AgxwDisplayPublishLatchedMpoState(
          * waits behind it in the pending slot. */
         LONG64 generation = InterlockedCompareExchange64(
             &Adapter->DisplayFlipCompletedGeneration, 0, 0);
+        LONG64 freq = AgxwVsyncQpcFrequency();
+        LONG period100ns = InterlockedCompareExchange(
+            &Adapter->DisplayVsyncPeriod100ns, 0, 0);
+        LONGLONG periodQpc =
+            (period100ns > 0 && freq > 0) ? AgxwVsyncPeriodQpc(period100ns, freq) : 0;
+        LONG64 lastNotify = InterlockedCompareExchange64(&g_AgxwVsyncLastNotifyQpc, 0, 0);
+        LONGLONG nowQpc = AgxwQpcAnyIrql();
+        BOOLEAN tooSoon =
+            (lastNotify > 0 && nowQpc > lastNotify && periodQpc > 0 &&
+             (nowQpc - lastNotify) < (periodQpc / 4));
 
-        if (!AgxwDisplayFlipDropOwedBefore(Adapter, generation) &&
+        if (!tooSoon &&
+            !AgxwDisplayFlipDropOwedBefore(Adapter, generation) &&
             AgxwDisplayNotifyMpo3PresentId(Adapter, State->PresentId)) {
             mpo3_notified = TRUE;
         } else {
@@ -2070,7 +2087,18 @@ static BOOLEAN AgxwDisplayPublishLatchedMpoState(
 #else
     /* a254ea6f's form. */
     if (State->Kind == AGXW_DISPLAY_MPO3 && State->PresentId != 0u) {
-        if (AgxwDisplayNotifyMpo3PresentId(Adapter, State->PresentId)) {
+        LONG64 freq = AgxwVsyncQpcFrequency();
+        LONG period100ns = InterlockedCompareExchange(
+            &Adapter->DisplayVsyncPeriod100ns, 0, 0);
+        LONGLONG periodQpc =
+            (period100ns > 0 && freq > 0) ? AgxwVsyncPeriodQpc(period100ns, freq) : 0;
+        LONG64 lastNotify = InterlockedCompareExchange64(&g_AgxwVsyncLastNotifyQpc, 0, 0);
+        LONGLONG nowQpc = AgxwQpcAnyIrql();
+        BOOLEAN tooSoon =
+            (lastNotify > 0 && nowQpc > lastNotify && periodQpc > 0 &&
+             (nowQpc - lastNotify) < (periodQpc / 4));
+
+        if (!tooSoon && AgxwDisplayNotifyMpo3PresentId(Adapter, State->PresentId)) {
             mpo3_notified = TRUE;
         } else {
             (VOID)InterlockedExchange64(
@@ -2534,8 +2562,28 @@ RetryNotify:
                     &adapter->DisplayVsyncNotifyMpo2Count);
             }
             goto WorkerDone;
-        } else if (InterlockedCompareExchange(
-                       &adapter->DisplayVsyncLegacyEnabled, 0, 0) != 0) {
+        } else {
+            LONG64 dispAddr = InterlockedCompareExchange64(
+                &adapter->DisplayFlipDisplayedAddress, 0, 0);
+            LONG64 lastAddr = InterlockedCompareExchange64(
+                &adapter->DisplayVsyncLastReportedAddress, 0, 0);
+            if (dispAddr == lastAddr) {
+                LONG64 freq = AgxwVsyncQpcFrequency();
+                LONG period100ns = InterlockedCompareExchange(
+                    &adapter->DisplayVsyncPeriod100ns, 0, 0);
+                LONGLONG periodQpc =
+                    (period100ns > 0 && freq > 0) ? AgxwVsyncPeriodQpc(period100ns, freq) : 0;
+                LONG64 lastNotify =
+                    InterlockedCompareExchange64(&g_AgxwVsyncLastNotifyQpc, 0, 0);
+                LONGLONG nowQpc = AgxwQpcAnyIrql();
+                if (lastNotify > 0 && nowQpc > lastNotify && periodQpc > 0 &&
+                    (nowQpc - lastNotify) < ((periodQpc * 3) / 4)) {
+                    goto WorkerDone;
+                }
+            }
+        }
+        if (InterlockedCompareExchange(
+                &adapter->DisplayVsyncLegacyEnabled, 0, 0) != 0) {
             notify.Data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
             notify.Data.CrtcVsync.VidPnTargetId =
                 APPLE_DISPLAY_VIDPN_TARGET_ID;
@@ -2656,6 +2704,7 @@ RetryNotify:
         }
         if (NT_SUCCESS(synchronizeStatus) && callbackResult &&
             notify.Notified) {
+            (VOID)InterlockedExchange64(&g_AgxwVsyncLastNotifyQpc, AgxwQpcAnyIrql());
             /* DxgkCbQueueDpc is legal at any IRQL, but do not request it
              * inside the synchronized DIRQL callback.  Two consecutive
              * 0.1.627 boots failed with ATTEMPTED_SWITCH_FROM_DPC (0xB8):
@@ -2677,7 +2726,12 @@ WorkerDone:
      * bit 1 and re-notify, or transition to 0 only when no retirement is owed. */
     for (;;) {
         LONG cur = InterlockedCompareExchange(&adapter->DisplayVsyncWorkQueued, 0, 0);
-        if ((cur & 2) != 0 && notifyLoops < 3u && AgxwDisplayVsyncCanNotify(adapter)) {
+        BOOLEAN owedNewCompletion =
+            (InterlockedCompareExchange(&adapter->DisplayMpo3CompletionPending, 0, 0) != 0) ||
+            (InterlockedCompareExchange64(&adapter->DisplayFlipDisplayedAddress, 0, 0) !=
+             InterlockedCompareExchange64(&adapter->DisplayVsyncLastReportedAddress, 0, 0));
+        if ((cur & 2) != 0 && owedNewCompletion && notifyLoops < 3u &&
+            AgxwDisplayVsyncCanNotify(adapter)) {
             if (InterlockedCompareExchange(&adapter->DisplayVsyncWorkQueued, 1, cur) == cur) {
                 notifyLoops++;
                 goto RetryNotify;
@@ -2721,7 +2775,6 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
  * decoders; one display adapter per system.  Performance-counter due point
  * of the armed tick. */
 static volatile LONG64 g_AgxwVsyncNextDueQpc;
-static volatile LONG64 g_AgxwVsyncQpcFrequency;
 /* V7: serializes "read due point, decide, store, ExSetTimer" across the timer
  * callback, the swap-completion re-phase and ControlInterrupt(enable), so the
  * last due point stored is the one armed and an older callback cannot

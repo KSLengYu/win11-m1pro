@@ -61,10 +61,10 @@
  * AppleAgxWddmHwSched.c now holds that family behind a 2.2 guard so the next
  * uplift is a change to this one number rather than new code.
  */
-#define AGXW_DDI_INTERFACE_VERSION 0xC004
+#define AGXW_DDI_INTERFACE_VERSION 0xE003
 #if defined(DXGKDDI_INTERFACE_VERSION)
 #if DXGKDDI_INTERFACE_VERSION != AGXW_DDI_INTERFACE_VERSION
-#error AppleAgxWddm must be compiled with the WDDM 2.7 DDI interface
+#error AppleAgxWddm must be compiled with the WDDM 2.9 DDI interface
 #endif
 #else
 #define DXGKDDI_INTERFACE_VERSION AGXW_DDI_INTERFACE_VERSION
@@ -74,8 +74,8 @@
 #include <dispmprt.h>
 
 _Static_assert(DXGKDDI_INTERFACE_VERSION ==
-                   DXGKDDI_INTERFACE_VERSION_WDDM2_7,
-               "AppleAgxWddm DDI table must be WDDM 2.7");
+                   DXGKDDI_INTERFACE_VERSION_WDDM2_9,
+               "AppleAgxWddm DDI table must be WDDM 2.9");
 
 #include "agxw_contract.h"
 #include "agxw_dma_copy.h"
@@ -5146,7 +5146,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> +0x20 at TdrInPlaceRecoveryStage/Identity and +0x40 across post-Display
  *    fields after PR #121 DCP S2R fields and ASCWrap v8 mailbox_read/write_pair
  *    in asi_direct_session_ops. */
-#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_9)
+#define AGXW_ADAPTER_W27_DELTA 0xe0u
+#elif (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_7)
 #define AGXW_ADAPTER_W27_DELTA 0x30u
 #else
 #define AGXW_ADAPTER_W27_DELTA 0u

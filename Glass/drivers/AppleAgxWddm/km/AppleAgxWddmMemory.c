@@ -6500,7 +6500,10 @@ ULONG AgxwDisplayAllocationStride(
     allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
     if (allocation == NULL || allocation->Width == 0u)
         return 0u;
-    return agxw_alloc_pitch(allocation->Width, allocation->Plan.flags);
+    return agxw_alloc_pitch_bpp(
+        allocation->Width,
+        (allocation->Format == D3DDDIFMT_A16B16G16R16F) ? 8u : 4u,
+        allocation->Plan.flags);
 }
 
 _Use_decl_annotations_
@@ -7335,9 +7338,11 @@ static NTSTATUS AgxwCreateAllocationImpl(
             width == 0 || height == 0 ||
             (format != D3DDDIFMT_A8R8G8B8 && format != D3DDDIFMT_X8R8G8B8 &&
              format != D3DDDIFMT_A8B8G8R8 && format != D3DDDIFMT_A2B10G10R10 &&
-             format != D3DDDIFMT_A2R10G10B10))
+             format != D3DDDIFMT_A2R10G10B10 &&
+             format != D3DDDIFMT_A16B16G16R16F))
             return STATUS_INVALID_PARAMETER;
-        pitch = agxw_alloc_pitch(width, plan.flags);
+        pitch = agxw_alloc_pitch_bpp(
+            width, (format == D3DDDIFMT_A16B16G16R16F) ? 8u : 4u, plan.flags);
         bytes = pitch * height;
         if (pitch == 0 || bytes == 0 || bytes > plan.allocation_size ||
             bytes > UINT64_MAX - AGXW_WDDM_LARGE_PAGE_MASK ||

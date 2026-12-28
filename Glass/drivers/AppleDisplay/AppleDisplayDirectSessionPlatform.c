@@ -1181,6 +1181,18 @@ static NTSTATUS J813sOpenParamsKey(ACCESS_MASK Access, PHANDLE OutKey)
         if (NT_SUCCESS(Status))
             return Status;
     }
+    if ((Access & KEY_SET_VALUE) != 0u) {
+        UNICODE_STRING Path;
+        OBJECT_ATTRIBUTES Attr;
+        ULONG Disp = 0u;
+
+        RtlInitUnicodeString(&Path, kPaths[0]);
+        InitializeObjectAttributes(&Attr, &Path,
+                                   OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                                   NULL, NULL);
+        return ZwCreateKey(OutKey, Access, &Attr, 0, NULL,
+                           REG_OPTION_NON_VOLATILE, &Disp);
+    }
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 

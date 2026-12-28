@@ -43,7 +43,7 @@
  * AppleAgxWddm.h static-asserts it against its own pin; that assertion is the
  * mechanism that makes them move together, not this comment.
  */
-#define APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0xC004
+#define APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0xE003
 #ifndef APPLE_DISPLAY_USE_WDDM22_TIMINGS
 #define APPLE_DISPLAY_USE_WDDM22_TIMINGS 1
 #endif
@@ -53,7 +53,7 @@
 #if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY) || defined(APPLE_AGX_WDDM_H)
 #if defined(DXGKDDI_INTERFACE_VERSION)
 #if DXGKDDI_INTERFACE_VERSION != APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION
-#error Embedded AppleDisplay must use the enclosing WDDM 2.7 DDI layout
+#error Embedded AppleDisplay must use the enclosing WDDM 2.9 DDI layout
 #endif
 #else
 #define DXGKDDI_INTERFACE_VERSION \

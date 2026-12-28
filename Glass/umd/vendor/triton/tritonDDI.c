@@ -847,8 +847,6 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
         DeleteCriticalSection(&p->kmCtxLock);
         p->presentLockInit = FALSE;
     }
-    if (p->pVideoCtx) { ID3D11VideoContext_Release(p->pVideoCtx); p->pVideoCtx = NULL; }
-    if (p->pVideoDev) { ID3D11VideoDevice_Release(p->pVideoDev);  p->pVideoDev = NULL; }
     if (p->pCtx3) { ID3D11DeviceContext3_Release(p->pCtx3); p->pCtx3 = NULL; }
     if (p->pCtx2) { ID3D11DeviceContext2_Release(p->pCtx2); p->pCtx2 = NULL; }
     if (p->pCtx1) { ID3D11DeviceContext1_Release(p->pCtx1); p->pCtx1 = NULL; }
@@ -1156,16 +1154,9 @@ static HRESULT tritonCreateDeviceAllowed(D3D10DDI_HADAPTER hAdapter,
     if (FAILED(ID3D11DeviceContext1_QueryInterface(p->pCtx1, &IID_ID3D11DeviceContext3,
                                                    (void **)&p->pCtx3)))
         p->pCtx3 = NULL;
-    if (FAILED(ID3D11Device1_QueryInterface(p->pDev1, &IID_ID3D11VideoDevice,
-                                            (void **)&p->pVideoDev)))
-        p->pVideoDev = NULL;
-    if (FAILED(ID3D11DeviceContext1_QueryInterface(p->pCtx1, &IID_ID3D11VideoContext,
-                                                   (void **)&p->pVideoCtx)))
-        p->pVideoCtx = NULL;
-    TR_LOG("CreateDevice: Neptune interface tier: Device2=%s Device3=%s Context2=%s Context3=%s Video=%s/%s",
+    TR_LOG("CreateDevice: Neptune interface tier: Device2=%s Device3=%s Context2=%s Context3=%s",
            p->pDev2 ? "yes" : "no", p->pDev3 ? "yes" : "no",
-           p->pCtx2 ? "yes" : "no", p->pCtx3 ? "yes" : "no",
-           p->pVideoDev ? "yes" : "no", p->pVideoCtx ? "yes" : "no");
+           p->pCtx2 ? "yes" : "no", p->pCtx3 ? "yes" : "no");
 
     /* The present kernel context (pfnCreateContextVirtualCb) is created lazily on
      * the first present (tritonPresentEnsureKernelContext), not here: some

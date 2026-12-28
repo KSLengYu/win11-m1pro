@@ -832,6 +832,7 @@ tritonDxgiRotateResourceIdentities(
     PTRITON_RESOURCE first;
     ID3D11Resource *resource;
     D3DKMT_HANDLE kmResource, allocation;
+    D3D10DDI_HRTRESOURCE allocationRTResource;
     D3DKMT_HANDLE importAllocation, importResource;
     ID3D11Texture2D *presentStaging;
     SIZE_T presentAllocationSize;
@@ -856,10 +857,7 @@ tritonDxgiRotateResourceIdentities(
     resource = first->pResource;
     kmResource = first->hKMResource;
     allocation = first->hKMAllocation;
-    /* Do NOT rotate hAllocationRTResource: d3d11.dll binds pfnDeallocateCb(hResource)
-     * to the fixed hRTResource being destroyed by DestroyResource. Rotating it made
-     * odd-rotation swapchain teardown deallocate a sibling hRTResource and trigger
-     * DXGI_ERROR_DEVICE_RESET (0x887A0007). */
+    allocationRTResource = first->hAllocationRTResource;
     importAllocation = first->hImportAlloc;
     importResource = first->hImportResKmt;
     presentStaging = first->pPresentStaging;
@@ -878,6 +876,7 @@ tritonDxgiRotateResourceIdentities(
         a->pResource = b->pResource;
         a->hKMResource = b->hKMResource;
         a->hKMAllocation = b->hKMAllocation;
+        a->hAllocationRTResource = b->hAllocationRTResource;
         a->hImportAlloc = b->hImportAlloc;
         a->hImportResKmt = b->hImportResKmt;
         a->pPresentStaging = b->pPresentStaging;
@@ -898,6 +897,7 @@ tritonDxgiRotateResourceIdentities(
         last->pResource = resource;
         last->hKMResource = kmResource;
         last->hKMAllocation = allocation;
+        last->hAllocationRTResource = allocationRTResource;
         last->hImportAlloc = importAllocation;
         last->hImportResKmt = importResource;
         last->pPresentStaging = presentStaging;
@@ -919,8 +919,6 @@ tritonDxgiRotateResourceIdentities(
             TR_LOG("RotateResourceIdentities: rotate views FAILED "
                    "resources=%u hr=0x%08lx", args->Resources,
                    (unsigned long)hr);
-            tritonFdLog("rotate-views fail: hr=0x%08lx resources=%u",
-                        (unsigned long)hr, args->Resources);
             return hr;
         }
     }
@@ -944,15 +942,8 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
     if (pD == NULL || dst == NULL || src == NULL ||
         dst->pResource == NULL || src->pResource == NULL)
         return E_INVALIDARG;
-    if (rotate != DXGI_DDI_MODE_ROTATION_IDENTITY || flags.Convert || flags.Stretch) {
-        static volatile LONG s_blt_fail_log = 0;
-        if (InterlockedIncrement(&s_blt_fail_log) <= 16)
-            tritonFdLog("dxgi-blt fail: hr=0x%08lx rot=%u conv=%u stretch=%u",
-                        (unsigned long)DXGI_ERROR_UNSUPPORTED,
-                        (unsigned)rotate, (unsigned)flags.Convert,
-                        (unsigned)flags.Stretch);
+    if (rotate != DXGI_DDI_MODE_ROTATION_IDENTITY || flags.Convert || flags.Stretch)
         return DXGI_ERROR_UNSUPPORTED;
-    }
     if (flags.Resolve) {
         ID3D11DeviceContext1_ResolveSubresource(pD->pCtx1, dst->pResource,
             dstSubresource, src->pResource, srcSubresource, dst->Format);
@@ -969,15 +960,8 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
         if (dstRight <= dstLeft || dstBottom <= dstTop)
             return E_INVALIDARG;
         if (dstRight - dstLeft != box.right - box.left ||
-            dstBottom - dstTop != box.bottom - box.top) {
-            static volatile LONG s_blt_dim_log = 0;
-            if (InterlockedIncrement(&s_blt_dim_log) <= 16)
-                tritonFdLog("dxgi-blt fail: hr=0x%08lx rot=%u conv=%u stretch=%u (dim)",
-                            (unsigned long)DXGI_ERROR_UNSUPPORTED,
-                            (unsigned)rotate, (unsigned)flags.Convert,
-                            (unsigned)flags.Stretch);
+            dstBottom - dstTop != box.bottom - box.top)
             return DXGI_ERROR_UNSUPPORTED;
-        }
         ID3D11DeviceContext1_CopySubresourceRegion(pD->pCtx1, dst->pResource,
             dstSubresource, dstLeft, dstTop, 0, src->pResource, srcSubresource,
             &box);

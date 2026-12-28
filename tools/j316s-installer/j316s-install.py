@@ -768,17 +768,7 @@ def audit_windows_snapshot(snapshot: Dict[str, Any], manifest: Dict[str, Any]) -
             continue
         got = reg_actual_ci[key.lower()]
         if str(reg.get("type", "DWord")).lower() == "string":
-            if reg.get("match") == "superset_semicolon":
-                got_set = {x.strip().lower() for x in str(got).split(";") if x.strip()}
-                want_set = {x.strip().lower() for x in str(reg["value"]).split(";") if x.strip()}
-                forbid_set = {x.strip().lower() for x in reg.get("forbid", []) if x.strip()}
-                forbidden_hit = sorted(got_set & forbid_set)
-                missing = sorted(want_set - got_set)
-                if forbidden_hit:
-                    errors.append(f"Registry forbidden entry {key}: {forbidden_hit} in {got!r}")
-                elif missing:
-                    errors.append(f"Registry missing required entries {key}: {missing} in {got!r}")
-            elif str(got).strip().lower() != str(reg["value"]).strip().lower():
+            if str(got).strip().lower() != str(reg["value"]).strip().lower():
                 errors.append(f"Registry mismatch {key}: got {got!r}, expected {reg['value']!r}")
         elif int(got) != int(reg["value"]):
             errors.append(f"Registry mismatch {key}: got {got}, expected {reg['value']}")

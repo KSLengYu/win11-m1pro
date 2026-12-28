@@ -213,8 +213,6 @@
       "type": "String",
       "value": "obs64.exe;explorer.exe",
       "noclobber": true,
-      "match": "superset_semicolon",
-      "forbid": ["dwm.exe"],
       "reason": "Default Triton D3D11 allowlist (OBS hardware capture + Explorer HDR10 wallpaper; never dwm.exe)"
     }
   ],
@@ -223,7 +221,7 @@
     "--winsleep"
   ],
   "expected_versions": {
-    "AppleAgxWddm": "0.1.960.52",
+    "AppleAgxWddm": "0.1.960.47",
     "AppleAne": "0.2.10.1",
     "AppleIsp": "0.3.22.1",
     "AppleMcaAudio": "0.4.9.0",

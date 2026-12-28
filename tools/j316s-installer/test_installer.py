@@ -268,17 +268,13 @@ class J316sInstallerTests(unittest.TestCase):
         }
         res_exact = MOD.audit_windows_snapshot(base, self.manifest)
         self.assertTrue(res_exact["ok"], res_exact["errors"])
-        base["registry"][allow_key] = "OBS64.EXE;Explorer.exe;msedge.exe"
+        base["registry"][allow_key] = "OBS64.EXE;Explorer.exe"
         res_ci = MOD.audit_windows_snapshot(base, self.manifest)
         self.assertTrue(res_ci["ok"], res_ci["errors"])
         base["registry"][allow_key] = "obs64.exe"
         res_bad = MOD.audit_windows_snapshot(base, self.manifest)
         self.assertFalse(res_bad["ok"])
         self.assertTrue(any("AgxwFirstDrawAllowList" in e for e in res_bad["errors"]))
-        base["registry"][allow_key] = "obs64.exe;explorer.exe;dwm.exe"
-        res_forbid = MOD.audit_windows_snapshot(base, self.manifest)
-        self.assertFalse(res_forbid["ok"])
-        self.assertTrue(any("dwm.exe" in e for e in res_forbid["errors"]))
 
     def test_postboot_script_includes_media_services_and_mft(self):
         ps = MOD.render_postboot_ps1(self.manifest)

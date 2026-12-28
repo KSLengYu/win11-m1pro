@@ -223,8 +223,7 @@ static VOID AgxwExtDeliverVsync(
         UNREFERENCED_PARAMETER(ForceLegacyIfEnabled);
     }
 
-    if (InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) == 0 ||
-        InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0) {
+    if (InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) == 0) {
         return;
     }
 
@@ -444,11 +443,11 @@ static VOID AgxwExtVsyncTimerCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Conte
     if (Period <= 0) {
         Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);
     }
-    if (Period > 0) {
-        AgxwExtVsyncArmNextTick(Adapter, Period);
-    }
-    if (InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) != 0 &&
+    if (InterlockedCompareExchange(&Adapter->ExtPipe.Stopping, 0, 0) == 0 &&
         InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) != 0) {
+        if (Period > 0) {
+            AgxwExtVsyncArmNextTick(Adapter, Period);
+        }
         KeSetEvent(&Adapter->ExtPipe.VsyncEvent, IO_NO_INCREMENT, FALSE);
     }
     ExReleaseRundownProtection(&Adapter->ExtPipe.VsyncRundown);
@@ -686,6 +685,11 @@ static VOID AgxwExtProcessFlipSlot(
     if (InterlockedCompareExchangePointer(
             &Adapter->DisplayRevokeAllocation, NULL, NULL) == View.Allocation) {
         St = STATUS_SUCCESS;
+        goto Done;
+    }
+
+    if (InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0) {
+        St = STATUS_DEVICE_NOT_CONNECTED;
         goto Done;
     }
 
@@ -966,7 +970,8 @@ static VOID AgxwExtProcessFlipSlot(
                               : InterlockedCompareExchange64(&Adapter->ExtPipe.DisplayedAddress, 0, 0);
             (VOID)InterlockedExchange64(&Adapter->ExtPipe.LastHwQpc, (LONG64)FlipQpc);
             (VOID)InterlockedIncrement64(&Adapter->ExtPipe.FlipCount);
-            if (Slot->FlipImmediate) {
+            if (Slot->FlipImmediate ||
+                InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0) {
                 AgxwExtDeliverVsync(
                     Adapter,
                     (Mpo.Kind == AGXW_DISPLAY_MPO3) ? Mpo.PresentId : 0u,
@@ -979,6 +984,9 @@ static VOID AgxwExtProcessFlipSlot(
                 if (Mpo.Kind == AGXW_DISPLAY_MPO3 && Mpo.PresentId != 0u) {
                     AgxwExtLatchPendingPresentId(Adapter, Mpo.PresentId);
                     MpoNotified = TRUE;
+                    if (InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) == 0) {
+                        (VOID)KeSetEvent(&Adapter->ExtPipe.VsyncEvent, IO_NO_INCREMENT, FALSE);
+                    }
                 }
                 if (Period > 0 && FlipQpc != 0u && Freq > 0 &&
                     PresentT1 > PresentT0 &&
@@ -1251,14 +1259,13 @@ static VOID AgxwExtOnStateChanged(
         LONG PrevPeriod = InterlockedExchange(&Adapter->ExtPipe.Period100ns, (LONG)Period100ns);
         InterlockedExchange(&Adapter->ExtPipe.Active, Active ? 1 : 0);
         if (!Active) {
-            if (Adapter->ExtPipe.VsyncTimer != NULL) {
-                (VOID)ExCancelTimer(Adapter->ExtPipe.VsyncTimer, NULL);
-            }
-            (VOID)InterlockedExchange64(&g_AgxwExtVsyncNextDueQpc, 0);
-            (VOID)InterlockedExchange(&g_AgxwExtVsyncArmedPeriod100ns, 0);
             Adapter->ExtPipe.CurrentExtHandle = NULL;
             (VOID)InterlockedExchangePointer(&Adapter->ExtPipe.DisplayedAllocation, NULL);
             (VOID)InterlockedExchangePointer(&Adapter->ExtPipe.PendingBltAllocation, NULL);
+            if (InterlockedCompareExchange64(&Adapter->ExtPipe.PendingMpo3PresentId, 0, 0) > 0) {
+                (VOID)KeSetEvent(&Adapter->ExtPipe.VsyncEvent, IO_NO_INCREMENT, FALSE);
+            }
+            AgxwExtDisplaySyncVsyncTimer(Adapter);
             if (!Connected) {
                 InterlockedExchange(&Adapter->ExtPipe.NeedInvalidateHandles, 1);
                 KeSetEvent(&Adapter->ExtPipe.FlipEvent, IO_NO_INCREMENT, FALSE);
@@ -1281,7 +1288,7 @@ VOID AgxwExtDisplaySyncVsyncTimer(_Inout_ PAGXW_ADAPTER Adapter)
         return;
     }
     if (InterlockedCompareExchange(&Adapter->ExtPipe.VsyncEnabled, 0, 0) != 0 &&
-        InterlockedCompareExchange(&Adapter->ExtPipe.Active, 0, 0) != 0) {
+        InterlockedCompareExchange(&Adapter->ExtPipe.Stopping, 0, 0) == 0) {
         Period = InterlockedCompareExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0, 0);
         if (Period <= 0) {
             Period = InterlockedCompareExchange(&Adapter->ExtPipe.Period100ns, 0, 0);

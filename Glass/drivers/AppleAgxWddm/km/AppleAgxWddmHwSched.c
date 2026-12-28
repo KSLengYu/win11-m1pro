@@ -27,11 +27,17 @@ VOID AgxwHwSchedInitAdapter(_Inout_ PAGXW_ADAPTER Adapter)
         return;
     Adapter->HwSchEnabled = FALSE;
     RtlZeroMemory(&Adapter->PriorityBands, sizeof(Adapter->PriorityBands));
-    KeInitializeSpinLock(&Adapter->HwQueueTagLock);
-    ExInitializePushLock(&Adapter->HwQueueSubmitLock);
-    KeInitializeSpinLock(&Adapter->HwQueueRingLock);
-    KeInitializeEvent(&Adapter->HwQueueWorkerWakeEvent,
-                      SynchronizationEvent, FALSE);
+    if (InterlockedCompareExchange(&Adapter->HwSchedInitialized, 0, 0) == 0) {
+        KeInitializeSpinLock(&Adapter->HwQueueTagLock);
+        ExInitializePushLock(&Adapter->HwQueueSubmitLock);
+        KeInitializeSpinLock(&Adapter->HwQueueRingLock);
+        KeInitializeEvent(&Adapter->HwQueueWorkerWakeEvent,
+                          SynchronizationEvent, FALSE);
+        for (i = 0u; i < AGXW_NODE_COUNT; i++) {
+            KeInitializeSpinLock(&Adapter->SchedulingLog[i].Lock);
+        }
+        (VOID)InterlockedExchange(&Adapter->HwSchedInitialized, 1);
+    }
     Adapter->HwQueueWorkerThread = NULL;
     Adapter->HwQueueRing = NULL;
     Adapter->HwQueueRingHead = 0u;
@@ -41,7 +47,6 @@ VOID AgxwHwSchedInitAdapter(_Inout_ PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(&Adapter->HwQueueWorkerStop, 0);
     RtlZeroMemory(Adapter->HwQueueFenceTags, sizeof(Adapter->HwQueueFenceTags));
     for (i = 0u; i < AGXW_NODE_COUNT; i++) {
-        KeInitializeSpinLock(&Adapter->SchedulingLog[i].Lock);
         Adapter->SchedulingLog[i].BufferCpuVa = NULL;
         Adapter->SchedulingLog[i].BufferGpuVa = 0u;
         Adapter->SchedulingLog[i].NumberOfEntries = 0u;
@@ -249,7 +254,8 @@ VOID AgxwHwSchedStopWorker(_Inout_ PAGXW_ADAPTER Adapter)
     KIRQL oldIrql;
     UINT i;
 
-    if (Adapter == NULL)
+    if (Adapter == NULL ||
+        InterlockedCompareExchange(&Adapter->HwSchedInitialized, 0, 0) == 0)
         return;
     (VOID)InterlockedExchange(&Adapter->HwQueueWorkerStop, 1);
     KeSetEvent(&Adapter->HwQueueWorkerWakeEvent, IO_NO_INCREMENT, FALSE);

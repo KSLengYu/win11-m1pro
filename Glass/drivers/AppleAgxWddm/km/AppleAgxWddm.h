@@ -4648,6 +4648,7 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG SuspendContextWaitCount;
     volatile LONG SuspendContextTimeoutCount;
     volatile LONG HwQueueAbandonCount;
+    volatile LONG HwSchedInitialized;
 #endif
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 

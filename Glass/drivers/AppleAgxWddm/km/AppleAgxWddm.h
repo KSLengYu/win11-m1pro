@@ -4538,6 +4538,7 @@ typedef struct _AGXW_ADAPTER {
         volatile LONG64 AttemptCount;
         volatile LONG LastPresentStatus;
         LONG LastLoggedStatus;
+        LONG LastLoggedVrrPeriod;
         BOOLEAN HasLoggedStatus;
         PVOID volatile DisplayedAllocation;
         PVOID volatile PendingBltAllocation;
@@ -4566,6 +4567,7 @@ typedef struct _AGXW_ADAPTER {
             ULONG64 Generation;
             AGXW_DISPLAY_MPO_STATE MpoState;
             BOOLEAN FlipImmediate;
+            UINT Duration;
         } FlipSlots[8];
         struct _AGXW_EXT_SURFACE {
             BOOLEAN InUse;

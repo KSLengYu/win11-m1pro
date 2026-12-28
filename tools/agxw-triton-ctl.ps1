@@ -51,7 +51,7 @@ function Show-Status {
 
 if ($Reset) {
     Set-ItemProperty -Path $ClassKey -Name "AgxwFirstDrawAll" -Value 0 -Type DWord
-    Set-AllowEntries @("obs64.exe")
+    Set-AllowEntries @("obs64.exe", "explorer.exe")
     Show-Status
 } elseif ($EnableAll) {
     Set-ItemProperty -Path $ClassKey -Name "AgxwFirstDrawAll" -Value 1 -Type DWord

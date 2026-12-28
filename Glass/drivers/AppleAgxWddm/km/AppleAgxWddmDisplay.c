@@ -6923,8 +6923,6 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
     plane->OutputFlags.Value = 0u;
 #if APPLE_DISPLAY_HAS_EXT_TARGET
     if (Args->VidPnSourceId == APPLE_DISPLAY_EXT_VIDPN_SOURCE_ID) {
-        BOOLEAN eVrr = FALSE;
-        uint32_t eVrrMin = 0u, eVrrMax = 0u;
         if (plane->LayerIndex != 0u) {
             return STATUS_INVALID_PARAMETER;
         }
@@ -6934,18 +6932,6 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
             (VOID)InterlockedIncrement(&adapter->HdrMetadataCount);
         }
 #endif
-        AppleDisplayLibraryGetExtVrr(&adapter->Display, &eVrr, &eVrrMin, &eVrrMax);
-        if (eVrr && eVrrMax > eVrrMin && eVrrMin > 0u &&
-            Args->Duration != 0u && Args->Duration != (UINT)-1) {
-            UINT minPeriod = 10000000u / eVrrMax;
-            UINT maxPeriod = 10000000u / eVrrMin;
-            UINT clamped = Args->Duration;
-            if (clamped < minPeriod) clamped = minPeriod;
-            if (clamped > maxPeriod) clamped = maxPeriod;
-            (VOID)InterlockedExchange(&adapter->ExtPipe.ActiveVrrPeriod100ns, (LONG)clamped);
-        } else {
-            (VOID)InterlockedExchange(&adapter->ExtPipe.ActiveVrrPeriod100ns, 0);
-        }
         RtlZeroMemory(&mpo_state, sizeof(mpo_state));
         mpo_state.Kind = AGXW_DISPLAY_MPO3;
         mpo_state.Enabled = plane->InputFlags.Enabled ? TRUE : FALSE;

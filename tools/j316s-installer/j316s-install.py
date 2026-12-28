@@ -496,17 +496,32 @@ def render_postboot_ps1(manifest: Dict[str, Any]) -> str:
         name = reg["name"]
         rtype = reg["type"]
         val = reg["value"]
+        if str(rtype).lower() == "string":
+            val_expr = "'" + str(val).replace("'", "''") + "'"
+        else:
+            val_expr = str(val)
         lines.append(f"    # {reg['reason']}")
         lines.append(f"    if (-not (Test-Path -LiteralPath '{path}')) {{ New-Item -Path '{path}' -Force | Out-Null }}")
-        lines.append(f"    New-ItemProperty -Path '{path}' -Name '{name}' -PropertyType {rtype} -Value {val} -Force | Out-Null")
+        if reg.get("noclobber"):
+            lines.append(f"    $curReg = (Get-ItemProperty -LiteralPath '{path}' -Name '{name}' -ErrorAction SilentlyContinue).'{name}'")
+            lines.append(f"    if ([string]::IsNullOrWhiteSpace([string]$curReg)) {{")
+            lines.append(f"        New-ItemProperty -Path '{path}' -Name '{name}' -PropertyType {rtype} -Value {val_expr} -Force | Out-Null")
+            lines.append("    }")
+        else:
+            lines.append(f"    New-ItemProperty -Path '{path}' -Name '{name}' -PropertyType {rtype} -Value {val_expr} -Force | Out-Null")
 
     lines.extend([
-        "    # Also apply EnableBrightnessV1 dynamically to ACPI\\NTAS0024\\0 actual class key.",
+        "    # Also apply EnableBrightnessV1 and default AgxwFirstDrawAllowList dynamically to ACPI\\NTAS0024\\0 actual class key.",
         "    $dispDrv = (Get-ItemProperty -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\NTAS0024\\0' -ErrorAction SilentlyContinue).Driver",
         "    if ($dispDrv) {",
-        "        $dispParam = \"HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\$dispDrv\\Parameters\"",
+        "        $dispKey = \"HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\$dispDrv\"",
+        "        $dispParam = \"$dispKey\\Parameters\"",
         "        if (-not (Test-Path -LiteralPath $dispParam)) { New-Item -Path $dispParam -Force | Out-Null }",
         "        New-ItemProperty -Path $dispParam -Name 'EnableBrightnessV1' -PropertyType DWord -Value 1 -Force | Out-Null",
+        "        $curAllow = (Get-ItemProperty -LiteralPath $dispKey -Name 'AgxwFirstDrawAllowList' -ErrorAction SilentlyContinue).AgxwFirstDrawAllowList",
+        "        if ([string]::IsNullOrWhiteSpace([string]$curAllow)) {",
+        "            New-ItemProperty -Path $dispKey -Name 'AgxwFirstDrawAllowList' -PropertyType String -Value 'obs64.exe;explorer.exe' -Force | Out-Null",
+        "        }",
         "    }",
         "",
         "    Write-Host '=== Optional Root PDOs ==='",
@@ -752,7 +767,10 @@ def audit_windows_snapshot(snapshot: Dict[str, Any], manifest: Dict[str, Any]) -
                 warnings.append(f"Registry value missing (optional/defaulted?): {key} (expected {reg['value']})")
             continue
         got = reg_actual_ci[key.lower()]
-        if int(got) != int(reg["value"]):
+        if str(reg.get("type", "DWord")).lower() == "string":
+            if str(got).strip().lower() != str(reg["value"]).strip().lower():
+                errors.append(f"Registry mismatch {key}: got {got!r}, expected {reg['value']!r}")
+        elif int(got) != int(reg["value"]):
             errors.append(f"Registry mismatch {key}: got {got}, expected {reg['value']}")
 
     cal_map = snapshot.get("calibration_files", {})

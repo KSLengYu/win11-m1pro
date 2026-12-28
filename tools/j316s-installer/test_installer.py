@@ -244,6 +244,38 @@ class J316sInstallerTests(unittest.TestCase):
         res2 = MOD.audit_windows_snapshot(base, self.manifest)
         self.assertTrue(any("AuroraVideoEncMft.dll" in e and "not found" in e for e in res2["errors"]))
 
+    def test_audit_string_registry_setting(self):
+        allow_reg = next(r for r in self.manifest["registry_settings"] if r["name"] == "AgxwFirstDrawAllowList")
+        allow_key = f"{allow_reg['path']}\\{allow_reg['name']}"
+        base = {
+            "testsigning": True,
+            "non_ok_devices": [],
+            "drivers": dict(self.manifest["expected_versions"]),
+            "registry": {
+                f"{r['path']}\\{r['name']}": r["value"]
+                for r in self.manifest["registry_settings"]
+            },
+            "calibration_files": {},
+            "kernel_services": {
+                svc: {"exists": True, "status": "Running", "start_type": "Automatic"}
+                for svc in self.manifest["non_pnp_kernel_services"]
+            },
+            "mft_dlls": {
+                m["name"]: {"exists": True, "registered": True}
+                for m in self.manifest["mft_dlls"]
+            },
+            "mesa_state_exists": True,
+        }
+        res_exact = MOD.audit_windows_snapshot(base, self.manifest)
+        self.assertTrue(res_exact["ok"], res_exact["errors"])
+        base["registry"][allow_key] = "OBS64.EXE;Explorer.exe"
+        res_ci = MOD.audit_windows_snapshot(base, self.manifest)
+        self.assertTrue(res_ci["ok"], res_ci["errors"])
+        base["registry"][allow_key] = "obs64.exe"
+        res_bad = MOD.audit_windows_snapshot(base, self.manifest)
+        self.assertFalse(res_bad["ok"])
+        self.assertTrue(any("AgxwFirstDrawAllowList" in e for e in res_bad["errors"]))
+
     def test_postboot_script_includes_media_services_and_mft(self):
         ps = MOD.render_postboot_ps1(self.manifest)
         self.assertIn("AppleAvd", ps)
@@ -252,6 +284,9 @@ class J316sInstallerTests(unittest.TestCase):
         self.assertIn("AuroraVideoEncMft.dll", ps)
         self.assertIn("regsvr32.exe /s", ps)
         self.assertIn("AuroraAutoLight", ps)
+        self.assertIn("-Name 'AgxwFirstDrawAllowList' -PropertyType String -Value 'obs64.exe;explorer.exe'", ps)
+        self.assertIn("IsNullOrWhiteSpace([string]$curReg)", ps)
+        self.assertIn("IsNullOrWhiteSpace([string]$curAllow)", ps)
 
     def test_partition_plan_valid(self):
         plan, errs = MOD.compute_partition_plan(_mock_disk(200, 80, 100), self.manifest, "MacBookPro18,1")

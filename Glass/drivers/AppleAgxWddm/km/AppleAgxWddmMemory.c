@@ -840,7 +840,7 @@ NTSTATUS AgxwAcquireBackingPool(
                 &header,
                 header.chip_id == AGXW_T6000_CHIP_ID
                     ? (header.data_size > AGXW_BACKING_POOL_V1_DATA_SIZE
-                           ? header.data_size - UINT64_C(0x20000000)
+                           ? header.data_size - UINT64_C(0x28000000)
                            : AGXW_BACKING_POOL_T6000_LOCAL_SEGMENT_SIZE)
                     : AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE,
                 AGXW_BACKING_POOL_DONOR_RESERVE_PAGES,
@@ -870,7 +870,7 @@ NTSTATUS AgxwAcquireBackingPool(
         &header,
         header.chip_id == AGXW_T6000_CHIP_ID
             ? (header.data_size > AGXW_BACKING_POOL_V1_DATA_SIZE
-                   ? header.data_size - UINT64_C(0x20000000)
+                   ? header.data_size - UINT64_C(0x28000000)
                    : AGXW_BACKING_POOL_T6000_LOCAL_SEGMENT_SIZE)
             : AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE,
         AGXW_BACKING_POOL_DONOR_RESERVE_PAGES, &partition);

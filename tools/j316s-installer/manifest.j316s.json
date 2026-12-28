@@ -206,6 +206,14 @@
       "type": "DWord",
       "value": 0,
       "reason": "J316s 6x TAS2764 IV-sense clock consumer (0=Cl0 RXA)"
+    },
+    {
+      "path": "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000",
+      "name": "AgxwFirstDrawAllowList",
+      "type": "String",
+      "value": "obs64.exe;explorer.exe",
+      "noclobber": true,
+      "reason": "Default Triton D3D11 allowlist (OBS hardware capture + Explorer HDR10 wallpaper; never dwm.exe)"
     }
   ],
   "stage2_flags": [
@@ -213,7 +221,7 @@
     "--winsleep"
   ],
   "expected_versions": {
-    "AppleAgxWddm": "0.1.960.46",
+    "AppleAgxWddm": "0.1.960.47",
     "AppleAne": "0.2.10.1",
     "AppleIsp": "0.3.22.1",
     "AppleMcaAudio": "0.4.9.0",

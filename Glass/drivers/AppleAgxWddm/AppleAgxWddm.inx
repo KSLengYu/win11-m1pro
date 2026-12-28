@@ -3426,7 +3426,7 @@ Provider    = %ProviderString%
 ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
 ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
 ; the swap latency itself and not the sleep granularity.
-DriverVer   = 12/28/2026,0.1.960.46
+DriverVer   = 12/28/2026,0.1.960.47
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -3627,6 +3627,7 @@ HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11Triton,Auror
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll",AgxwNoUmd.dll
 HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
 HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
+HKR,, AgxwFirstDrawAllowList, 0x00000002, "obs64.exe;explorer.exe"
 HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
 HKR,, HardwareInformation.BiosString, %REG_SZ%, "Apple Silicon UEFI"
 
@@ -4002,6 +4003,7 @@ AddReg = AppleAgxWddm_SoftwareDeviceSettings
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D11Triton,AgxwNoUmd
 HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll,AgxwNoUmd.dll
 HKR,, VulkanDriverName,      %REG_SZ%,       %13%\asahi_d3dkmt_icd.json
+HKR,, AgxwFirstDrawAllowList, 0x00000002, "obs64.exe;explorer.exe"
 ; Normal FULL mode owns DCP and must use AppleDisplay v3 direct scanout.
 ; Set this to zero only for an explicit POST/inherited-framebuffer diagnostic
 ; run; v27 diagnostics then report AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU.

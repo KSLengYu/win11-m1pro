@@ -51,21 +51,25 @@ static VOID AgxwExtPublishDiag(
     LONG64 Miss;
     LONG64 Hit;
     LONG LastSt = (LONG)St;
+    LONG VrrPeriod;
     BOOLEAN ShouldLog;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
     }
     Attempts = InterlockedCompareExchange64(&Adapter->ExtPipe.AttemptCount, 0, 0);
+    VrrPeriod = InterlockedCompareExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0, 0);
     ShouldLog = (Attempts <= 4) ||
                 (!Adapter->ExtPipe.HasLoggedStatus) ||
                 (Adapter->ExtPipe.LastLoggedStatus != LastSt) ||
+                (Adapter->ExtPipe.LastLoggedVrrPeriod != VrrPeriod) ||
                 ((Attempts & 0xFF) == 0);
     if (!ShouldLog) {
         return;
     }
     Adapter->ExtPipe.HasLoggedStatus = TRUE;
     Adapter->ExtPipe.LastLoggedStatus = LastSt;
+    Adapter->ExtPipe.LastLoggedVrrPeriod = VrrPeriod;
     Flips = InterlockedCompareExchange64(&Adapter->ExtPipe.FlipCount, 0, 0);
     Miss = InterlockedCompareExchange64(&Adapter->ExtPipe.MapMissCount, 0, 0);
     Hit = InterlockedCompareExchange64(&Adapter->ExtPipe.MapHitCount, 0, 0);
@@ -108,7 +112,7 @@ static VOID AgxwExtPublishDiag(
         (ULONG)InterlockedCompareExchange(&Adapter->HdrMetadataCount, 0, 0), FALSE);
     AppleDisplayWriteDiagValue(
         &Adapter->Display, L"AgxwActiveVrrPeriod100ns",
-        (ULONG)InterlockedCompareExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0, 0), FALSE);
+        (ULONG)VrrPeriod, FALSE);
     AppleDisplayWriteDiagValue(
         &Adapter->Display, L"AgxwMpoCheckLastReject",
         (ULONG)InterlockedCompareExchange(&Adapter->MpoCheckLastReject, 0, 0), FALSE);
@@ -659,6 +663,7 @@ static VOID AgxwExtProcessFlipSlot(
     PHYSICAL_ADDRESS PrimaryAddress = Slot->PrimaryAddress;
     ULONG64 Generation = Slot->Generation;
     AGXW_DISPLAY_MPO_STATE Mpo = Slot->MpoState;
+    UINT Duration = Slot->Duration;
     APPLE_DISPEXT_KERNEL_INTERFACE_V1 ExtIf;
     uint32_t Stride;
     uint64_t Length;
@@ -703,6 +708,22 @@ static VOID AgxwExtProcessFlipSlot(
     }
     HasExtIf = TRUE;
     (VOID)InterlockedIncrement64(&Adapter->ExtPipe.AttemptCount);
+    {
+        BOOLEAN eVrr = FALSE;
+        uint32_t eVrrMin = 0u, eVrrMax = 0u;
+        AppleDisplayLibraryGetExtVrr(&Adapter->Display, &eVrr, &eVrrMin, &eVrrMax);
+        if (eVrr && eVrrMax > eVrrMin && eVrrMin > 0u &&
+            Duration != 0u && Duration != (UINT)-1) {
+            UINT minPeriod = 10000000u / eVrrMax;
+            UINT maxPeriod = 10000000u / eVrrMin;
+            UINT clamped = Duration;
+            if (clamped < minPeriod) clamped = minPeriod;
+            if (clamped > maxPeriod) clamped = maxPeriod;
+            (VOID)InterlockedExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, (LONG)clamped);
+        } else {
+            (VOID)InterlockedExchange(&Adapter->ExtPipe.ActiveVrrPeriod100ns, 0);
+        }
+    }
 
     /* Bounded wait for in-flight GPU writes on this primary (max 20 ms). */
     {
@@ -1480,6 +1501,7 @@ NTSTATUS AgxwExtSetVidPnSourceAddress(
     Slot->PrimaryAddress = Args->PrimaryAddress;
     Slot->Generation = (ULONG64)Gen;
     Slot->FlipImmediate = Args->Flags.FlipImmediate ? TRUE : FALSE;
+    Slot->Duration = Args->Duration;
     if (MpoState != NULL) {
         Slot->MpoState = *MpoState;
     } else {

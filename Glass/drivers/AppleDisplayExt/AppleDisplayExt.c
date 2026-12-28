@@ -430,6 +430,11 @@ typedef struct _DISPEXT_CONTEXT {
     PDISPEXT_HEAD Heads[DISPEXT_ADT_MAX_SLOTS];
     PDISPEXT_HEAD ActiveHead;
     uint32_t      PortIndex;
+    uint32_t      LastStreamingPort;
+    uint32_t      LastTriedPort;
+    uint32_t      PrevDpConnMask;
+    uint32_t      PendingRisingDpMask;
+    ULONGLONG     PortBackoffUntilMs[APPLE_TYPEC_MAX_PORTS];
 
     /* Raw timing/color modes from active head's disp0-service */
     uint8_t  RawTimingModes[APPLE_DISPEXT_MAX_MODES][ASI_DCP_TIMING_MODE_SIZE];
@@ -4587,12 +4592,33 @@ static VOID DispExtClearFb0BlackLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ uint64
 static VOID DispExtReleaseZombieSurfaceLocked(_Inout_ PDISPEXT_HEAD Head);
 static VOID DispExtUnmapAllNativeSurfacesLocked(_Inout_ PDISPEXT_HEAD Head, _In_ BOOLEAN RetainActiveAsZombie);
 
+static VOID DispExtRecordPortBringupFailure(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_ uint32_t PortIndex)
+{
+    if (Ctx == NULL) {
+        return;
+    }
+    if (PortIndex < APPLE_TYPEC_MAX_PORTS) {
+        ULONGLONG DelayMs = (PortIndex == Ctx->LastStreamingPort) ? 3000ULL : 15000ULL;
+        Ctx->PortBackoffUntilMs[PortIndex] = DispExtNowMs() + DelayMs;
+    }
+    Ctx->PortIndex = 0xFFFFFFFFu;
+}
+
 static NTSTATUS DispExtFindConnectedPort(
-    _In_ PDISPEXT_CONTEXT Ctx,
+    _Inout_ PDISPEXT_CONTEXT Ctx,
     _Out_ uint32_t *OutPort)
 {
     APPLE_TYPEC_STATUS_RESPONSE TcSt;
+    uint32_t CurDpMask = 0u;
+    uint32_t RisingMask;
+    uint32_t FallingMask;
+    uint32_t StartIdx;
+    uint32_t Offset;
     uint32_t i;
+    ULONGLONG NowMs;
+    BOOLEAN AnyEligible = FALSE;
 
     *OutPort = 0xFFFFFFFFu;
     RtlZeroMemory(&TcSt, sizeof(TcSt));
@@ -4600,20 +4626,90 @@ static NTSTATUS DispExtFindConnectedPort(
             IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
         return STATUS_DEVICE_NOT_READY;
     }
-    /* Prefer the currently selected port if it still has DP connected (e.g. reconnect). */
-    if (Ctx->PortIndex < APPLE_TYPEC_MAX_PORTS &&
-        TcSt.Ports[Ctx->PortIndex].Present == 1u &&
-        TcSt.Ports[Ctx->PortIndex].DpConn != 0u) {
-        *OutPort = Ctx->PortIndex;
-        return STATUS_SUCCESS;
-    }
+
     for (i = 0u; i < APPLE_TYPEC_MAX_PORTS; i++) {
         if (TcSt.Ports[i].Present == 1u && TcSt.Ports[i].DpConn != 0u) {
+            CurDpMask |= (1u << i);
+        }
+    }
+
+    RisingMask = CurDpMask & ~Ctx->PrevDpConnMask;
+    FallingMask = Ctx->PrevDpConnMask & ~CurDpMask;
+    Ctx->PrevDpConnMask = CurDpMask;
+    Ctx->PendingRisingDpMask = (Ctx->PendingRisingDpMask | RisingMask) & CurDpMask;
+
+    for (i = 0u; i < APPLE_TYPEC_MAX_PORTS; i++) {
+        if (((RisingMask | FallingMask) & (1u << i)) != 0u) {
+            Ctx->PortBackoffUntilMs[i] = 0ULL;
+        }
+    }
+    if (RisingMask != 0u) {
+        Ctx->RetryBackoffUntilMs = 0ULL;
+    }
+    if (CurDpMask == 0u) {
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    NowMs = DispExtNowMs();
+    for (i = 0u; i < APPLE_TYPEC_MAX_PORTS; i++) {
+        if ((CurDpMask & (1u << i)) != 0u && NowMs >= Ctx->PortBackoffUntilMs[i]) {
+            AnyEligible = TRUE;
+            break;
+        }
+    }
+    if (!AnyEligible) {
+        return STATUS_DEVICE_BUSY;
+    }
+
+    /* 1. Newly-connected DP edge (prefer ActivePhyMode == DP, then lowest index). */
+    for (i = 0u; i < APPLE_TYPEC_MAX_PORTS; i++) {
+        if ((Ctx->PendingRisingDpMask & (1u << i)) != 0u &&
+            NowMs >= Ctx->PortBackoffUntilMs[i] &&
+            TcSt.Ports[i].ActivePhyMode == APPLE_TYPEC_MODE_DP) {
             *OutPort = i;
             return STATUS_SUCCESS;
         }
     }
-    return STATUS_DEVICE_NOT_CONNECTED;
+    for (i = 0u; i < APPLE_TYPEC_MAX_PORTS; i++) {
+        if ((Ctx->PendingRisingDpMask & (1u << i)) != 0u &&
+            NowMs >= Ctx->PortBackoffUntilMs[i]) {
+            *OutPort = i;
+            return STATUS_SUCCESS;
+        }
+    }
+
+    /* 2. Last port that reached STREAMING if still connected and not backed off. */
+    if (Ctx->LastStreamingPort < APPLE_TYPEC_MAX_PORTS &&
+        (CurDpMask & (1u << Ctx->LastStreamingPort)) != 0u &&
+        NowMs >= Ctx->PortBackoffUntilMs[Ctx->LastStreamingPort]) {
+        *OutPort = Ctx->LastStreamingPort;
+        return STATUS_SUCCESS;
+    }
+
+    /* 3. Round-robin eligible DP-mode ports after LastTriedPort. */
+    StartIdx = (Ctx->LastTriedPort < APPLE_TYPEC_MAX_PORTS)
+                   ? ((Ctx->LastTriedPort + 1u) % APPLE_TYPEC_MAX_PORTS)
+                   : 0u;
+    for (Offset = 0u; Offset < APPLE_TYPEC_MAX_PORTS; Offset++) {
+        i = (StartIdx + Offset) % APPLE_TYPEC_MAX_PORTS;
+        if ((CurDpMask & (1u << i)) != 0u &&
+            NowMs >= Ctx->PortBackoffUntilMs[i] &&
+            TcSt.Ports[i].ActivePhyMode == APPLE_TYPEC_MODE_DP) {
+            *OutPort = i;
+            return STATUS_SUCCESS;
+        }
+    }
+
+    /* 4. Round-robin any remaining eligible connected port. */
+    for (Offset = 0u; Offset < APPLE_TYPEC_MAX_PORTS; Offset++) {
+        i = (StartIdx + Offset) % APPLE_TYPEC_MAX_PORTS;
+        if ((CurDpMask & (1u << i)) != 0u &&
+            NowMs >= Ctx->PortBackoffUntilMs[i]) {
+            *OutPort = i;
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_DEVICE_BUSY;
 }
 
 /* -------------------------------------------------------------------------
@@ -4767,6 +4863,9 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
 
     /* Step 0: Find an active DP Alt-Mode USB-C port and select its dcpext head slot */
     Status = DispExtFindConnectedPort(Ctx, &SelectedPort);
+    if (Status == STATUS_DEVICE_BUSY) {
+        return STATUS_DEVICE_BUSY;
+    }
     if (!NT_SUCCESS(Status)) {
         /*
          * No USB-C port currently has DP Alt-Mode active. Leave unbooted dcpext /
@@ -4785,9 +4884,13 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
+    Ctx->LastTriedPort = SelectedPort;
+    Ctx->PendingRisingDpMask &= ~(1u << SelectedPort);
+
     TargetSlot = DispExtSelectSlotForPort(Ctx, SelectedPort);
     if (TargetSlot >= DISPEXT_ADT_MAX_SLOTS) {
         Ctx->Status.LastError = (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+        DispExtRecordPortBringupFailure(Ctx, SelectedPort);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
@@ -4796,6 +4899,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         Head = (PDISPEXT_HEAD)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Head), DISPEXT_TAG);
         if (Head == NULL) {
             Ctx->Status.LastError = (int32_t)STATUS_INSUFFICIENT_RESOURCES;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         RtlZeroMemory(Head, sizeof(*Head));
@@ -4822,6 +4926,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
 
     if (Head->State == APPLE_DISPEXT_STATE_ERROR) {
         Ctx->Status.State = APPLE_DISPEXT_STATE_ERROR;
+        DispExtRecordPortBringupFailure(Ctx, SelectedPort);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
 
@@ -4833,6 +4938,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         Status = DispExtResolveHeadHardware(Ctx, Head);
         if (!NT_SUCCESS(Status)) {
             Ctx->Status.LastError = (int32_t)Status;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return Status;
         }
 
@@ -4859,6 +4965,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                 Head->DispDartBase = NULL;
             }
             Ctx->Status.LastError = (int32_t)STATUS_INSUFFICIENT_RESOURCES;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
@@ -4869,6 +4976,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         Status = DispExtEnsureT6000PowerOn(Ctx, Head->SlotIndex);
         if (!NT_SUCCESS(Status)) {
             Ctx->Status.LastError = (int32_t)Status;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return Status;
         }
     }
@@ -4887,6 +4995,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                 : AppleDisplayDartPlatformAttach(&Head->DcpDart, Head->DcpDartBase, Head->DcpDartSize, Head->DcpDartSid);
             if (!NT_SUCCESS(Status)) {
                 Ctx->Status.LastError = (int32_t)Status;
+                DispExtRecordPortBringupFailure(Ctx, SelectedPort);
                 return Status;
             }
         }
@@ -4896,6 +5005,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                 : AppleDisplayDartPlatformAttach(&Head->DispDart, Head->DispDartBase, Head->DispDartSize, Head->DispDartSid);
             if (!NT_SUCCESS(Status)) {
                 Ctx->Status.LastError = (int32_t)Status;
+                DispExtRecordPortBringupFailure(Ctx, SelectedPort);
                 return Status;
             }
         }
@@ -4951,6 +5061,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
 
             if (DcpRoot == NULL || DispRoot == NULL) {
                 Ctx->Status.LastError = (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+                DispExtRecordPortBringupFailure(Ctx, SelectedPort);
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
             }
             for (Slot = 8u; Slot <= 118u; Slot++) {
@@ -4970,6 +5081,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             }
             if (ChosenIovaBase == 0u) {
                 Ctx->Status.LastError = (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+                DispExtRecordPortBringupFailure(Ctx, SelectedPort);
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
             }
             if (Head->DcpDartIsT6000 && Head->DcpDart.Runtime.window_count == 0u) {
@@ -4977,6 +5089,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                     &Head->DcpDart, ChosenIovaBase, APPLE_DISPLAY_DART_IOVA_LENGTH);
                 if (!NT_SUCCESS(Status)) {
                     Ctx->Status.LastError = (int32_t)Status;
+                    DispExtRecordPortBringupFailure(Ctx, SelectedPort);
                     return Status;
                 }
             }
@@ -4985,6 +5098,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                     &Head->DispDart, ChosenIovaBase, APPLE_DISPLAY_DART_IOVA_LENGTH);
                 if (!NT_SUCCESS(Status)) {
                     Ctx->Status.LastError = (int32_t)Status;
+                    DispExtRecordPortBringupFailure(Ctx, SelectedPort);
                     return Status;
                 }
             }
@@ -5005,6 +5119,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             int MapRc;
             if (DispExtAllocContigPages(16384u, MmNonCached, &Va, &Phys, &Pages, &Rounded) != 0) {
                 Ctx->Status.LastError = -901;
+                DispExtRecordPortBringupFailure(Ctx, SelectedPort);
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             MapRc = ntasi_dart_handoff_map_pages(&Head->DcpDart.Runtime, Phys, Pages, &TestIova);
@@ -5014,6 +5129,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                 Ctx->Status.ActiveStride = (uint32_t)MapRc;
                 Ctx->Status.FbIova[0] = Phys[0];
                 DispExtFreeContigPages(Va, Phys, Pages);
+                DispExtRecordPortBringupFailure(Ctx, SelectedPort);
                 return STATUS_UNSUCCESSFUL;
             }
             (void)ntasi_dart_handoff_unmap(&Head->DcpDart.Runtime, TestIova, Rounded);
@@ -5041,6 +5157,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         rc = ntasi_asc_init_variant(&Head->Asc, &AscOps, &ntasi_asc_hw_v4, Head, 200000u);
         if (rc != 0) {
             Ctx->Status.LastError = rc;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return STATUS_UNSUCCESSFUL;
         }
 
@@ -5052,6 +5169,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         rc = asi_dcp_rtkit_transport_init(&Head->Rtkit, &Head->DcpDart.Runtime, &Head->Asc, &RtkitOps, Head, 200000u);
         if (rc != 0) {
             Ctx->Status.LastError = rc;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return STATUS_UNSUCCESSFUL;
         }
         Head->Rtkit.rtkit.boot_mode =
@@ -5094,6 +5212,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                                     Head->Rtkit.rtkit.last_rx_endpoint;
             Ctx->Status.FbIova[1] = Head->Rtkit.rtkit.last_rx_payload;
             Ctx->Status.LastError = rc;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return STATUS_UNSUCCESSFUL;
         }
         Head->RtkitEndpointsMask =
@@ -5202,6 +5321,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                 ((uint32_t)(Head->AfkDptxCtrl.afk.state & 0xFFu) << 8) |
                 (uint32_t)(Head->AfkDptx.afk.state & 0xFFu);
             Ctx->Status.LastError = -152;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return STATUS_IO_TIMEOUT;
         }
 
@@ -5209,21 +5329,25 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         Status = DispExtAllocAndMapDmaBuf(&Head->DcpDart.Runtime, DISPEXT_OOL_BUF_SIZE, MmNonCached, &Head->DptxTxBuf);
         if (!NT_SUCCESS(Status)) {
             Ctx->Status.LastError = (int32_t)Status;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return Status;
         }
         Status = DispExtAllocAndMapDmaBuf(&Head->DcpDart.Runtime, DISPEXT_OOL_BUF_SIZE, MmNonCached, &Head->DptxRxBuf);
         if (!NT_SUCCESS(Status)) {
             Ctx->Status.LastError = (int32_t)Status;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return Status;
         }
         Status = DispExtAllocAndMapDmaBuf(&Head->DcpDart.Runtime, DISPEXT_OOL_BUF_SIZE, MmNonCached, &Head->IbootTxBuf);
         if (!NT_SUCCESS(Status)) {
             Ctx->Status.LastError = (int32_t)Status;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return Status;
         }
         Status = DispExtAllocAndMapDmaBuf(&Head->DcpDart.Runtime, DISPEXT_OOL_BUF_SIZE, MmNonCached, &Head->IbootRxBuf);
         if (!NT_SUCCESS(Status)) {
             Ctx->Status.LastError = (int32_t)Status;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return Status;
         }
 
@@ -5238,6 +5362,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         rc = asi_dcp_iboot_runtime_init(&Head->Iboot, &Head->AfkIboot, &Head->DcpDart.Runtime, &IbootOps, Head, 200000u);
         if (rc != 0) {
             Ctx->Status.LastError = rc;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return STATUS_UNSUCCESSFUL;
         }
         Head->AfkReady = TRUE;
@@ -5264,6 +5389,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         if (!Head->DptxAnnounced) {
             Ctx->Status.FbIova[0] = Head->FirstDptxHdr ? Head->FirstDptxHdr : Head->FirstCtrlHdr;
             Ctx->Status.LastError = -201;
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return STATUS_IO_TIMEOUT;
         }
         /* Settle up to 300 ms, exiting early after >= 50 ms once core + aux services announce */
@@ -5306,6 +5432,10 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                 IOCTL_APPLE_TYPEC_DP_GET_STATE, &SReq, sizeof(SReq), &SResp, sizeof(SResp))) &&
             SResp.DpConn == 0u) {
             Ctx->Status.DpConnected = 0u;
+            Ctx->PortIndex = 0xFFFFFFFFu;
+            if (SelectedPort < APPLE_TYPEC_MAX_PORTS) {
+                Ctx->PortBackoffUntilMs[SelectedPort] = DispExtNowMs() + 500ULL;
+            }
             return STATUS_DEVICE_NOT_CONNECTED;
         }
         /* Ensure ATCPHY AUX + DPXBAR are active before asserting HPD to dcpext */
@@ -5345,6 +5475,8 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.FbIova[0] = ((uint64_t)(uint32_t)ValSt << 32) | (uint32_t)Status;
             Ctx->Status.FbIova[1] = Head->DptxReplyRetcode;
             Ctx->Status.LastError = -211;
+            DispExtTeardownLink(Ctx, Head);
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return Status;
         }
         Ctx->Status.DpConnected = 1u;
@@ -5356,6 +5488,8 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.FbIova[0] = (uint32_t)ReqSt;
             Ctx->Status.FbIova[1] = Head->DptxReplyRetcode;
             Ctx->Status.LastError = -212;
+            DispExtTeardownLink(Ctx, Head);
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return ReqSt;
         }
         {
@@ -5377,6 +5511,8 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.FbIova[0] = (uint32_t)HpdSt;
             Ctx->Status.FbIova[1] = Head->DptxReplyRetcode;
             Ctx->Status.LastError = -213;
+            DispExtTeardownLink(Ctx, Head);
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return HpdSt;
         }
         DispExtPumpForMs(Head, 40u);
@@ -5398,6 +5534,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         if (rc != ASI_DCP_IBOOT_RUNTIME_OK) {
             Ctx->Status.LastError = rc;
             DispExtTeardownLink(Ctx, Head);
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return STATUS_IO_TIMEOUT;
         }
     }
@@ -5409,12 +5546,14 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             return STATUS_CANCELLED;
         }
         if (Head->State == APPLE_DISPEXT_STATE_ERROR) {
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
         for (Sub = 0; Sub < 4u; Sub++) {
             DispExtPumpOnce(Head);
             DispExtDrainAllRx(Head);
             if (Head->State == APPLE_DISPEXT_STATE_ERROR) {
+                DispExtRecordPortBringupFailure(Ctx, SelectedPort);
                 return STATUS_DEVICE_HARDWARE_ERROR;
             }
             DispExtSleepMs(1u);
@@ -5425,6 +5564,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         rc = DispExtIbootCmd(
             Head, ASI_DCP_IB_OP_GET_HPD, Req, ReqLen, Resp, sizeof(Resp), &RespLen, FALSE);
         if (Head->State == APPLE_DISPEXT_STATE_ERROR) {
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
         if (rc == ASI_DCP_IBOOT_RUNTIME_OK && RespLen >= ASI_DCP_IB_RXHDR_SIZE + ASI_DCP_GET_HPD_RESP_SIZE) {
@@ -5444,6 +5584,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     if (!Hpd || TimingCnt == 0u) {
         Ctx->Status.LastError = -202;
         DispExtTeardownLink(Ctx, Head);
+        DispExtRecordPortBringupFailure(Ctx, SelectedPort);
         return STATUS_DEVICE_NOT_CONNECTED;
     }
     Head->State = APPLE_DISPEXT_STATE_HPD_HIGH;
@@ -5465,6 +5606,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             Ctx->Status.FbIova[1] = ((uint64_t)(uint32_t)rc << 32) | (uint64_t)Head->IbootReplyRetcode;
             if (Head->Iboot.channel_dirty != 0) {
                 DispExtTeardownLink(Ctx, Head);
+                DispExtRecordPortBringupFailure(Ctx, SelectedPort);
                 return STATUS_IO_DEVICE_ERROR;
             }
         }
@@ -5481,6 +5623,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     if (rc != ASI_DCP_IBOOT_RUNTIME_OK || RespLen <= ASI_DCP_IB_RXHDR_SIZE) {
         Ctx->Status.LastError = rc;
         DispExtTeardownLink(Ctx, Head);
+        DispExtRecordPortBringupFailure(Ctx, SelectedPort);
         return STATUS_IO_DEVICE_ERROR;
     }
     {
@@ -5574,6 +5717,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     if (rc != ASI_DCP_IBOOT_RUNTIME_OK || RespLen <= ASI_DCP_IB_RXHDR_SIZE) {
         Ctx->Status.LastError = rc;
         DispExtTeardownLink(Ctx, Head);
+        DispExtRecordPortBringupFailure(Ctx, SelectedPort);
         return STATUS_IO_DEVICE_ERROR;
     }
     {
@@ -5654,6 +5798,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
                     &Ctx->Fb[i].PageCount, &Ctx->Fb[i].Size) != 0) {
                 Ctx->Status.LastError = (int32_t)STATUS_INSUFFICIENT_RESOURCES;
                 DispExtTeardownLink(Ctx, Head);
+                DispExtRecordPortBringupFailure(Ctx, SelectedPort);
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
         }
@@ -5688,6 +5833,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             if (MapRc != NTASI_DART_HANDOFF_OK) {
                 Ctx->Status.LastError = MapRc;
                 DispExtTeardownLink(Ctx, Head);
+                DispExtRecordPortBringupFailure(Ctx, SelectedPort);
                 return STATUS_UNSUCCESSFUL;
             }
             Head->FbIova[i] = MappedIova;
@@ -5818,6 +5964,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
         Ctx->Status.LastError = rc;
         Ctx->Status.FbIova[1] = ((uint64_t)(uint32_t)rc << 32) | (uint64_t)Head->IbootReplyRetcode;
         DispExtTeardownLink(Ctx, Head);
+        DispExtRecordPortBringupFailure(Ctx, SelectedPort);
         return STATUS_IO_DEVICE_ERROR;
     }
 
@@ -5844,6 +5991,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     Status = DispExtSwapBuffer(Ctx, Head, 0u);
     if (!NT_SUCCESS(Status)) {
         DispExtTeardownLink(Ctx, Head);
+        DispExtRecordPortBringupFailure(Ctx, SelectedPort);
         return Status;
     }
 
@@ -5851,11 +5999,13 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
      * succeeded cleanly, open EP 0x37 IOMFB and probe one native D589 swap. */
     DispExtIomfbBringUp(Ctx, Head);
     if (Head->State == APPLE_DISPEXT_STATE_ERROR) {
+        DispExtRecordPortBringupFailure(Ctx, SelectedPort);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
     if (!Head->IomfbSwapActive) {
         DispExtIomfbProbeSwap(Ctx, Head, 0u);
         if (Head->State == APPLE_DISPEXT_STATE_ERROR) {
+            DispExtRecordPortBringupFailure(Ctx, SelectedPort);
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
     }
@@ -5870,6 +6020,10 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     Head->State = APPLE_DISPEXT_STATE_STREAMING;
     Ctx->Status.State = APPLE_DISPEXT_STATE_STREAMING;
     Ctx->Status.LastError = 0;
+    Ctx->LastStreamingPort = Head->PortIndex;
+    if (Head->PortIndex < APPLE_TYPEC_MAX_PORTS) {
+        Ctx->PortBackoffUntilMs[Head->PortIndex] = 0ULL;
+    }
     Ctx->StreamStartMs = DispExtNowMs();
     DispExtInvalidatePendingAndMarkDirty(Ctx);
     InterlockedExchange(&Ctx->PendingNativeNotify, 2);
@@ -6241,6 +6395,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         }
         if (WaitSt == STATUS_WAIT_2) {
             Ctx->RetryBackoffUntilMs = 0ULL;
+            RtlZeroMemory(Ctx->PortBackoffUntilMs, sizeof(Ctx->PortBackoffUntilMs));
             HotplugTick = 25u; /* immediate hotplug re-check on DisplayOn */
             continue;
         }
@@ -6365,6 +6520,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
         if (WaitSt == STATUS_WAIT_1) {
             KeClearEvent(&Ctx->ReconnectEvent);
             Ctx->RetryBackoffUntilMs = 0ULL;
+            RtlZeroMemory(Ctx->PortBackoffUntilMs, sizeof(Ctx->PortBackoffUntilMs));
             Ctx->IomfbDisabledAfterCrash = FALSE;
             if (Ctx->ActiveHead != NULL && Ctx->ActiveHead->State == APPLE_DISPEXT_STATE_ERROR) {
                 Ctx->ConsecCrashRecoveries = 0u;
@@ -6380,18 +6536,26 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
                 DispExtFlushPendingNativeNotify(Ctx);
                 DispExtSleepMs(250u);
                 KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+            } else {
+                Ctx->PortIndex = 0xFFFFFFFFu;
+                Ctx->LastStreamingPort = 0xFFFFFFFFu;
             }
-            if (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) == 0 &&
-                !NT_SUCCESS(DispExtBringupPipeline(Ctx))) {
-                Ctx->RetryBackoffUntilMs = DispExtNowMs() + ((Ctx->ActiveHead == NULL) ? 500ULL : 5000ULL);
+            if (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) == 0) {
+                NTSTATUS BringSt = DispExtBringupPipeline(Ctx);
+                if (BringSt == STATUS_DEVICE_NOT_READY) {
+                    Ctx->RetryBackoffUntilMs = DispExtNowMs() + 500ULL;
+                } else {
+                    Ctx->RetryBackoffUntilMs = 0ULL;
+                }
             }
         } else if (Ctx->ActiveHead != NULL && Ctx->ActiveHead->State == APPLE_DISPEXT_STATE_ERROR) {
             if (Ctx->ConsecCrashRecoveries < 3u && DispExtNowMs() >= Ctx->CrashRecoverAfterMs) {
                 DispExtRecoverCrashedHeadLocked(Ctx, Ctx->ActiveHead);
                 Ctx->ConsecCrashRecoveries++;
                 Ctx->CrashLog.RecoveryCount++;
-                if (!NT_SUCCESS(DispExtBringupPipeline(Ctx))) {
-                    Ctx->RetryBackoffUntilMs = DispExtNowMs() + ((Ctx->ActiveHead == NULL) ? 500ULL : 5000ULL);
+                NTSTATUS BringSt = DispExtBringupPipeline(Ctx);
+                if (BringSt == STATUS_DEVICE_NOT_READY) {
+                    Ctx->RetryBackoffUntilMs = DispExtNowMs() + 500ULL;
                 } else {
                     Ctx->RetryBackoffUntilMs = 0ULL;
                 }
@@ -6404,13 +6568,18 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
             HotplugTick++;
             if (HotplugTick >= ScanPeriod) {
                 uint32_t ConnectedPort = 0xFFFFFFFFu;
+                NTSTATUS FindSt;
                 HotplugTick = 0;
-                if (!NT_SUCCESS(DispExtFindConnectedPort(Ctx, &ConnectedPort))) {
+                FindSt = DispExtFindConnectedPort(Ctx, &ConnectedPort);
+                if (FindSt == STATUS_DEVICE_NOT_CONNECTED) {
                     Ctx->RetryBackoffUntilMs = 0ULL;
-                } else if (DispExtNowMs() >= Ctx->RetryBackoffUntilMs) {
+                } else if (FindSt == STATUS_DEVICE_BUSY) {
+                    /* All connected ports are in per-port backoff; wait for expiry or plug edge. */
+                } else if (NT_SUCCESS(FindSt) && DispExtNowMs() >= Ctx->RetryBackoffUntilMs) {
                     DispExtSleepMs(5u);
-                    if (!NT_SUCCESS(DispExtBringupPipeline(Ctx))) {
-                        Ctx->RetryBackoffUntilMs = DispExtNowMs() + ((Ctx->ActiveHead == NULL) ? 500ULL : 5000ULL);
+                    NTSTATUS BringSt = DispExtBringupPipeline(Ctx);
+                    if (BringSt == STATUS_DEVICE_NOT_READY) {
+                        Ctx->RetryBackoffUntilMs = DispExtNowMs() + 500ULL;
                     } else {
                         Ctx->RetryBackoffUntilMs = 0ULL;
                     }
@@ -9247,7 +9416,12 @@ static NTSTATUS DispExtEvtDeviceAdd(
     Ctx->InFlightFb = DISPEXT_FB_NONE;
     Ctx->ModeGen = 1u;
 
-    Ctx->PortIndex = 0u;
+    Ctx->PortIndex = 0xFFFFFFFFu;
+    Ctx->LastStreamingPort = 0xFFFFFFFFu;
+    Ctx->LastTriedPort = 0xFFFFFFFFu;
+    Ctx->PrevDpConnMask = 0u;
+    Ctx->PendingRisingDpMask = 0u;
+    RtlZeroMemory(Ctx->PortBackoffUntilMs, sizeof(Ctx->PortBackoffUntilMs));
     Ctx->UseSetSurface = 1u;
     Ctx->HdrColorIdx = 0xFFFFFFFFu;
     Ctx->Status.Version = 1u;
